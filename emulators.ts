@@ -1,0 +1,596 @@
+// 离线回环仿真器：把三平台接口按适配器真实消费的线格式实现出来，只监听 127.0.0.1。
+// 用途：自测在不碰任何真实账号、不写任何真实收藏的前提下，验证状态机不变量。
+// 仿真器同时统计写入次数、写入 ID 序列与任何「取消收藏 / 删除」请求，供断言直接核对。
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+
+export type EmuTrack = {
+  id: string
+  title: string
+  artist: string
+  ms: number
+  album: string
+  qqId?: string
+  songType?: number
+}
+
+export type SodaPlaylist = {
+  id: string
+  title: string
+  ownerId: string
+  isFavorite?: boolean
+  tracks: EmuTrack[]
+}
+
+export type PlatformName = 'soda' | 'netease' | 'qq'
+
+export type PlatformState = {
+  accountId: string
+  nickname: string
+  favorites: EmuTrack[]
+  catalog: EmuTrack[]
+  playlists: SodaPlaylist[]
+  /** 汽水：系统「我喜欢」收藏接口是否可用。false 时返回业务拒绝（不是空列表）。 */
+  systemCollectionAvailable: boolean
+  /** QQ：本地桥当前是否持有登录票据。 */
+  bridgeLoggedIn: boolean
+  /** 汽水收藏分页大小（用于真实分页与分页中断故障）。 */
+  pageSize: number
+}
+
+export type Faults = {
+  /** 所有平台请求返回 401。 */
+  unauthorized: boolean
+  /** 只有这些路径返回 401。 */
+  unauthorizedPaths: string[]
+  /** 汽水：声明还有更多但不给游标（分页中断）。 */
+  sodaTruncateCursor: boolean
+  /** 汽水：永远返回同一个游标（游标异常）。 */
+  sodaRepeatCursor: boolean
+  /** 汽水：整页数据却不给 has_more（无法确认分页完整）。 */
+  sodaMissingHasMore: boolean
+  /** 网易云：返回 partial=true（数据不完整）。 */
+  neteasePartial: boolean
+  /** 接下来 N 次写入：请求在生效前就断开（写入未送达）。 */
+  dropRequestBeforeApply: number
+  /** 接下来 N 次写入：已生效但响应丢失（写入结果不明）。 */
+  dropResponseAfterApply: number
+  /** 写入返回业务错误且未生效（明确失败）。 */
+  writeEnvelopeError: boolean
+  /** 写入已生效，但响应只有 200 {}（残缺确认）：必须判为结果未知，绝不能当成明确未落库。 */
+  writeAckEmptyObject: boolean
+  /** 写入生效后，账号查询路径（汽水 /luna/pc/me、网易云 /user/account、QQ /api/qq/login/status）一律返回 401。 */
+  accountUnauthorizedAfterWrite: boolean
+  /** 已成功写入 N 次后，写请求返回 401；-1 表示关闭。 */
+  writeUnauthorizedAfter: number
+  /** QQ：读取包络带 partial=true（数据不完整）。 */
+  qqPartial: boolean
+  /** 汽水：读取包络带 partial=true（数据不完整）。 */
+  sodaPartial: boolean
+  /** QQ：「我喜欢」读取返回空对象 {}。 */
+  qqEmptyObject: boolean
+  /** 汽水：收藏读取返回空对象 {}。 */
+  sodaEmptyObject: boolean
+  /** 汽水系统喜欢探测：该路径返回这个 HTTP 状态码（0 表示关闭）。 */
+  probeStatus: number
+  /** 汽水系统喜欢探测：200 但响应体为空。 */
+  probeEmptyBody: boolean
+  /** QQ 桥：取播放会话时切到另一个账号（写入前切号）。 */
+  switchQqAccountOnSession: boolean
+  /** QQ 桥：写入生效后切到另一个账号（写入期间切号）。 */
+  switchQqAccountAfterWrite: boolean
+  /** QQ 桥切换到的账号 ID。 */
+  switchQqAccountTo: string
+  /** 网易云 / 汽水：写入生效后切到另一个账号（写入期间切号，验证适配器写入后复核）。 */
+  switchOtherAccountAfterWrite: boolean
+  /** 网易云 / 汽水切换到的账号 ID。 */
+  switchOtherAccountTo: string
+  /** 每次写入前的延迟（毫秒），用于制造并发重叠窗口。 */
+  writeDelayMs: number
+}
+
+export type Stats = {
+  requests: number
+  writeAttempts: number
+  writes: number
+  writeIds: string[]
+  unlikes: number
+  deletes: number
+  missingSignature: number
+  stubMismatch: number
+  paths: string[]
+}
+
+function emptyFaults(): Faults {
+  return {
+    unauthorized: false,
+    unauthorizedPaths: [],
+    sodaTruncateCursor: false,
+    sodaRepeatCursor: false,
+    sodaMissingHasMore: false,
+    neteasePartial: false,
+    dropRequestBeforeApply: 0,
+    dropResponseAfterApply: 0,
+    writeEnvelopeError: false,
+    writeAckEmptyObject: false,
+    accountUnauthorizedAfterWrite: false,
+    writeUnauthorizedAfter: -1,
+    qqPartial: false,
+    sodaPartial: false,
+    qqEmptyObject: false,
+    sodaEmptyObject: false,
+    probeStatus: 0,
+    probeEmptyBody: false,
+    switchQqAccountOnSession: false,
+    switchQqAccountAfterWrite: false,
+    switchQqAccountTo: '404',
+    switchOtherAccountAfterWrite: false,
+    switchOtherAccountTo: '404',
+    writeDelayMs: 0,
+  }
+}
+
+function emptyStats(): Stats {
+  return { requests: 0, writeAttempts: 0, writes: 0, writeIds: [], unlikes: 0, deletes: 0, missingSignature: 0, stubMismatch: 0, paths: [] }
+}
+
+function emptyState(): PlatformState {
+  return {
+    accountId: '1',
+    nickname: 'selftest',
+    favorites: [],
+    catalog: [],
+    playlists: [],
+    systemCollectionAvailable: true,
+    bridgeLoggedIn: true,
+    pageSize: 100,
+  }
+}
+
+function norm(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '').trim()
+}
+
+function titleMatches(track: EmuTrack, query: string): boolean {
+  const haystack = norm(query)
+  const tokens = track.title.split(/\s+/).map(norm).filter(Boolean)
+  if (tokens.length === 0) return false
+  return tokens.every((token) => haystack.includes(token))
+}
+
+export class Emulator {
+  readonly state: Record<PlatformName, PlatformState> = { soda: emptyState(), netease: emptyState(), qq: emptyState() }
+  readonly faults: Faults = emptyFaults()
+  readonly stats: Stats = emptyStats()
+  base = ''
+  private server: ReturnType<typeof createServer> | null = null
+  /** 游标异常注入用：服务端自己往前翻页，但对外永远返回同一个游标字符串。 */
+  private sodaRepeatOffset = 0
+
+  reset(): void {
+    for (const key of ['soda', 'netease', 'qq'] as const) Object.assign(this.state[key], emptyState())
+    Object.assign(this.faults, emptyFaults())
+    Object.assign(this.stats, emptyStats())
+    this.sodaRepeatOffset = 0
+  }
+
+  resetStats(): void {
+    Object.assign(this.stats, emptyStats())
+  }
+
+  trackOf(platform: PlatformName, id: string): EmuTrack | undefined {
+    const state = this.state[platform]
+    return [...state.favorites, ...state.catalog].find((track) => track.id === id)
+  }
+
+  async start(): Promise<string> {
+    const server = createServer((req, res) => {
+      void this.handle(req, res).catch(() => {
+        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'emulator internal error' }))
+      })
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('仿真器未能监听回环端口')
+    this.server = server
+    this.base = `http://127.0.0.1:${address.port}`
+    return this.base
+  }
+
+  async close(): Promise<void> {
+    if (!this.server) return
+    await new Promise<void>((resolve) => this.server!.close(() => resolve()))
+    this.server = null
+  }
+
+  private platformOf(path: string): PlatformName | null {
+    if (path.startsWith('/luna/')) return 'soda'
+    if (path.startsWith('/api/qq/')) return 'qq'
+    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like') {
+      return 'netease'
+    }
+    return null
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', this.base || 'http://127.0.0.1')
+    const path = url.pathname
+    const method = req.method ?? 'GET'
+    const body = await readBody(req)
+    this.stats.requests += 1
+    this.stats.paths.push(`${method} ${path}`)
+    if (method === 'DELETE') {
+      this.stats.deletes += 1
+      res.writeHead(405, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: '仿真器不提供任何删除能力' }))
+      return
+    }
+
+    if (path === '/sign') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, headers: { 'x-helios': 'selftest-helios', 'x-medusa': 'selftest-medusa' } }))
+      return
+    }
+
+    const platform = this.platformOf(path)
+    if (!platform) {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: `未知路径 ${path}` }))
+      return
+    }
+
+    const isWrite = this.isWritePath(platform, path, method)
+
+    // 汽水系统「我喜欢」探测的鉴权/接口失败注入：401/403 与空响应体都必须让探测方中止，
+    // 绝不允许回退到此前保存的旧选择继续写入。
+    if (path === '/luna/pc/user/collection/mixed') {
+      if (this.faults.probeStatus > 0) {
+        res.writeHead(this.faults.probeStatus, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: `probe status ${this.faults.probeStatus}` }))
+        return
+      }
+      if (this.faults.probeEmptyBody) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('')
+        return
+      }
+    }
+    const isAccountPath = path === '/luna/pc/me' || path === '/user/account' || path === '/api/qq/login/status'
+    const unauthorized =
+      this.faults.unauthorized ||
+      this.faults.unauthorizedPaths.includes(path) ||
+      (isWrite && this.faults.writeUnauthorizedAfter >= 0 && this.stats.writes >= this.faults.writeUnauthorizedAfter) ||
+      (isAccountPath && this.faults.accountUnauthorizedAfterWrite && this.stats.writes > 0)
+    if (unauthorized) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+
+    if (isWrite) {
+      this.stats.writeAttempts += 1
+      if (this.faults.dropRequestBeforeApply > 0) {
+        this.faults.dropRequestBeforeApply -= 1
+        req.socket.destroy()
+        return
+      }
+      if (platform === 'soda') {
+        const helios = req.headers['x-helios']
+        if (!helios) {
+          this.stats.missingSignature += 1
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ status_code: 4001, status_info: { status_code: 4001 } }))
+          return
+        }
+        const stub = String(req.headers['x-ss-stub'] ?? '')
+        const expected = createHash('md5').update(body).digest('hex').toUpperCase()
+        if (stub !== expected) {
+          this.stats.stubMismatch += 1
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ status_code: 4002, status_info: { status_code: 4002 } }))
+          return
+        }
+      }
+      if (this.faults.writeEnvelopeError) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(this.writeErrorBody(platform)))
+        return
+      }
+      if (this.faults.writeDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, this.faults.writeDelayMs))
+      }
+      const applied = this.applyWrite(platform, url, body)
+      if (applied === null) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(this.writeErrorBody(platform)))
+        return
+      }
+      this.stats.writes += 1
+      this.stats.writeIds.push(applied)
+      if (platform === 'qq' && this.faults.switchQqAccountAfterWrite) {
+        this.state.qq.accountId = this.faults.switchQqAccountTo
+      }
+      if (platform !== 'qq' && this.faults.switchOtherAccountAfterWrite) {
+        // 网易云 / 汽水：写入已生效但账号在期间被切走，适配器必须按「结果未知」处理，绝不记为成功。
+        this.state[platform].accountId = this.faults.switchOtherAccountTo
+      }
+      if (this.faults.dropResponseAfterApply > 0) {
+        this.faults.dropResponseAfterApply -= 1
+        req.socket.destroy()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(this.faults.writeAckEmptyObject ? '{}' : JSON.stringify(this.writeOkBody(platform)))
+      return
+    }
+
+    // 残缺包络注入：空对象 / partial 一律必须被适配器拒绝（零写入）。
+    if (this.faults.sodaEmptyObject && path === '/luna/pc/user/collection/mixed') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    if (this.faults.qqEmptyObject && path === '/api/qq/playlist/tracks') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    const payload = this.read(platform, path, url, body)
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>
+      if (this.faults.sodaPartial && path === '/luna/pc/user/collection/mixed') record.partial = true
+      if (this.faults.qqPartial && (path === '/api/qq/playlist/tracks' || path === '/api/qq/search')) record.partial = true
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(payload))
+  }
+
+  private isWritePath(platform: PlatformName, path: string, method: string): boolean {
+    if (method !== 'POST') return false
+    if (platform === 'soda') return path === '/luna/pc/me/collection/media'
+    if (platform === 'netease') return path === '/like'
+    return path === '/api/qq/song/like'
+  }
+
+  private writeOkBody(platform: PlatformName): unknown {
+    if (platform === 'soda') return { status_code: 0, status_info: { status_code: 0 } }
+    if (platform === 'netease') return { code: 200 }
+    return { success: true, liked: true }
+  }
+
+  private writeErrorBody(platform: PlatformName): unknown {
+    if (platform === 'soda') return { status_code: 1002, status_info: { status_code: 1002 }, error: '写入被拒绝' }
+    if (platform === 'netease') return { code: 400, message: '写入被拒绝' }
+    return { success: false, error: '写入被拒绝' }
+  }
+
+  /** 返回写入的曲目 ID；若是「取消收藏」则计数并返回 null（仿真器拒绝任何取消收藏）。 */
+  private applyWrite(platform: PlatformName, url: URL, body: string): string | null {
+    const state = this.state[platform]
+    if (platform === 'soda') {
+      const parsed = parseJson(body) as { media?: Array<{ id?: unknown; type?: unknown }> }
+      const media = Array.isArray(parsed.media) ? parsed.media : []
+      const first = media[0]
+      const id = first && (typeof first.id === 'string' || typeof first.id === 'number') ? String(first.id) : ''
+      if (!id) return null
+      const track = this.trackOf('soda', id)
+      if (!track) return null
+      if (!state.favorites.some((item) => item.id === id)) state.favorites.push(track)
+      return id
+    }
+    if (platform === 'netease') {
+      if (url.searchParams.get('like') !== 'true') {
+        this.stats.unlikes += 1
+        return null
+      }
+      const id = url.searchParams.get('id') ?? ''
+      const track = this.trackOf('netease', id)
+      if (!track) return null
+      if (!state.favorites.some((item) => item.id === id)) state.favorites.push(track)
+      return id
+    }
+    const parsed = parseJson(body) as { like?: unknown; track?: { id?: unknown } }
+    if (parsed.like !== true) {
+      this.stats.unlikes += 1
+      return null
+    }
+    const id = parsed.track && typeof parsed.track.id === 'string' ? parsed.track.id : ''
+    const track = this.trackOf('qq', id)
+    if (!track) return null
+    if (!state.favorites.some((item) => item.id === id)) state.favorites.push(track)
+    return id
+  }
+
+  private read(platform: PlatformName, path: string, url: URL, body: string): unknown {
+    const state = this.state[platform]
+    if (platform === 'soda') return this.readSoda(path, url, state)
+    if (platform === 'netease') return this.readNetease(path, url, state)
+    return this.readQq(path, url, state, body)
+  }
+
+  private readSoda(path: string, url: URL, state: PlatformState): unknown {
+    if (path === '/luna/pc/me') {
+      return { status_code: 0, my_info: { id: Number(state.accountId), nickname: state.nickname } }
+    }
+    if (path === '/luna/pc/user/collection/mixed') {
+      if (!state.systemCollectionAvailable) {
+        return { status_code: 1001, status_info: { status_code: 1001 }, error: '系统收藏不可用' }
+      }
+      const cursor = url.searchParams.get('cursor') ?? ''
+      const start = this.faults.sodaRepeatCursor ? this.sodaRepeatOffset : cursor ? Number(cursor) : 0
+      if (this.faults.sodaRepeatCursor) this.sodaRepeatOffset += state.pageSize
+      const page = state.favorites.slice(start, start + state.pageSize)
+      const hasMore = start + page.length < state.favorites.length
+      const payload: Record<string, unknown> = {
+        status_code: 0,
+        total_num: state.favorites.length,
+        mixed_collections: page.map((track) => ({ playable: sodaWire(track) })),
+      }
+      if (this.faults.sodaTruncateCursor) {
+        payload.has_more = true
+        return payload
+      }
+      if (this.faults.sodaRepeatCursor) {
+        payload.has_more = true
+        payload.cursor = '0'
+        return payload
+      }
+      if (this.faults.sodaMissingHasMore) return payload
+      payload.has_more = hasMore
+      if (hasMore) payload.cursor = String(start + page.length)
+      return payload
+    }
+    if (path === '/luna/search/track') {
+      const query = url.searchParams.get('q') ?? ''
+      const count = Number(url.searchParams.get('count') ?? '20')
+      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, count)
+      return {
+        status_code: 0,
+        result_groups: [{ data: songs.map((track) => ({ entity: { track: sodaWire(track) } })) }],
+      }
+    }
+    if (path === '/luna/pc/user/playlist') {
+      return {
+        status_code: 0,
+        total_num: state.playlists.length,
+        has_more: false,
+        playlists: state.playlists.map((playlist) => ({
+          id: playlist.id,
+          title: playlist.title,
+          owner: { id: playlist.ownerId },
+          resource_cnt: { track_cnt: playlist.tracks.length },
+          ...(playlist.isFavorite === undefined ? {} : { is_favorite: playlist.isFavorite }),
+        })),
+      }
+    }
+    if (path === '/luna/pc/playlist/detail') {
+      const id = url.searchParams.get('playlist_id') ?? ''
+      const playlist = state.playlists.find((item) => item.id === id)
+      if (!playlist) return { status_code: 1003, status_info: { status_code: 1003 }, error: '歌单不存在' }
+      return {
+        status_code: 0,
+        has_more: false,
+        playlist: {
+          id: playlist.id,
+          owner: { id: playlist.ownerId },
+          track_count: playlist.tracks.length,
+          track_list: playlist.tracks.map(sodaWire),
+        },
+      }
+    }
+    return { status_code: 1004, status_info: { status_code: 1004 }, error: `未知汽水路径 ${path}` }
+  }
+
+  private readNetease(path: string, url: URL, state: PlatformState): unknown {
+    if (path === '/user/account') {
+      return { code: 200, account: { id: Number(state.accountId) }, profile: { nickname: state.nickname } }
+    }
+    if (path === '/likelist') {
+      const payload: Record<string, unknown> = { code: 200, ids: state.favorites.map((track) => Number(track.id)) }
+      if (this.faults.neteasePartial) payload.partial = true
+      return payload
+    }
+    if (path === '/song/detail') {
+      const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean)
+      const songs = ids.map((id) => this.trackOf('netease', id)).filter((track): track is EmuTrack => Boolean(track))
+      return { code: 200, songs: songs.map(neteaseWire) }
+    }
+    if (path === '/cloudsearch') {
+      const query = url.searchParams.get('keywords') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '10')
+      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, limit)
+      return { code: 200, result: { songs: songs.map(neteaseWire) } }
+    }
+    return { code: 404, message: `未知网易云路径 ${path}` }
+  }
+
+  private readQq(path: string, url: URL, state: PlatformState, body: string): unknown {
+    if (path === '/api/qq/login/status') {
+      return state.bridgeLoggedIn
+        ? { loggedIn: true, userId: Number(state.accountId), nickname: state.nickname }
+        : { loggedIn: false }
+    }
+    if (path === '/api/qq/login/cookie') {
+      state.bridgeLoggedIn = true
+      return { loggedIn: true }
+    }
+    if (path === '/api/qq/playlist/tracks') {
+      return {
+        loggedIn: state.bridgeLoggedIn,
+        playlist: { id: url.searchParams.get('id') ?? '', trackCount: state.favorites.length },
+        trackIds: state.favorites.map((track) => track.id),
+        tracks: state.favorites.map(qqWire),
+      }
+    }
+    if (path === '/api/qq/search') {
+      const query = url.searchParams.get('keywords') ?? ''
+      const limit = Number(url.searchParams.get('limit') ?? '10')
+      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, limit)
+      return { songs: songs.map(qqWire) }
+    }
+    if (path === '/api/qq/playback/session') {
+      if (this.faults.switchQqAccountOnSession) {
+        // 桥在取会话票据时切号：写入前必须被发现并零写入中止。
+        state.accountId = this.faults.switchQqAccountTo
+      }
+      return { accountToken: 'selftest-account-token' }
+    }
+    if (path === '/api/qq/song/like/check') {
+      const parsed = parseJson(body) as { ids?: unknown }
+      const ids = Array.isArray(parsed.ids) ? parsed.ids.map((value) => String(value)) : []
+      const liked: Record<string, boolean> = {}
+      for (const id of ids) liked[id] = state.favorites.some((track) => track.id === id)
+      return { liked }
+    }
+    return { error: `未知 QQ 路径 ${path}` }
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return {}
+  }
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function sodaWire(track: EmuTrack): Record<string, unknown> {
+  return {
+    id: Number(track.id),
+    name: track.title,
+    artists: [{ name: track.artist }],
+    album: { name: track.album },
+    duration: track.ms,
+  }
+}
+
+function neteaseWire(track: EmuTrack): Record<string, unknown> {
+  return {
+    id: Number(track.id),
+    name: track.title,
+    ar: [{ name: track.artist }],
+    al: { name: track.album },
+    dt: track.ms,
+  }
+}
+
+function qqWire(track: EmuTrack): Record<string, unknown> {
+  return {
+    id: track.id,
+    qqId: track.qqId ? Number(track.qqId) : undefined,
+    songType: track.songType ?? 0,
+    name: track.title,
+    singer: [{ name: track.artist }],
+    album: { name: track.album },
+    interval: Math.round(track.ms / 1000),
+  }
+}

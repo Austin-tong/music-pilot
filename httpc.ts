@@ -1,0 +1,246 @@
+// 唯一出口的 HTTP 客户端：Cookie 罐、零信任失败处理、可选应用级签名。
+// 规则：网络错误、401/403、非 2xx、空响应体、非 JSON 一律抛 Failure，绝不返回空结果。
+import { createHash } from 'node:crypto'
+import { Failure, check } from './core.ts'
+
+export class AuthFailure extends Failure {}
+
+/**
+ * 结果未知的失败：请求可能已经送达并生效（网络中断、超时、5xx、空响应体、非 JSON）。
+ * 写入路径遇到它时绝不允许「回读查无就重发」——那会把用户手动移出的曲目重新写回去。
+ * 只能保持 pending，等待人工核对。
+ */
+export class UncertainFailure extends Failure {}
+
+/**
+ * 明确未落库的失败：请求确实没有被平台执行，因此可以安全地重发。
+ * 只允许两类来源：
+ *   1) 写请求尚未发出（本地校验、缺签名服务、签名器报错、账号复核失败）；
+ *   2) 写请求已发出，但平台明确拒绝且未执行（HTTP 4xx、401/403、明确的拒绝业务码）。
+ * 绝不能由「200 {} / 残缺包络 / 写后查号失败」产生——那三种情况下写入可能已经生效，
+ * 必须归为 UncertainFailure 并冻结 pending（I1/I2）。
+ */
+export class RejectedFailure extends Failure {}
+
+/** 汽水写接口需要的应用级签名（x-helios / x-medusa）。未配置时调用方必须拒绝写入。 */
+export type Signer = (req: {
+  url: string
+  method: string
+  body: string
+  headers: Record<string, string>
+  tsMs: number
+}) => Promise<Record<string, string>>
+
+export type QueryValue = string | number | boolean | undefined | Array<string | number>
+export type Query = Record<string, QueryValue>
+
+export type Body =
+  | { kind: 'json'; value: unknown }
+  | { kind: 'form'; value: Record<string, string> }
+  | { kind: 'raw'; value: string; contentType: string }
+
+export type ClientOptions = {
+  base: string
+  headers?: Record<string, string>
+  /** 每次请求都会带上的公共查询参数。 */
+  params?: () => Record<string, string>
+  cookie?: string
+  /** 与其他客户端共享的 Cookie 罐（汽水扫码的 create 与轮询必须共用）。 */
+  jar?: Map<string, string>
+  timeoutMs?: number
+  signer?: Signer
+  /** 为 true 时，写请求（POST）必须先过签名器，否则直接拒绝。 */
+  requireSignatureForPost?: boolean
+  /** 为 true 时，POST 请求体自动带上 X-SS-STUB（大写 MD5），汽水签名覆盖它。 */
+  bodyStub?: boolean
+}
+
+const DEFAULT_TIMEOUT = 15000
+
+function parseJson(text: string): unknown {
+  try {
+    // 超长整数（汽水 19 位 ID）不能丢精度：命中时保留原始字面量。
+    return JSON.parse(text, (_key: string, value: unknown, context?: { source?: string }) => {
+      if (typeof value === 'number' && context && typeof context.source === 'string' && /^-?\d{16,}$/.test(context.source)) {
+        return context.source
+      }
+      return value
+    })
+  } catch {
+    throw new Failure('响应不是合法 JSON，拒绝继续')
+  }
+}
+
+export class HttpClient {
+  readonly base: string
+  private readonly headers: Record<string, string>
+  private readonly params: (() => Record<string, string>) | undefined
+  private readonly timeoutMs: number
+  private readonly signer: Signer | undefined
+  private readonly requireSignatureForPost: boolean
+  private readonly bodyStub: boolean
+  private readonly jar: Map<string, string>
+
+  constructor(options: ClientOptions) {
+    this.base = options.base.replace(/\/+$/, '')
+    this.headers = { ...(options.headers ?? {}) }
+    this.params = options.params
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT
+    this.signer = options.signer
+    this.requireSignatureForPost = options.requireSignatureForPost ?? false
+    this.bodyStub = options.bodyStub ?? false
+    this.jar = options.jar ?? new Map<string, string>()
+    if (options.cookie) this.setCookieString(options.cookie)
+  }
+
+  /** 当前 Cookie 罐内容（用于保存会话）。 */
+  cookieHeader(): string {
+    return [...this.jar].map(([name, value]) => `${name}=${value}`).join('; ')
+  }
+
+  hasCookie(name: string): boolean {
+    return this.jar.has(name)
+  }
+
+  cookieValue(name: string): string | undefined {
+    return this.jar.get(name)
+  }
+
+  setCookie(name: string, value: string): void {
+    if (!name) return
+    if (value === '') this.jar.delete(name)
+    else this.jar.set(name, value)
+  }
+
+  setCookieString(raw: string): void {
+    for (const piece of raw.split(';')) {
+      const index = piece.indexOf('=')
+      if (index <= 0) continue
+      this.setCookie(piece.slice(0, index).trim(), piece.slice(index + 1).trim())
+    }
+  }
+
+  private absorb(headers: Headers): void {
+    const list = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : []
+    for (const raw of list) {
+      const pair = raw.split(';')[0] ?? ''
+      const index = pair.indexOf('=')
+      if (index <= 0) continue
+      this.setCookie(pair.slice(0, index).trim(), pair.slice(index + 1).trim())
+    }
+  }
+
+  private url(path: string, query?: Query): string {
+    const search = new URLSearchParams()
+    for (const [key, value] of Object.entries(this.params ? this.params() : {})) search.append(key, value)
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value === undefined) continue
+      if (Array.isArray(value)) for (const item of value) search.append(key, String(item))
+      else search.append(key, String(value))
+    }
+    const text = search.toString()
+    return `${this.base}${path}${text ? `?${text}` : ''}`
+  }
+
+  async get(path: string, query?: Query, extraHeaders?: Record<string, string>): Promise<unknown> {
+    return this.send('GET', path, query, undefined, extraHeaders)
+  }
+
+  async post(path: string, query?: Query, body?: Body, extraHeaders?: Record<string, string>): Promise<unknown> {
+    return this.send('POST', path, query, body, extraHeaders)
+  }
+
+  private async send(
+    method: 'GET' | 'POST',
+    path: string,
+    query: Query | undefined,
+    body: Body | undefined,
+    extraHeaders: Record<string, string> | undefined,
+  ): Promise<unknown> {
+    let url = this.url(path, query)
+    const headers: Record<string, string> = { ...this.headers, ...(extraHeaders ?? {}) }
+    const cookie = this.cookieHeader()
+    if (cookie) headers.Cookie = cookie
+    let payload: string | undefined
+    if (body) {
+      if (body.kind === 'json') {
+        payload = JSON.stringify(body.value)
+        headers['Content-Type'] = 'application/json; charset=utf-8'
+      } else if (body.kind === 'form') {
+        payload = new URLSearchParams(body.value).toString()
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+      } else {
+        payload = body.value
+        headers['Content-Type'] = body.contentType
+      }
+      if (this.bodyStub) headers['X-SS-STUB'] = createHash('md5').update(payload).digest('hex').toUpperCase()
+    }
+    if (method === 'POST' && this.requireSignatureForPost) {
+      // 签名这一步还在发请求之前：失败即「请求未发出」，属于明确未落库。
+      if (!this.signer) throw new RejectedFailure('未配置汽水应用级签名服务（QISHUI_SIGNER_URL），写请求已拒绝，未发出任何写入')
+      let signed: Record<string, string>
+      try {
+        signed = await this.signer({ url, method, body: payload ?? '', headers, tsMs: Date.now() })
+      } catch (error) {
+        throw new RejectedFailure(`汽水签名服务失败，写请求未发出：${(error as Error).message}`)
+      }
+      for (const [key, value] of Object.entries(signed)) {
+        // 签名器可能回传 URL（带 _signature 之类参数）与额外请求头。
+        if (key.toLowerCase() === 'url' && typeof value === 'string' && value.startsWith('http')) url = value
+        else headers[key] = value
+      }
+    }
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: payload,
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+    } catch (error) {
+      // 请求已经发出（或正在发出）就断开：无法区分「没送达」与「已送达但响应丢了」。
+      throw new UncertainFailure(`网络请求失败（未确认是否送达）：${(error as Error).message}`)
+    }
+    this.absorb(response.headers)
+    if (response.status === 401 || response.status === 403) {
+      // 明确被拒：请求没有被执行，可以安全地重发。
+      throw new AuthFailure('授权被拒或已过期，请重新扫码登录')
+    }
+    if (response.status >= 500) {
+      throw new UncertainFailure(`HTTP ${response.status}，服务端异常（未确认是否送达）`)
+    }
+    // 其余非 2xx（4xx）= 平台明确拒绝，请求没有被执行：明确未落库。
+    if (!response.ok) throw new RejectedFailure(`HTTP ${response.status}，平台明确拒绝（请求未被执行）`)
+    let text: string
+    try {
+      text = await response.text()
+    } catch (error) {
+      throw new UncertainFailure(`读取响应失败（未确认是否送达）：${(error as Error).message}`)
+    }
+    if (text.trim().length === 0) {
+      throw new UncertainFailure('响应体为空，不能当作空列表（未确认是否送达）')
+    }
+    try {
+      return parseJson(text)
+    } catch (error) {
+      throw new UncertainFailure(`响应不是合法 JSON，拒绝继续（未确认是否送达）：${(error as Error).message}`)
+    }
+  }
+}
+
+/** 把平台返回的 {code, message} 风格包络统一校验：任何错误码都拒绝继续。 */
+export function envelope(value: unknown, what: string): Record<string, unknown> {
+  check(value !== null && typeof value === 'object' && !Array.isArray(value), `${what} 返回的不是对象`)
+  const record = value as Record<string, unknown>
+  if (record.success === false) throw new Failure(`${what} 返回 success=false`)
+  if (record.error !== undefined && record.error !== null && record.error !== '') {
+    throw new Failure(`${what} 返回错误：${typeof record.error === 'string' ? record.error : JSON.stringify(record.error)}`)
+  }
+  const code = record.code
+  if (code !== undefined && code !== null && code !== 200 && code !== 0) {
+    throw new Failure(`${what} 返回业务码 ${String(code)}：${String(record.message ?? '')}`)
+  }
+  return record
+}

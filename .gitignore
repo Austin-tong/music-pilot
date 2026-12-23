@@ -1,0 +1,8 @@
+node_modules/
+state/
+selftest-report.json
+.env
+.env.*
+*.log
+*.jar
+.DS_Store

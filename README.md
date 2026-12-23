@@ -1,0 +1,255 @@
+# Music Pilot 0.2.3-cn.4（本地授权配置同步）
+
+把一个平台的「我喜欢」单向增量同步到另一个平台：**只新增，绝不删除目标平台收藏**。
+首批平台：汽水音乐、网易云音乐、QQ 音乐（Apple Music / Spotify 暂缓）。
+
+- 第一版核心效果：本地处理授权配置，一个平台加到「我喜欢」后，另一个平台也同步加上。
+- 授权方式：三平台**手机扫码登录**。不要求手动抓包、不要求贴 cookie/token、不要求手填歌单 ID。
+- 安全默认值：预览永远零写入；同步必须显式确认；任何判据不成立一律零写入并说明原因。
+
+---
+
+## cn.3 安全修复摘要（根治 TLA+/TLC 与真实回放复现的 5 类 I1–I5 违例）
+
+| # | 缺陷（cn.2 可复现） | cn.3 根治方式 | 落点 |
+| --- | --- | --- | --- |
+| 1 | 并发同步竞态导致同一曲目写 2 次（破 I1） | 同一 `scope` 的 `sync` 加**进程内队列 + 原子文件锁**（`O_EXCL`），且**拿锁后重新 `openLedger`**，禁止两个请求同时读旧账本并发写；锁带 120s 等待超时与 10 分钟陈旧锁回收 | `store.ts:withScopeLock` / `store.ts:acquireLockFile`；`engine.ts:sync` |
+| 2 | 多源编号指向同一目标曲目绕过 `pending`/`suppressed`；丢响应后用户移出又被重发（破 I1/I2/I3） | 账本新增**目标曲目维度索引**（`targetKey`）：任一记录对同一目标曲目处于 `confirmed`/`suppressed` → 其他源编号一律 `skip`；处于 `pending` → 只走该目标的回读/人工确认门禁，**绝不绕过回读直接写**。同时区分「明确失败（确定未落库）」与「响应丢失/超时（结果未知）」：结果未知且回读查无**一律保持 `pending` 不重发** | `ledger.ts:targetKeyOf` / `entriesByTarget` / `aliasBlocker` / `outcomeOf` / `markRejected` / `canResend`；`engine.ts:buildPlan`（别名门禁）、`engine.ts:runSync`；`httpc.ts:UncertainFailure` |
+| 3 | QQ / 汽水残缺包络被放行写入（破 I4） | 三平台统一包络完整性校验：出现 `partial === true`、缺少预期列表字段、空对象 `{}` 一律抛错中止、零写入 | `adapters.ts:assertComplete` / `qqEnvelope` / `sodaEnvelope` / `neteaseEnvelope` |
+| 4 | 汽水系统喜欢探测 401/403/空响应时静默回退旧歌单继续写（破 I4） | 探测鉴权失败、网络/协议异常、空响应体一律判为 `fatal` 并**中止零写入**，绝不静默回退旧选择；只有探测正常完成且明确返回「无唯一系统喜欢」时，才允许使用此前经指纹校验通过的人工确认歌单 | `soda-select.ts:probeSodaSystemFavorites`（`fatal`）、`soda-select.ts:resolveSodaSelection` |
+| 5 | 写入途中换号导致串写到错误账号（破 I5） | 计划阶段的 `expectedTargetAccountId` / `expectedSourceAccountId` 透传到 `target.add(...)` 与 `target.has(...)`；**发请求前**与**写入后**各复核一次桥账号/会话，与期望不一致立即 `AuthFailure` 中止（写前）或按结果未知处理（写后），三平台一致加固 | `adapters.ts:ExpectedAccounts` / `assertAccount` / `QqAdapter.add` / `NeteaseAdapter.add` / `SodaAdapter.add`；`engine.ts:runSync` |
+
+回归覆盖：`selftest.ts` 由 10 个场景扩到 **18 个场景**（新增别名 `pending`/`suppressed` 门禁、丢响应后用户移出不重发、并发同步互斥、QQ/汽水残缺包络零写入、汽水探测失败不回退、写入途中换号，以及结果未知不重发 / 明确拒绝才重发）。
+同一套 18 场景回归放到 cn.2 源码上跑：**9/18 通过、9 个新场景全部失败**（并发写 4 次、别名绕过门禁写回、探测失败仍写、换号串写、结果未知盲目重发均被复现），在 cn.3 上 **18/18 通过、428 项断言**。
+
+---
+
+## cn.4 精准边界修复摘要（cn.3 独立复验残余的 3 项）
+
+| # | 缺陷（cn.3 可复现） | cn.4 根治方式 | 落点 |
+| --- | --- | --- | --- |
+| 1 | 写请求**已发出**后的异常被错记为 `rejected`：收到 200 `{}`（残缺确认）或写后复核账号返回 401/`AuthFailure` 时调用了 `markRejected`，用户把目标移出后重启又被重发写回（破 I1） | 引入 `RejectedFailure`：只有「写请求**尚未发出**」与「平台**明确拒绝且未执行**」（非 200 4xx、明确拒绝业务码）两类才允许 `markRejected`。`recordAttempt` 之后网络写请求已离手，后续任何异常（200 `{}`/非预期包络、丢响应、超时、5xx、写后查号 401/`AuthFailure`、写后账号切换）**一律 `UncertainFailure`**：保持 `pending` + `lastOutcome === 'unknown'`，绝不 `markRejected`、绝不重发 | `httpc.ts:RejectedFailure` / `send`；`adapters.ts:notSent` / `afterSend` / `explicitReject` / `verifyAfterWrite`（QQ、网易云、汽水三平台 `add()` 一致）；`engine.ts:runSync`（首次写入与重发两个 catch） |
+| 2 | 活进程锁被超时强删：第二进程时钟偏移或持锁超过 10 分钟时，即使 `pidAlive(pid)` 为真也按 `LOCK_STALE_MS` 删了活进程的锁文件，导致两个活进程并发进入 `sync` 重复写入（破 I1） | 陈旧判定**只看进程是否存活**：锁文件里的 `pid` 在本机仍存活（`pidAlive(pid) === true`）时，**绝不因超过 `LOCK_STALE_MS` 删锁**（宁可等超时后拒绝进入）。仅当确认进程已死（`pidAlive(pid) === false`），或锁文件内容损坏拿不到有效 pid 且文件修改时间已超过 `LOCK_STALE_MS` 时才清理 | `store.ts:acquireLock` |
+| 3 | `attempts === 0` 崩溃重启契约与文档字面冲突：首次 `pending` 落盘即崩溃（请求从未发出）时重启允许发首写，而旧文档写成「仅明确拒绝才重发」 | 文档与注释明确区分**首次写入**与**重发**：`attempts === 0` 表示首次落盘后尚未发出任何写请求，重启回读确认未收藏后**允许发出首次写入**；一旦 `attempts >= 1`，**只有 `lastOutcome === 'rejected'`（明确未落库）才允许同一凭据重发**，任何结果未知（丢响应/超时/200 `{}`/写后异常）一律冻结 `pending` 绝不重发 | `ledger.ts`（文件头契约、`outcomeOf` / `decideWrite` / `recordAttempt` / `canResend` / `markRejected` 注释）、`README.md` I2 行 |
+
+回归覆盖：`selftest.ts` 由 18 个场景扩到 **21 个场景**（新增「写请求已发出后的异常一律判结果未知」「活进程锁不得被超时强删」「`attempts === 0` 首次写入与 `attempts >= 1` 重发契约」）。在 cn.4 上 **21/21 通过、544 项断言**。
+
+---
+
+## 1. 一条命令启动
+
+```bash
+node cli.ts doctor            # 可选：扫码前置条件自检（本地桥、签名服务、会话、目录权限）
+node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
+```
+
+网页提供：二维码展示与扫码轮询、三平台连接状态、汽水选单确认、六向只读差异预览、带确认的同步触发。
+网页只监听 `127.0.0.1`，并拒绝非本机 `Host` 与跨站 `Origin`；`POST /api/sync` 必须带 `confirm=true`。
+
+不想开网页也可以全程用 CLI（见第 4、5、6 节）。
+
+## 2. 运行环境
+
+- Node.js **≥ 22.18**（原生 TypeScript 类型擦除；已在 v24.24.0 验证）。
+- **零运行时依赖**。`node_modules/` 只用于类型检查（`npm ci` 可重建，缺失时 `verify.sh` 会跳过类型检查）。
+
+## 3. 单模型配置说明
+
+本版本只有**一套本地状态模型**，全部落在状态目录 `MUSICPILOT_STATE`（默认 `<本目录>/state`；目录 `0700`、文件 `0600`）：
+
+| 文件 | 内容 | 作用域（隔离依据） |
+| --- | --- | --- |
+| `sessions/<平台>.json` | 扫码得到的会话：`cookie`、`bridgeCookie`、`accountId`、`nickname`、`savedAt` | 平台 |
+| `selections/soda.json` | 汽水「我喜欢」来源的人工确认结果与身份指纹 | 账号 |
+| `ledgers/<scope>.json` | 写入账本：`pending` / `confirmed` / `suppressed`、目标凭据、`attempts`、结局 `lastOutcome` | 源平台+源账号+目标平台+目标账号+选单 |
+| `locks/<scope>.lock` | 同一作用域同步互斥锁（`O_EXCL` 原子创建，进程内队列 + 文件锁） | 同账本作用域 |
+
+`scope = sha256(JSON.stringify([源平台, 源账号, 源选单, 目标平台, 目标账号, 'system']))` 前 32 位（`store.ts:scopeOf`）。
+账号、平台或源选单任何一项变化都会换作用域，因此切换账号后缓存、账本、pending 记录天然不跨账号复用（不变量 I5）。
+目标侧固定为 `'system'`：**写入永远走目标平台的系统「我喜欢」**，人工确认歌单只用于读取。
+
+环境变量（除签名服务外都有默认值）：
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `MUSICPILOT_STATE` | `<本目录>/state` | 状态目录 |
+| `MUSICPILOT_SODA_BASE` | `https://api.qishui.com` | 汽水接口 |
+| `MUSICPILOT_SODA_SEARCH_BASE` | 同上 | 汽水搜索接口（会去掉结尾 `/luna`） |
+| `MUSICPILOT_NETEASE_BASE` | `http://127.0.0.1:3000` | 网易云本地桥 |
+| `MUSICPILOT_QQ_BASE` | `http://127.0.0.1:3000` | QQ 本地桥 |
+| `MUSICPILOT_TRUST_BRIDGE` | `warn` | 本地桥可信性：`warn` 告警 / `enforce` 无法确认即拒绝发凭证 / `off` 关闭 |
+| `QISHUI_SIGNER_URL`、`QISHUI_SIGNER_TOKEN` | 空 | 汽水写请求签名服务；**缺失则拒绝写入**（只读预览不受影响） |
+| `MUSICPILOT_SODA_REQUIRE_SIGNER` | `1` | 设为 `0` 才允许无签名写入（仅调试用） |
+| `MUSICPILOT_SODA_PASSPORT_BRIDGE` | 空 | 汽水扫码改走本地桥（官方安全组件页面代发请求） |
+| `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA`、`MUSICPILOT_SODA_DURATION_UNIT` | 见 `platforms.ts` | 汽水 UA 与时长单位 |
+| `MUSICPILOT_SELFTEST_REPORT` | `<目录>/selftest-report.json` | 自测报告输出路径 |
+| `MUSICPILOT_VERIFY_CHECKSUMS` | `0` | `verify.sh` 是否顺带校验 `SHA256SUMS` |
+
+## 4. 扫码入口（三平台）
+
+```bash
+node cli.ts login soda       # 汽水音乐
+node cli.ts login netease    # 网易云音乐
+node cli.ts login qq         # QQ 音乐
+```
+
+终端直接打印二维码（图片型二维码同时给 data URL），并轮询到确认后把会话写入 `sessions/<平台>.json`。
+网页入口：`http://127.0.0.1:8730/?login=<平台>`，或页面上的「扫码登录」按钮（`/api/login/start` + `/api/login/poll`）。
+二维码过期返回 `expired`，重新执行 `login` 即可；会话失效（401）时 `node cli.ts status --probe` 会提示重新扫码。
+
+### 4.1 汽水音乐（直连，无需本地桥）
+
+- 取码：`GET /passport/web/get_qrcode/`（`next`、`need_logo=false`、`need_short_url=false`、`is_new_login=1`）→ `data.token`。
+- 二维码内容由本项目本地渲染：`https://bff-pc.qishui.com/light/invoke/scan_login?token=…&os=Windows&computer_name=musicpilot`。
+- 轮询：`POST /passport/web/check_qrconnect/`（表单 + `x-ss-stub`）。**判定登录成功的唯一标准是拿到会话 Cookie**，不是状态字段。
+- `error_code=7`：上游限流，按 `waiting` 处理并冷却 60 秒，**绝不当作失败**。
+- `error_code=2046`：需要二次验证。**本版本未实现验证窗口**（如实说明）；可改用 `MUSICPILOT_SODA_PASSPORT_BRIDGE` 走本地桥签名页，或稍后重试。
+- 其他非零 `error_code`（且描述不是「访问太频繁/操作频繁」）→ `failed` 并给出描述。
+
+### 4.2 网易云音乐（依赖本地 api-enhanced 桥）
+
+需要本机运行一个 api-enhanced 兼容服务（默认 `http://127.0.0.1:3000`），本项目按下列接口调用：
+
+| 用途 | 接口 |
+| --- | --- |
+| 取 key | `GET /login/qr/key` → `data.unikey` |
+| 取二维码 | `GET /login/qr/create?key=<unikey>&qrimg=true` → `data.qrimg`（PNG data URL，会校验 PNG 魔数） |
+| 轮询 | `GET /login/qr/check?key=<unikey>`：`800` 过期 / `801` 等待 / `802` 已扫 / `803` 成功（必须拿到 `MUSIC_U`） |
+| 账号 | `GET /user/account` |
+| 收藏 | `GET /likelist`、`GET /song/detail` |
+| 搜索 | `GET /cloudsearch` |
+| 写入 | `POST /like`（`id`、`like=true`、`csrf_token`） |
+
+可信性检查识别的仓库：`https://github.com/neteasecloudmusicapienhanced/api-enhanced`。
+
+### 4.3 QQ 音乐（ptlogin2 直连取码 + 本地桥读写）
+
+- 二维码由本项目 `qqr.ts` 直接生成与轮询（`ssl.ptlogin2.qq.com`，appid `716027609`，仅允许白名单主机，`hash33` 校验 qrsig）。
+- 确认后把票据交给本地桥：`POST /api/qq/login/cookie {cookie}`；桥返回的 Cookie 存为 `bridgeCookie`。
+- 其余读写全部走该桥：`GET /api/qq/login/status`、`GET /api/qq/playlist/tracks`、`GET /api/qq/search`、
+  `GET /api/qq/playback/session`、`POST /api/qq/song/like`、`GET /api/qq/song/like/check`。
+- 可信性检查识别的仓库：`https://github.com/yyyangshenghao/simple-music`。
+
+### 4.4 真实联调前必须知道的边界（如实说明）
+
+1. **网易云与 QQ 依赖各自本地桥**，本交付**不包含第三方桥代码**；请先自行启动桥（默认端口 3000），再用 `node cli.ts doctor` 确认可达。
+2. **汽水写请求需要签名服务**（`QISHUI_SIGNER_URL`）。未配置时：`preview` 正常，`sync` 一律拒绝写入并说明原因。
+3. 汽水 `error_code=2046`（二次验证）未实现。
+4. 离线自测用本机仿真器覆盖全部协议与状态机，**不验证真实平台的当前风控与接口变更**；真实联调需主人扫码实测。
+5. `MUSICPILOT_TRUST_BRIDGE=enforce` 时，若无法确认桥进程归属（`/proc` 归属 + 仓库标识），会**拒绝发送任何凭证**。
+
+## 5. 汽水「我喜欢」来源判定（修复 cn.1 缺陷 #1）
+
+**绝不**仅凭歌单名为「我喜欢」或 `is_favorite=true` 自动选中疑似自建歌单。
+
+```bash
+node cli.ts select soda --list                              # 只读列出本人歌单与疑似判据
+node cli.ts select soda --confirm-system                    # 确认使用系统「我喜欢」
+node cli.ts select soda --playlist <歌单ID> --confirm       # 人工核对后确认某个本人歌单
+node cli.ts select soda --playlist <歌单ID> --confirm --i-verified   # 命中疑似判据时必须加
+node cli.ts select soda --clear                             # 清除已确认的选单
+```
+
+- 系统判据：系统收藏接口 `/luna/pc/user/collection/mixed` 可用且包络成功（`soda-select.ts:probeSodaSystemFavorites`）。
+- 疑似判据（`soda-select.ts:suspectReasons`）：名称命中 `我喜欢的|我的喜欢|我最爱|最爱|收藏夹|favorite|liked`，或带 `is_favorite=true`。
+  命中即 `suspect=true`，**永远不会被自动选中**；人工确认必须显式 `--i-verified`。
+- 系统判据不成立且没有有效人工确认 → 抛 `Failure`（`soda-select.ts:SELECT_REFUSAL`），**零写入中止**并提示二选一。
+- 已确认歌单会记录身份指纹；名称或归属变化、或者歌单不在本人歌单中 → 拒绝继续（零写入）。
+- 系统收藏与人工确认歌单落在**不同账本作用域**（`selectionKey`）。
+- **人工确认歌单只用于读取；写入永远走目标平台的系统「我喜欢」。** 目标为汽水时，若系统收藏接口不可用，读取即失败并零写入。
+
+## 6. 六向只读预览与单向增量同步（修复 cn.1 缺陷 #2）
+
+```bash
+node cli.ts directions                      # 六个方向
+node cli.ts preview <源> <目标> [--json]    # 只读差异预览，零写入
+node cli.ts preview-all [--json]            # 六个方向一次性只读预览
+node cli.ts sync <源> <目标> --yes [--json] # 单向增量同步（只新增）；不带 --yes 只预览
+```
+
+六个方向：汽水↔网易云、汽水↔QQ、网易云↔QQ。计划条目状态：
+
+| 状态 | 含义 |
+| --- | --- |
+| `present` | 目标平台已有，跳过 |
+| `done` | 账本已确认写入过，跳过 |
+| `ready` | 可新增 |
+| `pending` | 写入结果不明，必须先回读确认 |
+| `suppressed` | 目标被用户手动移出，已抑制，不再补写 |
+| `uncertain` | 需人工判断（缺艺人/时长、多个同名同艺人候选、同一目标被两首源曲目认领） |
+| `unmatched` | 目标平台无此曲 |
+| `unresolved` | 源曲目无法解析 |
+
+退出码：`0` 成功；`1` 拒绝继续（`Failure`）；`2` 用法错误；`3` 同步中止（`report.aborted`）；`4` 鉴权失效（`AuthFailure`）。
+
+## 7. 状态机不变量与实现位置（供 TLA+/TLC 建模）
+
+| 不变量 | 落点 |
+| --- | --- |
+| **I1 永不重复写** | `ledger.ts:decideWrite`（`confirmed`/`suppressed` 一律 skip；无记录先落盘 `pending` 再返回 `write`）；**目标曲目维度索引** `ledger.ts:entriesByTarget` / `aliasBlocker`（任一源编号对同一 `targetKey` 已 `confirmed`/`suppressed` → 其他源编号一律 skip，**不得绕过**）；`engine.ts:buildPlan` 的 `claimed` 集合（同一目标候选只认领一次）；`ledger.ts:recordAttempt` 只允许 `pending` 且先落盘；**并发互斥** `store.ts:withScopeLock`（进程内队列 + `O_EXCL` 文件锁，拿锁后重新 `openLedger`）；`store.ts:acquireLock` **只删确认已死进程的锁**（`pidAlive(pid) === false`）或内容损坏且超时的锁，**持锁进程仍存活时绝不因超过 `LOCK_STALE_MS` 而删锁**（防时钟偏移/长同步下的双进程重复写） |
+| **I2 不明状态绝不盲写** | `ledger.ts:decideWrite` 对 `pending` 只返回 `recover`/`gate`，并 `check` 目标凭据一致（**拒绝换版本**）；`engine.ts:runSync` pending 分支先 `target.has(entry.targetRef)` 回读：已收藏→`confirm`（不重发）；未收藏→按 `ledger.ts:canResend` 判定，两种情形严格区分：① **`attempts === 0`（从未发出过任何写请求）**：首次落盘 `pending` 后就崩溃，重启回读确认目标未收藏后**允许发出首次写入**（这不是重发）；② **`attempts >= 1`（已发出过写请求）**：**只有 `lastOutcome === 'rejected'`（明确未落库）且 `attempts < MAX_ATTEMPTS=2` 才允许用同一凭据重发一次**；任何结果未知（丢响应/超时/5xx、**200 `{}` 残缺包络**、**写后查号 401/`AuthFailure`**，`lastOutcome === 'unknown'`）**一律冻结 `pending` 待人工核对，绝不重发**；其他源编号命中同一目标的 `pending` 只回读不写 |
+| **I3 只增不删 & 取消抑制** | 全程只有 `target.add`，没有任何删除/取消收藏调用；源取消喜欢只会让该曲不再出现在计划里；`ledger.ts:suppress`（要求 `confirmed`）+ `engine.ts` 的 `plan.suppressions` 落盘，`suppressed` 之后 `decideWrite` 永久 skip |
+| **I4 残缺快照/鉴权失效零写入** | `httpc.ts`：`401`/`403` → `AuthFailure`、空响应体拒绝当空列表；**三平台统一包络守卫** `adapters.ts:assertComplete`（`sodaEnvelope`/`neteaseEnvelope`/`qqEnvelope` 一律拒绝 `partial === true`、`success=false`、`error`、缺预期列表字段、空对象 `{}`）；汽水收藏分页游标重复、缺 `has_more`、声明还有更多却没有游标、出现重复曲目即抛 `Failure`（网易云/QQ 校验重复曲目）；**汽水系统喜欢探测遇 401/403/网络异常/空响应体判 `fatal` 并中止，绝不静默回退旧歌单**（`soda-select.ts:probeSodaSystemFavorites` / `resolveSodaSelection`）；`engine.ts:runSync` 写入前重查账号，任何异常 → `markAborted` 且不再发出写入；`ledger.ts:assertNoDestructiveEntry` 在 `buildPlan` 与 `sync` 打开账本后立即校验（出现未知/破坏性状态即中止，早于第一个写入请求） |
+| **I5 换号与选单硬隔离** | `store.ts:scopeOf`/`ledgerFile`（源平台+源账号+源选单+目标平台+目标账号，任一变化即换作用域）；`engine.ts:assertSessionAccount`（会话账号与实际账号不符即中止）；`runSync` 写入前再次核对源/目标账号；**计划阶段期望账号透传** `adapters.ts:ExpectedAccounts` → `target.add`/`target.has`：发请求前取到的桥账号/会话与期望不一致立即 `AuthFailure` 中止零写入，写入后复核不一致按**结果未知**处理（保持 `pending`、不得记 `confirmed`）；`soda-select.ts` 未确认的疑似自建列表绝不自动选中 |
+
+## 8. 离线回环自测
+
+```bash
+bash verify.sh          # 语法闸门 + 类型检查 + 21 场景自测 + 六向入口自检
+node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
+```
+
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**21/21 场景通过，共 544 项断言**。
+
+| 场景 | 覆盖 |
+| --- | --- |
+| 三平台六向只读差异预览 6/6 | 六个方向都出计划，预览写入 0 次、账本 0 个 |
+| 汽水同名自建「我喜欢」歌单拦截 | 未确认零写入；疑似歌单需 `--i-verified`；改名后拒绝继续 |
+| 首曲写入丢响应 → pending → 重启先回读再决定 | I1/I2；重启后零重发 |
+| 写入结果未知（响应丢失/超时）→ 回读查无也不盲目重发 | I1/I2/I3；保持 `pending` 待人工核对 |
+| 平台明确拒绝（确定未落库）→ 回读确认未收藏 → 同凭据重发一次 | I2；`lastOutcome === 'rejected'` 才允许重发 |
+| 401、分页中断、残缺快照一律零写入 | I4；缺签名与写入 401 只留 `pending`、零生效写入 |
+| 换号隔离 | I5；旧账本哈希不变、选单按账号隔离 |
+| 源取消不删目标；目标被手动移出后 suppressed | I3 |
+| 同一目标候选只写一次；歧义与信息不足存疑零写 | I1/I4 |
+| 本地网页：二维码页、连接状态、六向预览只读、跨站拒绝、同步需确认 | 网页安全默认值 |
+| CLI 安全默认值 | `sync` 不带 `--yes` 只预览；状态文件权限收紧 |
+| **另一源编号指向同一目标曲目且处于 pending** | I1/I2；只回读、零写入、别名不得新建记录 |
+| **另一源编号指向同一目标曲目且已被用户移出** | I3；抑制按目标曲目生效、零写入零请求 |
+| **丢响应已落库 → 用户手动移出目标 → 重启回读查无** | I1/I3；不得重发（避免把用户删掉的曲目写回） |
+| **两个并发 `sync` 同一作用域** | I1；进程内队列 + 文件锁，每首只写一次、合计写入 2 次 |
+| **QQ / 汽水残缺包络（partial、空对象）** | I4；7 个组合全部中止，写入 0 次、账本 0 个 |
+| **汽水系统喜欢探测 401/403/空响应** | I4；必须中止，绝不静默回退旧歌单 |
+| **写入途中换号（QQ 写前、QQ/网易云/汽水 写后）** | I5；写前零写入中止，写后按结果未知保持 `pending` |
+| **写请求已发出后的异常（200 `{}` 残缺确认 / 写后查号 401）** | I1/I2；三平台 6 个组合一律判结果未知：保持 `pending`、`lastOutcome === 'unknown'`、用户移出目标后重启也**零重发** |
+| **活进程锁不得被超时强删** | I1；存活 pid 的旧锁（>10 分钟）必须拒绝进入，死 pid 的锁才能清理 |
+| **`attempts === 0` 崩溃重启契约** | I2；首次落盘后从未发出请求，重启回读查无后允许首次写入；`attempts >= 1` 只有 `rejected` 才重发 |
+
+## 9. 冻结与校验
+
+```bash
+sha256sum -c SHA256SUMS     # 校验冻结文件
+```
+
+`SHA256SUMS` **不包含** `node_modules/`（可用 `npm ci` 重建）与 `selftest-report.json`（运行时产物，每次自测重写）。
+
+## 10. 文件职责
+
+| 文件 | 职责 |
+| --- | --- |
+| `core.ts` | 平台枚举、六向常量、`Failure`/`check` |
+| `store.ts` | 状态目录、原子写入、权限、账本作用域、**同一作用域同步互斥锁** |
+| `httpc.ts` | HTTP 客户端：Cookie 罐、401→`AuthFailure`、4xx→`RejectedFailure`（明确未执行）、空响应守卫、签名钩子 |
+| `platforms.ts` | 三平台基址、汽水参数与签名、本地桥可信性检查 |
+| `qqr.ts` | QQ ptlogin2 二维码生成与轮询（主机白名单、`hash33`） |
+| `qrcode.ts` | 纯本地二维码编码与 SVG/终端渲染 |
+| `login.ts` | 三平台扫码：取码、轮询、会话保存与读取 |
+| `adapters.ts` | 三平台适配器：账号、收藏快照、搜索、写入、是否已收藏 |
+| `soda-select.ts` | 汽水「我喜欢」来源判定、疑似判据、人工确认与指纹 |
+| `ledger.ts` | 写入账本状态机（`pending`/`confirmed`/`suppressed`） |
+| `engine.ts` | 计划生成（只读）与单向增量同步 |
+| `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
+| `cli.ts` | 命令行入口 |
+| `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
+| `selftest.ts` | 21 场景离线回环自测 |
+| `verify.sh` | 一键自测脚本 |

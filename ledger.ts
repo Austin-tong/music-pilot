@@ -1,0 +1,278 @@
+// 写入账本：把「同一曲目在目标平台至多成功写入一次」变成可核对的状态机。
+// 状态只有三种，迁移全部显式落盘（原子写），崩溃后重启看到的就是磁盘上的状态。
+//
+//   （无记录） --beginWrite--> pending --confirm--> confirmed
+//                                  |
+//                                  +--suppress--> suppressed
+//
+// 不变量落点：
+//   I1 永不重复写：confirmed / suppressed 的记录再次请求写入时，decideWrite 一律返回 skip；
+//                  同一目标曲目在一次计划里只会被认领一次。
+//   I2 不明状态绝不盲写：写入前先落盘 pending；pending 只能先回读（has），
+//                  回读确认才转 confirmed；回读为否也只允许用「同一个目标凭据」重发一次，
+//                  绝不允许换成另一个候选版本。
+//
+// 「首次写入」与「重发」的契约（与 README.md 完全一致）：
+//   · attempts === 0 —— 首次落盘 pending 后就崩溃，一个写请求都没发出过。
+//     重启回读确认目标确实未收藏后，允许发出首次写入（这不是重发）。
+//   · attempts >= 1 —— 已经发出过写请求。此后只有 lastOutcome === 'rejected'
+//     （明确未落库：写请求尚未发出，或平台明确拒绝且未执行）才允许用同一凭据重发一次；
+//     任何结果未知（丢响应 / 超时 / 5xx / 200 {} 残缺包络 / 写后查号失败）一律冻结 pending，绝不重发。
+//   I3 只增不删 & 取消抑制：账本没有任何删除目标收藏的动作；
+//                  confirmed 的目标曲目被用户移出后转 suppressed，不再补写。
+import { Failure, check } from './core.ts'
+import type { WriteRef } from './adapters.ts'
+import { ledgerFile, loadJson, saveJson } from './store.ts'
+
+export type EntryState = 'pending' | 'confirmed' | 'suppressed'
+
+/** 最近一次已发出写入请求的结局。 */
+export type AttemptOutcome =
+  /** 结果未知：丢响应 / 超时 / 5xx / 空响应体 / 非 JSON / 200 {} 残缺包络 / 写后查号失败——可能已经落库。 */
+  | 'unknown'
+  /** 明确未落库：写请求尚未发出（本地校验、账号复核），或平台明确拒绝且未执行（401/403、4xx、明确拒绝业务码）。 */
+  | 'rejected'
+
+export type LedgerEntry = {
+  /** 源平台曲目 ID。 */
+  sourceId: string
+  /** 写入目标平台的完整凭据（QQ 需要 qqId / songType，回读与重发都必须用它）。 */
+  targetRef: WriteRef
+  state: EntryState
+  /** 已经发出过多少次写入请求（含首次）。 */
+  attempts: number
+  /**
+   * 最近一次已发出请求的结局。缺省时按 unknown 保守处理（旧账本一律视为结果未知）。
+   * 只有 rejected 才允许在回读查无后重发。
+   */
+  lastOutcome?: AttemptOutcome
+  reason: string
+  updatedAt: number
+}
+
+export type Ledger = {
+  version: 1
+  /** 作用域：源/目标平台 + 双方账号 + 双方选单。任一项变化即换一本账本（I5）。 */
+  scope: string
+  entries: Record<string, LedgerEntry>
+}
+
+/** 首次写入 + 最多一次同凭据重发。超过后保持 pending 等待人工核对，绝不再发。 */
+export const MAX_ATTEMPTS = 2
+
+export function openLedger(scope: string): Ledger {
+  const stored = loadJson<Ledger>(ledgerFile(scope))
+  if (!stored) return { version: 1, scope, entries: {} }
+  check(stored.version === 1, `账本版本不受支持：${ledgerFile(scope)}`)
+  check(stored.scope === scope, `账本作用域与请求不符：${ledgerFile(scope)}`)
+  check(stored.entries && typeof stored.entries === 'object' && !Array.isArray(stored.entries), `账本条目损坏：${ledgerFile(scope)}`)
+  for (const [key, entry] of Object.entries(stored.entries)) {
+    check(entry && typeof entry === 'object', `账本条目损坏：${key}`)
+    check(entry.sourceId === key, `账本条目标识不一致：${key}`)
+    check(entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'suppressed', `账本条目状态非法：${key}`)
+    check(entry.targetRef && typeof entry.targetRef.id === 'string' && entry.targetRef.id.length > 0, `账本条目缺少目标凭据：${key}`)
+    check(Number.isSafeInteger(entry.attempts) && entry.attempts >= 0, `账本条目写入次数非法：${key}`)
+    check(
+      entry.lastOutcome === undefined || entry.lastOutcome === 'unknown' || entry.lastOutcome === 'rejected',
+      `账本条目写入结局非法：${key}`,
+    )
+  }
+  return stored
+}
+
+export function saveLedger(ledger: Ledger): void {
+  saveJson(ledgerFile(ledger.scope), ledger)
+}
+
+export function entryOf(ledger: Ledger, sourceId: string): LedgerEntry | undefined {
+  return ledger.entries[sourceId]
+}
+
+export function countByState(ledger: Ledger): Record<EntryState, number> {
+  const counts: Record<EntryState, number> = { pending: 0, confirmed: 0, suppressed: 0 }
+  for (const entry of Object.values(ledger.entries)) counts[entry.state] += 1
+  return counts
+}
+
+export type WriteDecision =
+  | { action: 'write'; entry: LedgerEntry }
+  | { action: 'recover'; entry: LedgerEntry }
+  /** 另一源编号对同一目标曲目处于 pending：只能走该目标的恢复/人工确认门禁，绝不绕过回读直接写。 */
+  | { action: 'gate'; entry: LedgerEntry; reason: string }
+  | { action: 'skip'; entry: LedgerEntry; reason: string }
+
+/** 目标曲目维度的索引键：账本按它做「同一目标曲目至多一条生效记录」的跨源编号门禁。 */
+export function targetKeyOf(ref: WriteRef): string {
+  return ref.id
+}
+
+/** 账本里所有指向同一目标曲目的记录（可能来自不同源编号）。 */
+export function entriesByTarget(ledger: Ledger, targetId: string): LedgerEntry[] {
+  return Object.values(ledger.entries).filter((entry) => entry.targetRef.id === targetId)
+}
+
+/**
+ * 另一个源编号对同一目标曲目的记录（别名门禁）。
+ * 优先级 pending > suppressed > confirmed：
+ *   pending    → 必须走该目标的恢复/人工确认门禁（回读），绝不绕过直接写；
+ *   suppressed → 用户已把目标曲目移出，任何源编号都不得绕过抑制补写；
+ *   confirmed  → 目标曲目已经写过，不得重复写。
+ */
+export function aliasBlocker(ledger: Ledger, ref: WriteRef, sourceId: string): LedgerEntry | undefined {
+  const others = entriesByTarget(ledger, targetKeyOf(ref)).filter((entry) => entry.sourceId !== sourceId)
+  return (
+    others.find((entry) => entry.state === 'pending') ??
+    others.find((entry) => entry.state === 'suppressed') ??
+    others.find((entry) => entry.state === 'confirmed')
+  )
+}
+
+/**
+ * 最近一次已发出请求的结局；旧账本缺字段时保守视为「结果未知」。
+ * attempts === 0 表示从未发出过任何写请求（'none'）：那是「首次写入」而不是重发。
+ */
+export function outcomeOf(entry: LedgerEntry): 'none' | AttemptOutcome {
+  if (entry.attempts <= 0) return 'none'
+  return entry.lastOutcome ?? 'unknown'
+}
+
+/**
+ * 写入前的唯一决策入口。
+ * - 无记录：先落盘 pending（attempts = 0，尚未发出任何请求），再返回 write（调用方随后才发请求）。
+ * - pending：只返回 recover，调用方必须先回读；并且拒绝任何与已落盘凭据不同的目标。
+ *   回读查无后能不能再发请求，由 canResend 判定：attempts === 0 允许首次写入；
+ *   attempts >= 1 只有 lastOutcome === 'rejected'（明确未落库）才允许同一凭据重发。
+ * - confirmed / suppressed：一律 skip。
+ */
+export function decideWrite(ledger: Ledger, sourceId: string, ref: WriteRef): WriteDecision {
+  const existing = ledger.entries[sourceId]
+  if (!existing) {
+    // 目标维度门禁：别的源编号已经对同一目标曲目有过记录时，绝不允许绕过。
+    const alias = aliasBlocker(ledger, ref, sourceId)
+    if (alias) {
+      if (alias.state === 'pending') {
+        return {
+          action: 'gate',
+          entry: alias,
+          reason: `另一源编号 ${alias.sourceId} 对同一目标曲目 ${ref.id} 存在未确认的写入记录：必须先回读或人工确认，拒绝绕过门禁直接写入`,
+        }
+      }
+      return {
+        action: 'skip',
+        entry: alias,
+        reason:
+          alias.state === 'suppressed'
+            ? `目标曲目 ${ref.id} 已被用户移出（源 ${alias.sourceId} 记录为 suppressed），其他源编号不得绕过抑制补写`
+            : `目标曲目 ${ref.id} 已由源 ${alias.sourceId} 写入成功（confirmed），拒绝重复写`,
+      }
+    }
+    const entry: LedgerEntry = {
+      sourceId,
+      targetRef: { ...ref },
+      state: 'pending',
+      attempts: 0,
+      reason: '已登记待写入，尚未发出请求',
+      updatedAt: Date.now(),
+    }
+    ledger.entries[sourceId] = entry
+    saveLedger(ledger)
+    return { action: 'write', entry }
+  }
+  if (existing.state === 'confirmed') {
+    return { action: 'skip', entry: existing, reason: '账本记录已写入成功，拒绝重复写' }
+  }
+  if (existing.state === 'suppressed') {
+    return { action: 'skip', entry: existing, reason: '目标曲目已被用户移出，处于抑制状态，不再补写' }
+  }
+  // pending：绝不允许换成另一个候选版本。
+  check(
+    existing.targetRef.id === ref.id && (existing.targetRef.qqId ?? '') === (ref.qqId ?? '') && (existing.targetRef.songType ?? 0) === (ref.songType ?? 0),
+    `曲目 ${sourceId} 存在未确认的写入记录，其目标凭据与本次计划不一致：拒绝换版本写入（零写入）`,
+  )
+  return { action: 'recover', entry: existing }
+}
+
+/**
+ * 发出一次写入请求前调用：attempts+1 并落盘，崩溃后也知道「可能已发出」。
+ * 从这一刻起 attempts >= 1：后续只有明确未落库（markRejected）才允许重发。
+ */
+export function recordAttempt(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'pending', `曲目 ${sourceId} 不处于 pending，拒绝再次发请求`)
+  entry.attempts += 1
+  // 请求一旦登记就按「结果未知」落盘：崩溃或丢响应后绝不能当它没发过。
+  entry.lastOutcome = 'unknown'
+  entry.reason = reason
+  entry.updatedAt = Date.now()
+  saveLedger(ledger)
+  return entry
+}
+
+export function canResend(entry: LedgerEntry): boolean {
+  if (entry.state !== 'pending') return false
+  if (entry.attempts >= MAX_ATTEMPTS) return false
+  const outcome = outcomeOf(entry)
+  // attempts === 0（'none'）：从未发出过写请求，重启回读确认未收藏后允许发出首次写入。
+  // attempts >= 1：只有 lastOutcome === 'rejected'（明确未落库）才允许用同一凭据重发一次。
+  // 任何结果未知（丢响应 / 超时 / 5xx / 200 {} 残缺包络 / 写后查号失败）一律不重发：
+  // 回读查无可能只是用户把目标曲目移出了收藏，盲目补写会破坏 I1/I3。
+  return outcome === 'none' || outcome === 'rejected'
+}
+
+/**
+ * 明确未落库后调用：只有这种结局才允许后续在回读查无后用同一凭据重发一次。
+ * 只能用于「写请求尚未发出」与「平台明确拒绝且未执行」两类；
+ * 写请求已发出后的任何异常（200 {} 残缺包络、写后查号 401/AuthFailure 等）绝不允许调用它。
+ */
+export function markRejected(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'pending', `曲目 ${sourceId} 不处于 pending，拒绝标记结局`)
+  entry.lastOutcome = 'rejected'
+  entry.reason = reason
+  entry.updatedAt = Date.now()
+  saveLedger(ledger)
+  return entry
+}
+
+export function confirm(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'pending', `曲目 ${sourceId} 不处于 pending，拒绝直接确认`)
+  entry.state = 'confirmed'
+  entry.reason = reason
+  entry.updatedAt = Date.now()
+  saveLedger(ledger)
+  return entry
+}
+
+export function suppress(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  // 只有「曾经写入成功」的记录才允许转抑制；pending 必须先回读确认，绝不能直接抑制。
+  check(entry.state === 'confirmed', `曲目 ${sourceId} 不处于 confirmed，拒绝直接抑制`)
+  entry.state = 'suppressed'
+  entry.reason = reason
+  entry.updatedAt = Date.now()
+  saveLedger(ledger)
+  return entry
+}
+
+/** 只读校验：账本里不允许出现任何「删除目标收藏」的痕迹（I3 的可核对断言）。 */
+export function assertNoDestructiveEntry(ledger: Ledger): void {
+  for (const entry of Object.values(ledger.entries)) {
+    check(entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'suppressed', '账本出现未知状态')
+  }
+}
+
+export function ledgerSummary(ledger: Ledger): string {
+  const counts = countByState(ledger)
+  return `作用域 ${ledger.scope}：待确认 ${counts.pending}，已写入 ${counts.confirmed}，已抑制 ${counts.suppressed}`
+}
+
+export function describeRef(ref: WriteRef): string {
+  return ref.qqId ? `${ref.id}（qqId=${ref.qqId}${ref.songType === undefined ? '' : `, songType=${ref.songType}`}）` : ref.id
+}
+
+export class LedgerFailure extends Failure {}

@@ -1,0 +1,374 @@
+// 三平台扫码登录：二维码生成、状态轮询、本地会话保存与过期重登。
+// 统一入口 startQr / pollQr，CLI 与本地网页共用。
+import { createHash, randomBytes } from 'node:crypto'
+import { HttpClient } from './httpc.ts'
+import { Failure, check, type Platform } from './core.ts'
+import {
+  SODA_API,
+  SODA_PASSPORT_UA,
+  QQ_BASE,
+  NETEASE_BASE,
+  assertBridgeTrusted,
+  hasSodaSession,
+  newSodaPassportSession,
+  sodaPassportParams,
+  qqClient,
+  type SodaPassportSession,
+} from './platforms.ts'
+import { checkQqQr, createQqQr } from './qqr.ts'
+import { loadJson, saveJson, sessionFile } from './store.ts'
+
+export type QrStatus = 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'failed'
+
+export type QrHandle = {
+  platform: Platform
+  /** 轮询凭证：网易云 unikey、汽水 token、QQ qrsig。 */
+  key: string
+  /** 平台直接下发的二维码图片（data URL）。 */
+  image: string | null
+  /** 需要本地渲染成二维码的地址（汽水只给 token）。 */
+  url: string | null
+  createdAt: number
+  expiresAt: number
+  message: string
+  soda?: { session: SodaPassportSession; jar: Map<string, string>; bridge: string | null }
+  netease?: { cookie: string | null }
+  qq?: { bridgeCookie: string | null }
+}
+
+export type QrPoll = {
+  status: QrStatus
+  message: string
+  cookie?: string
+  nickname?: string
+  /** 上游要求冷却多久再轮询（汽水限流）。 */
+  retryAfterMs?: number
+}
+
+export type StoredSession = {
+  platform: Platform
+  cookie: string
+  bridgeCookie?: string
+  accountId?: string
+  nickname?: string
+  savedAt: number
+  source: 'qr'
+}
+
+const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const
+
+function bizTraceId(): string {
+  return randomBytes(4).toString('hex')
+}
+
+function decodePng(dataUrl: string, what: string): void {
+  check(dataUrl.startsWith('data:image/png;base64,'), `${what}不是 PNG data URL，拒绝展示`)
+  const bytes = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64')
+  check(bytes.length > 64 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47, `${what}不是合法 PNG`)
+}
+
+function asObject(value: unknown, what: string): Record<string, unknown> {
+  check(value && typeof value === 'object' && !Array.isArray(value), `${what}不是对象，拒绝继续`)
+  return value as Record<string, unknown>
+}
+
+// ───────────────────────── 网易云（本地 api-enhanced 桥） ─────────────────────────
+
+async function startNetease(): Promise<QrHandle> {
+  assertBridgeTrusted('netease', NETEASE_BASE)
+  const client = new HttpClient({ base: NETEASE_BASE, headers: { Referer: 'https://music.163.com/' }, timeoutMs: 20_000 })
+  const keyPayload = asObject(await client.get('/login/qr/key'), '网易云二维码 key 响应')
+  const keyData = asObject(keyPayload.data, '网易云二维码 key 数据')
+  const unikey = keyData.unikey
+  check(typeof unikey === 'string' && /^[A-Za-z0-9]{8,128}$/.test(unikey), '网易云未下发可用的 unikey')
+  const createPayload = asObject(await client.get('/login/qr/create', { key: unikey, qrimg: 'true' }), '网易云二维码响应')
+  const createData = asObject(createPayload.data, '网易云二维码数据')
+  const image = createData.qrimg
+  check(typeof image === 'string', '网易云未下发二维码图片')
+  decodePng(image, '网易云二维码')
+  const now = Date.now()
+  return {
+    platform: 'netease',
+    key: unikey,
+    image,
+    url: null,
+    createdAt: now,
+    expiresAt: now + QR_TTL_MS.netease,
+    message: '请用网易云音乐 App 扫码并确认登录',
+    netease: { cookie: null },
+  }
+}
+
+async function pollNetease(handle: QrHandle): Promise<QrPoll> {
+  const client = new HttpClient({ base: NETEASE_BASE, headers: { Referer: 'https://music.163.com/' }, timeoutMs: 20_000 })
+  const payload = asObject(await client.get('/login/qr/check', { key: handle.key }), '网易云扫码状态响应')
+  const code = payload.code
+  check(typeof code === 'number', '网易云扫码状态缺少 code')
+  if (code === 800) return { status: 'expired', message: '二维码已过期，请重新生成' }
+  if (code === 801) return { status: 'waiting', message: '等待扫码' }
+  if (code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' }
+  if (code !== 803) return { status: 'failed', message: `网易云扫码失败（code=${String(code)}）` }
+  const bodyCookie = typeof payload.cookie === 'string' ? payload.cookie : ''
+  const cookie = bodyCookie.includes('MUSIC_U=') ? bodyCookie : client.cookieHeader()
+  check(cookie.includes('MUSIC_U='), '网易云已确认但未拿到 MUSIC_U，会话不可用')
+  if (handle.netease) handle.netease.cookie = cookie
+  return { status: 'confirmed', message: '登录成功', cookie }
+}
+
+// ───────────────────────── 汽水（护照扫码） ─────────────────────────
+
+type PassportResult = { payload: Record<string, unknown>; cookie: string }
+
+async function passportDirect(
+  session: SodaPassportSession,
+  jar: Map<string, string>,
+  method: 'GET' | 'POST',
+  path: string,
+  extra: Record<string, string>,
+  form: Record<string, string> | null,
+): Promise<PassportResult> {
+  const biz = bizTraceId()
+  const client = new HttpClient({
+    base: SODA_API,
+    jar,
+    headers: {
+      Accept: 'application/json, text/javascript',
+      'User-Agent': SODA_PASSPORT_UA,
+      'x-tt-passport-verify-portrait': session.verify_portrait_id,
+      'x-tt-passport-trace-id': biz,
+    },
+    params: () => sodaPassportParams(session, biz),
+    timeoutMs: 30_000,
+  })
+  const payload =
+    method === 'GET'
+      ? await client.get(path, extra)
+      : await client.post(path, extra, form ? { kind: 'form', value: form } : undefined)
+  return { payload: asObject(payload, '汽水护照响应'), cookie: client.cookieHeader() }
+}
+
+/** 本地桥模式：请求交给跑着官方安全组件的页面代发，Cookie 留在那个上下文里。 */
+async function passportBridge(
+  endpoint: string,
+  session: SodaPassportSession,
+  jar: Map<string, string>,
+  method: 'GET' | 'POST',
+  path: string,
+  extra: Record<string, string>,
+  form: Record<string, string> | null,
+): Promise<PassportResult> {
+  const biz = bizTraceId()
+  const params = new URLSearchParams({ ...sodaPassportParams(session, biz), ...extra })
+  const url = `${SODA_API}${path}?${params.toString()}`
+  const headers: Record<string, string> = {
+    Accept: 'application/json, text/javascript',
+    'User-Agent': SODA_PASSPORT_UA,
+    'x-tt-passport-verify-portrait': session.verify_portrait_id,
+    'x-tt-passport-trace-id': biz,
+  }
+  let body: string | null = null
+  if (form) {
+    body = new URLSearchParams(form).toString()
+    headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    headers['x-ss-stub'] = createHash('md5').update(body).digest('hex').toUpperCase()
+  }
+  let response: Response
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, url, headers, body, msToken: session.ms_token }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(300_000),
+    })
+  } catch (error) {
+    throw new Failure(`汽水扫码本地桥不可用：${(error as Error).message}`)
+  }
+  check(response.ok, `汽水扫码本地桥返回 HTTP ${response.status}`)
+  const result = asObject(await response.json(), '汽水扫码本地桥响应')
+  check(result.ok === true, `汽水扫码本地桥拒绝请求：${String(result.error ?? '未知原因')}`)
+  jar.clear()
+  for (const item of Array.isArray(result.cookies) ? result.cookies : []) {
+    const pair = asObject(item, '汽水扫码本地桥 Cookie')
+    if (typeof pair.name === 'string' && typeof pair.value === 'string') jar.set(pair.name, pair.value)
+  }
+  const text = typeof result.body === 'string' ? result.body : ''
+  check(text.trim().length > 0, '汽水扫码本地桥返回空响应，不能当作未登录')
+  let payload: unknown
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    throw new Failure('汽水扫码本地桥返回的不是 JSON')
+  }
+  const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
+  return { payload: asObject(payload, '汽水护照响应'), cookie }
+}
+
+async function sodaPassport(
+  handle: QrHandle,
+  method: 'GET' | 'POST',
+  path: string,
+  extra: Record<string, string>,
+  form: Record<string, string> | null,
+): Promise<PassportResult> {
+  const soda = handle.soda
+  check(soda, '汽水扫码会话缺失')
+  return soda.bridge
+    ? passportBridge(soda.bridge, soda.session, soda.jar, method, path, extra, form)
+    : passportDirect(soda.session, soda.jar, method, path, extra, form)
+}
+
+async function startSoda(): Promise<QrHandle> {
+  const session = newSodaPassportSession()
+  const jar = new Map<string, string>()
+  const bridge = process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE ?? null
+  const handle: QrHandle = {
+    platform: 'soda',
+    key: '',
+    image: null,
+    url: null,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + QR_TTL_MS.soda,
+    message: '请用汽水音乐 App 扫码并确认登录',
+    soda: { session, jar, bridge },
+  }
+  const { payload } = await sodaPassport(handle, 'GET', '/passport/web/get_qrcode/', {
+    next: SODA_API,
+    need_logo: 'false',
+    need_short_url: 'false',
+    is_new_login: '1',
+  }, null)
+  const data = asObject(payload.data ?? {}, '汽水二维码数据')
+  const token = typeof data.token === 'string' ? data.token.trim() : ''
+  const errorCode = Number(data.error_code ?? 0)
+  check(payload.message === 'success' && errorCode === 0 && token.length > 0, `汽水二维码创建失败（error_code=${String(data.error_code ?? '空')}）`)
+  session.token = token
+  const expire = Number(data.expire_time ?? 0)
+  session.expire_time = Number.isFinite(expire) ? expire : 0
+  handle.key = token
+  handle.expiresAt = session.expire_time > 1e12 ? session.expire_time : session.expire_time > 1e9 ? session.expire_time * 1000 : handle.createdAt + QR_TTL_MS.soda
+  const scan = new URL('https://bff-pc.qishui.com/light/invoke/scan_login')
+  scan.searchParams.set('token', token)
+  scan.searchParams.set('os', 'Windows')
+  scan.searchParams.set('computer_name', 'musicpilot')
+  handle.url = scan.toString()
+  return handle
+}
+
+async function pollSoda(handle: QrHandle): Promise<QrPoll> {
+  const session = handle.soda?.session
+  check(session && session.token, '汽水扫码会话缺少 token，请重新生成二维码')
+  const { payload, cookie } = await sodaPassport(handle, 'POST', '/passport/web/check_qrconnect/', {}, {
+    need_logo: 'false',
+    need_short_url: 'false',
+    is_frontier: 'true',
+    token: session.token,
+    is_new_login: '1',
+    next: SODA_API,
+  })
+  const data = asObject(payload.data ?? {}, '汽水扫码状态数据')
+  const rawStatus = typeof data.status === 'string' ? data.status : String(data.status ?? '')
+  const errorCode = Number(data.error_code ?? 0)
+  const description = typeof data.description === 'string' ? data.description : ''
+  // 判定登录成功的唯一标准是会话 Cookie，而不是状态字段。
+  if (hasSodaSession(cookie)) return { status: 'confirmed', message: '登录成功', cookie }
+  if (errorCode === 2 || ['expired', 'expire', 'timeout'].includes(rawStatus)) {
+    return { status: 'expired', message: '二维码已过期，请重新生成' }
+  }
+  if (errorCode === 7) {
+    return { status: 'waiting', message: '汽水正在确认登录（上游限流），请稍候…', retryAfterMs: 60_000 }
+  }
+  if (errorCode === 2046) {
+    return {
+      status: 'failed',
+      message: '汽水要求二次验证（error_code=2046）。本版本未实现验证窗口，请改用本地桥签名页（MUSICPILOT_SODA_PASSPORT_BRIDGE）或稍后重试。',
+    }
+  }
+  if (errorCode !== 0 && !description.includes('访问太频繁') && !description.includes('操作频繁')) {
+    return { status: 'failed', message: description || `汽水扫码失败（error_code=${errorCode}）` }
+  }
+  if (rawStatus === 'scanned' || rawStatus === '2') return { status: 'scanned', message: '已扫码，请在手机上确认' }
+  return { status: 'waiting', message: '等待扫码' }
+}
+
+// ───────────────────────── QQ（ptlogin2 → 本地桥写入票据） ─────────────────────────
+
+async function startQq(): Promise<QrHandle> {
+  assertBridgeTrusted('qq', QQ_BASE)
+  const { key, image } = await createQqQr()
+  const now = Date.now()
+  return {
+    platform: 'qq',
+    key,
+    image,
+    url: null,
+    createdAt: now,
+    expiresAt: now + QR_TTL_MS.qq,
+    message: '请用 QQ 扫码并确认登录',
+    qq: { bridgeCookie: null },
+  }
+}
+
+async function pollQq(handle: QrHandle): Promise<QrPoll> {
+  const state = await checkQqQr(handle.key)
+  if (state.status !== 'confirmed') {
+    return state.status === 'expired'
+      ? { status: 'expired', message: '二维码已过期，请重新生成' }
+      : state.status === 'scanned'
+        ? { status: 'scanned', message: '已扫码，请在手机上确认' }
+        : { status: 'waiting', message: '等待扫码' }
+  }
+  const jar = new Map<string, string>()
+  const client = qqClient('', jar)
+  const result = asObject(await client.post('/api/qq/login/cookie', undefined, { kind: 'json', value: { cookie: state.cookie } }), 'QQ 桥写入票据响应')
+  check(result.error === undefined && result.success !== false, `QQ 桥拒绝登录票据：${String(result.error ?? '未知原因')}`)
+  if (handle.qq) handle.qq.bridgeCookie = client.cookieHeader()
+  return { status: 'confirmed', message: '登录成功', cookie: state.cookie, nickname: state.nickname }
+}
+
+// ───────────────────────── 统一入口 ─────────────────────────
+
+export async function startQr(platform: Platform): Promise<QrHandle> {
+  if (platform === 'netease') return startNetease()
+  if (platform === 'soda') return startSoda()
+  return startQq()
+}
+
+export async function pollQr(handle: QrHandle): Promise<QrPoll> {
+  if (Date.now() > handle.expiresAt && handle.platform !== 'soda') {
+    return { status: 'expired', message: '二维码已过期，请重新生成' }
+  }
+  if (handle.platform === 'netease') return pollNetease(handle)
+  if (handle.platform === 'soda') return pollSoda(handle)
+  return pollQq(handle)
+}
+
+// ───────────────────────── 会话保存与读取 ─────────────────────────
+
+export function saveSession(platform: Platform, cookie: string, extra: { bridgeCookie?: string; accountId?: string; nickname?: string } = {}): StoredSession {
+  check(cookie.trim().length > 0, '会话 Cookie 为空，拒绝保存')
+  const session: StoredSession = {
+    platform,
+    cookie,
+    ...(extra.bridgeCookie ? { bridgeCookie: extra.bridgeCookie } : {}),
+    ...(extra.accountId ? { accountId: extra.accountId } : {}),
+    ...(extra.nickname ? { nickname: extra.nickname } : {}),
+    savedAt: Date.now(),
+    source: 'qr',
+  }
+  saveJson(sessionFile(platform), session)
+  return session
+}
+
+export function loadSession(platform: Platform): StoredSession | null {
+  const session = loadJson<StoredSession>(sessionFile(platform))
+  if (!session) return null
+  check(session.platform === platform && typeof session.cookie === 'string' && session.cookie.length > 0, `会话文件与平台不符：${sessionFile(platform)}`)
+  return session
+}
+
+export function requireSession(platform: Platform): StoredSession {
+  const session = loadSession(platform)
+  check(session, `${platform} 尚未登录，请先执行：node cli.ts login ${platform}`)
+  return session
+}

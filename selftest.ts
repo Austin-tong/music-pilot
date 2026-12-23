@@ -1,0 +1,1669 @@
+// 离线回环自测：不碰任何真实账号，不写任何真实收藏。
+// 所有行为都通过 CLI 子进程驱动（真实进程边界 = 真实「重启」），仿真器只监听 127.0.0.1。
+// 覆盖：六向只读预览 6/6、汽水同名自建单拦截、首曲丢响应重启恢复、结果未知不重发、明确拒绝才重发、
+//       401/分页中断零写、换号隔离、源取消/目标移除抑制、同一候选只写一次、存疑零写、
+//       本地网页只读与同步触发、别名 pending/suppressed 门禁、丢响应后用户移出不重发、并发同步互斥、
+//       QQ/汽水残缺包络零写入、汽水探测失败不回退、写入途中换号、
+//       写请求已发出后的异常（200 {} / 写后查号 401）判结果未知、活进程锁不得被超时强删、
+//       attempts === 0 首次写入与 attempts >= 1 重发契约。
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Emulator, type EmuTrack, type PlatformName, type Stats } from './emulators.ts'
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type Json = any
+
+const ROOT = dirname(fileURLToPath(import.meta.url))
+const PLATFORM_LIST: PlatformName[] = ['soda', 'netease', 'qq']
+
+// ───────────────────────── 测试曲目（跨平台同一录音） ─────────────────────────
+const SONGS = {
+  A: { title: '晨光', artist: '林一', ms: 210_000, album: '晨光专辑' },
+  B: { title: '夜航', artist: '林一', ms: 195_000, album: '夜航专辑' },
+  C: { title: '潮汐', artist: '苏二', ms: 240_000, album: '潮汐专辑' },
+  D: { title: '归途', artist: '苏二', ms: 180_000, album: '归途专辑' },
+  P1: { title: '试音', artist: '汽水自建', ms: 200_000, album: '自建专辑' },
+  P2: { title: '回声', artist: '汽水自建', ms: 205_000, album: '自建专辑' },
+  E: { title: '歧义', artist: '周三', ms: 220_000, album: '歧义专辑' },
+  F: { title: '残缺', artist: '', ms: 0, album: '' },
+} as const
+type SongKey = keyof typeof SONGS
+const SONG_ORDER: SongKey[] = ['A', 'B', 'C', 'D', 'P1', 'P2', 'E', 'F']
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+function idFor(platform: PlatformName, key: SongKey, variant = 0): string {
+  const n = pad2(SONG_ORDER.indexOf(key) + 1)
+  if (platform === 'soda') return `11${n}${variant}`
+  if (platform === 'netease') return `22${n}${variant}`
+  return `mid${key}${variant}`
+}
+function emuTrack(platform: PlatformName, key: SongKey, variant = 0): EmuTrack {
+  const song = SONGS[key]
+  const track: EmuTrack = { id: idFor(platform, key, variant), title: song.title, artist: song.artist, ms: song.ms, album: song.album }
+  if (platform === 'qq') {
+    track.qqId = `9${pad2(SONG_ORDER.indexOf(key) + 1)}${variant}`
+    track.songType = 0
+  }
+  return track
+}
+
+function setFavs(emu: Emulator, platform: PlatformName, keys: SongKey[], variant = 0): void {
+  emu.state[platform].favorites = keys.map((key) => emuTrack(platform, key, variant))
+}
+function setCatalog(emu: Emulator, platform: PlatformName, keys: SongKey[], variant = 0): void {
+  emu.state[platform].catalog = keys.map((key) => emuTrack(platform, key, variant))
+}
+function addSodaPlaylist(
+  emu: Emulator,
+  playlist: { id: string; title: string; isFavorite?: boolean; tracks: SongKey[]; ownerId?: string },
+): void {
+  emu.state.soda.playlists.push({
+    id: playlist.id,
+    title: playlist.title,
+    ownerId: playlist.ownerId ?? emu.state.soda.accountId,
+    ...(playlist.isFavorite === undefined ? {} : { isFavorite: playlist.isFavorite }),
+    tracks: playlist.tracks.map((key) => emuTrack('soda', key)),
+  })
+}
+function seedAccounts(emu: Emulator, ids: Partial<Record<PlatformName, string>> = {}): void {
+  emu.state.soda.accountId = ids.soda ?? '1001'
+  emu.state.soda.nickname = '汽水测试号'
+  emu.state.netease.accountId = ids.netease ?? '2001'
+  emu.state.netease.nickname = '网易测试号'
+  emu.state.qq.accountId = ids.qq ?? '3001'
+  emu.state.qq.nickname = 'QQ测试号'
+  emu.state.qq.bridgeLoggedIn = true
+}
+
+// ───────────────────────── 本地状态文件（父进程只读写文件，不加载被测模块） ─────────────────────────
+function writeSession(dir: string, platform: PlatformName, accountId: string): void {
+  const file = join(dir, 'sessions', `${platform}.json`)
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const session = {
+    platform,
+    cookie: `selftest-${platform}-music-cookie; __csrf=selftest`,
+    ...(platform === 'qq' ? { bridgeCookie: 'selftest-qq-bridge-cookie' } : {}),
+    accountId,
+    nickname: `selftest-${platform}`,
+    savedAt: Date.now(),
+    source: 'qr',
+  }
+  writeFileSync(file, JSON.stringify(session), { mode: 0o600 })
+}
+function writeSessions(dir: string, ids: Partial<Record<PlatformName, string>> = {}): void {
+  writeSession(dir, 'soda', ids.soda ?? '1001')
+  writeSession(dir, 'netease', ids.netease ?? '2001')
+  writeSession(dir, 'qq', ids.qq ?? '3001')
+}
+function readLedgers(dir: string): Array<{ scope: string; ledger: Json }> {
+  const folder = join(dir, 'ledgers')
+  if (!existsSync(folder)) return []
+  return readdirSync(folder)
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => ({ scope: name.replace(/\.json$/, ''), ledger: JSON.parse(readFileSync(join(folder, name), 'utf8')) as Json }))
+}
+function allEntries(dir: string): Array<{ scope: string; sourceId: string; entry: Json }> {
+  return readLedgers(dir).flatMap(({ scope, ledger }) =>
+    Object.entries((ledger.entries ?? {}) as Record<string, Json>).map(([sourceId, entry]) => ({ scope, sourceId, entry })),
+  )
+}
+function readSelection(dir: string): Json | null {
+  const file = join(dir, 'selections', 'soda.json')
+  if (!existsSync(file)) return null
+  return JSON.parse(readFileSync(file, 'utf8')) as Json
+}
+function hashFile(file: string): string {
+  return createHash('sha256').update(readFileSync(file)).digest('hex')
+}
+
+/** 直接改写账本文件里的某一条记录（模拟崩溃后的磁盘状态）。 */
+function patchEntry(dir: string, sourceId: string, patch: (entry: Json) => Json): boolean {
+  const folder = join(dir, 'ledgers')
+  if (!existsSync(folder)) return false
+  for (const name of readdirSync(folder).filter((item) => item.endsWith('.json'))) {
+    const file = join(folder, name)
+    const ledger = JSON.parse(readFileSync(file, 'utf8')) as Json
+    const entries = (ledger.entries ?? {}) as Record<string, Json>
+    if (!entries[sourceId]) continue
+    entries[sourceId] = patch(entries[sourceId])
+    writeFileSync(file, `${JSON.stringify(ledger, null, 2)}\n`, { mode: 0o600 })
+    return true
+  }
+  return false
+}
+
+/** 用一个独立进程去抢文件锁（真实跨进程边界），返回它的输出（ACQUIRED / REFUSED）。 */
+async function probeLock(dir: string, scope: string, timeoutMs: number): Promise<{ code: number; out: string }> {
+  const probe = join(dir, 'lock-probe.mjs')
+  writeFileSync(
+    probe,
+    [
+      `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
+      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `try { const handle = await acquireLock(${JSON.stringify(scope)}, { timeoutMs: ${timeoutMs} }); handle.release(); console.log('ACQUIRED') }`,
+      `catch (error) { console.log('REFUSED') }`,
+      '',
+    ].join('\n'),
+  )
+  const child = spawn(process.execPath, [probe], { cwd: ROOT, env: { ...process.env, MUSICPILOT_STATE: dir }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  child.stderr.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+  return { code, out: out.trim() }
+}
+
+// ───────────────────────── 子进程与 HTTP 工具 ─────────────────────────
+type Run = { code: number; stdout: string; stderr: string; json: Json }
+
+async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MUSICPILOT_STATE: dir,
+    MUSICPILOT_SODA_BASE: base,
+    MUSICPILOT_SODA_SEARCH_BASE: base,
+    MUSICPILOT_NETEASE_BASE: base,
+    MUSICPILOT_QQ_BASE: base,
+    QISHUI_SIGNER_URL: `${base}/sign`,
+    MUSICPILOT_SODA_REQUIRE_SIGNER: '1',
+    MUSICPILOT_SODA_DURATION_UNIT: 'ms',
+    MUSICPILOT_TRUST_BRIDGE: 'off',
+    ...extraEnv,
+  }
+  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (chunk) => {
+    stdout += String(chunk)
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr += String(chunk)
+  })
+  const timer = setTimeout(() => child.kill('SIGKILL'), 90_000)
+  const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+  clearTimeout(timer)
+  let json: Json = null
+  try {
+    json = JSON.parse(stdout)
+  } catch {
+    json = null
+  }
+  return { code, stdout, stderr, json }
+}
+
+function httpJson(
+  port: number,
+  options: { method?: string; path: string; headers?: Record<string, string>; body?: unknown },
+): Promise<{ status: number; text: string; json: Json }> {
+  return new Promise((resolve, reject) => {
+    const payload = options.body === undefined ? undefined : JSON.stringify(options.body)
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        method: options.method ?? 'GET',
+        path: options.path,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(payload ? { 'Content-Length': String(Buffer.byteLength(payload)) } : {}),
+          ...(options.headers ?? {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(chunk as Buffer))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let json: Json = null
+          try {
+            json = JSON.parse(text)
+          } catch {
+            json = null
+          }
+          resolve({ status: res.statusCode ?? 0, text, json })
+        })
+      },
+    )
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+
+// ───────────────────────── 场景框架 ─────────────────────────
+type Ctx = {
+  dir: string
+  emu: Emulator
+  base: string
+  cli: (args: string[], env?: Record<string, string>) => Promise<Run>
+  check: (cond: unknown, message: string) => void
+  eq: (actual: unknown, expected: unknown, message: string) => void
+  note: (message: string) => void
+  resetStats: () => void
+  /** 当前这一轮（自上次 resetStats 起）的仿真器计数。 */
+  now: () => Stats
+  /** 累计计数（含此前各轮），用于场景级不变量。 */
+  stats: () => { writes: number; writeAttempts: number; writeIds: string[]; unlikes: number; deletes: number; paths: string[] }
+  /** 清空仿真器与本地账本/选单，回到干净世界（已累计的计数保留）。 */
+  fresh: () => void
+  ledgers: () => Array<{ scope: string; ledger: Json }>
+  entries: () => Array<{ scope: string; sourceId: string; entry: Json }>
+  entry: (sourceId: string) => Json | undefined
+  selection: () => Json | null
+  sessions: (ids?: Partial<Record<PlatformName, string>>) => void
+  session: (platform: PlatformName, accountId: string) => void
+}
+
+type Scenario = { name: string; title: string; run: (ctx: Ctx) => Promise<void> }
+
+function assertNoDestructive(ctx: Ctx, where: string): void {
+  const stats = ctx.stats()
+  ctx.check(stats.deletes === 0, `${where}：不得发出任何 DELETE 请求（实际 ${stats.deletes}）`)
+  ctx.check(stats.unlikes === 0, `${where}：不得发出任何取消收藏请求（实际 ${stats.unlikes}）`)
+}
+
+function hasPath(paths: string[], needle: string): boolean {
+  return paths.some((path) => path.includes(needle))
+}
+
+// ───────────────────────── 场景 1：六向只读差异预览 6/6 ─────────────────────────
+const sixDirections: Scenario = {
+  name: 'six-directions',
+  title: '三平台六向只读差异预览 6/6',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', ['C'])
+    setFavs(emu, 'qq', ['D'])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A', 'B', 'C', 'D'])
+
+    const run = await ctx.cli(['preview-all', '--json'])
+    ctx.eq(run.code, 0, `preview-all 退出码应为 0（stderr：${run.stderr.trim()}）`)
+    const plans = run.json as Json[]
+    ctx.check(Array.isArray(plans) && plans.length === 6, `必须返回 6 个方向，实际 ${Array.isArray(plans) ? plans.length : '非数组'}`)
+    if (Array.isArray(plans)) {
+      const pairs = plans.map((plan) => `${plan.from}->${plan.to}`).sort().join(',')
+      ctx.eq(
+        pairs,
+        'netease->qq,netease->soda,qq->netease,qq->soda,soda->netease,soda->qq',
+        '六个方向必须正好是汽水↔网易云、汽水↔QQ、网易云↔QQ 的两两双向',
+      )
+      for (const plan of plans) {
+        const label = `${plan.from}->${plan.to}`
+        ctx.check(plan.readOnly === true, `${label} 必须标记 readOnly`)
+        ctx.check(Array.isArray(plan.items) && plan.items.length > 0, `${label} 必须有源曲目`)
+        ctx.check((plan.counts?.ready ?? 0) >= 1, `${label} 应至少找到 1 首可新增（实际 ${plan.counts?.ready}）`)
+        ctx.check(plan.suppressions !== undefined, `${label} 必须给出 suppressions 字段`)
+      }
+    }
+    ctx.eq(ctx.stats().writes, 0, '预览不得生效任何写入')
+    ctx.eq(ctx.stats().writeAttempts, 0, '预览不得发出任何写入请求')
+    ctx.eq(ctx.ledgers().length, 0, '预览不得创建或改写本地账本')
+    assertNoDestructive(ctx, '六向预览')
+    ctx.note(`六向预览完成：写入 0 次，账本 0 个`)
+  },
+}
+
+// ───────────────────────── 场景 2：汽水同名自建歌单拦截 ─────────────────────────
+const sodaInterception: Scenario = {
+  name: 'soda-selfmade-interception',
+  title: '汽水同名自建「我喜欢」歌单拦截（零写入）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    emu.state.soda.systemCollectionAvailable = false
+    setFavs(emu, 'soda', ['A'])
+    addSodaPlaylist(emu, { id: '9001', title: '我喜欢', isFavorite: true, tracks: ['P1', 'P2'] })
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['P1', 'P2'])
+    setFavs(emu, 'qq', [])
+
+    // 1) 未确认时预览必须拒绝，且零写入。
+    const preview = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(preview.code, 1, `未确认来源时 preview 必须失败（stderr：${preview.stderr.trim()}）`)
+    ctx.check(preview.stderr.includes('未确认汽水「我喜欢」来源'), '必须显式提示用户确认来源')
+    ctx.eq(ctx.stats().writes, 0, '拒绝时不得有任何写入生效')
+    ctx.eq(ctx.stats().writeAttempts, 0, '拒绝时不得发出任何写入请求')
+    ctx.eq(ctx.ledgers().length, 0, '拒绝时不得创建账本')
+    ctx.eq(ctx.selection(), null, '拒绝时不得落盘任何选单记录')
+
+    // 2) 同步同样必须拒绝。
+    const syncRun = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(syncRun.code, 1, `未确认来源时 sync 必须失败（stderr：${syncRun.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 0, '未确认来源时同步不得写入')
+
+    // 3) 候选列表必须把同名自建歌单标为疑似，且绝不自动选中。
+    const list = await ctx.cli(['select', 'soda', '--list', '--json'])
+    ctx.eq(list.code, 0, `select --list 应成功（stderr：${list.stderr.trim()}）`)
+    const candidates = list.json as Json[]
+    const suspect = Array.isArray(candidates) ? candidates.find((item) => item.id === '9001') : undefined
+    ctx.check(suspect !== undefined, '本人歌单列表必须包含 9001')
+    ctx.check(suspect?.suspect === true, '同名 + is_favorite 的歌单必须标为疑似自建')
+    ctx.check(
+      Array.isArray(suspect?.reasons) && suspect.reasons.some((reason: string) => reason.includes('我喜欢')) && suspect.reasons.some((reason: string) => reason.includes('is_favorite')),
+      `疑似原因必须同时点出名称与 is_favorite（实际 ${JSON.stringify(suspect?.reasons)}）`,
+    )
+    ctx.eq(ctx.selection(), null, '列目录不得自动选中任何歌单')
+
+    // 4) 系统判据不可用时，--confirm-system 必须拒绝。
+    const confirmSystem = await ctx.cli(['select', 'soda', '--confirm-system'])
+    ctx.eq(confirmSystem.code, 1, '系统判据不可用时 --confirm-system 必须拒绝')
+    ctx.eq(ctx.selection(), null, '拒绝后不得落盘选单')
+
+    // 5) 疑似歌单必须带 --i-verified 才能人工确认。
+    const confirmPlain = await ctx.cli(['select', 'soda', '--playlist', '9001', '--confirm'])
+    ctx.eq(confirmPlain.code, 1, '疑似自建歌单未加 --i-verified 时必须拒绝确认')
+    ctx.eq(ctx.selection(), null, '未核对时不得落盘选单')
+
+    const confirmVerified = await ctx.cli(['select', 'soda', '--playlist', '9001', '--confirm', '--i-verified'])
+    ctx.eq(confirmVerified.code, 0, `人工核对后应允许确认（stderr：${confirmVerified.stderr.trim()}）`)
+    const selection = ctx.selection()
+    ctx.check(selection?.kind === 'playlist' && selection?.playlistId === '9001', `选单记录应为 playlist:9001（实际 ${JSON.stringify(selection)}）`)
+
+    // 6) 确认后预览恢复，且依然只读。
+    ctx.resetStats()
+    const previewOk = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(previewOk.code, 0, `确认后 preview 应成功（stderr：${previewOk.stderr.trim()}）`)
+    ctx.eq(previewOk.json?.items?.length, 2, '源应来自人工确认歌单的 2 首')
+    ctx.eq(previewOk.json?.counts?.ready, 2, '两首都应在目标找到唯一候选')
+    ctx.eq(ctx.stats().writes, 0, '确认后的预览仍然只读')
+
+    // 7) 歌单身份变化（改名）必须重新确认。
+    emu.state.soda.playlists[0]!.title = '我的喜欢改名版'
+    ctx.resetStats()
+    const afterRename = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(afterRename.code, 1, '已确认歌单改名后必须拒绝继续')
+    ctx.check(afterRename.stderr.includes('身份发生变化'), `必须提示身份变化（stderr：${afterRename.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 0, '身份变化时零写入')
+    assertNoDestructive(ctx, '汽水拦截')
+    ctx.note('未确认零写入；疑似歌单需 --i-verified；改名后拒绝继续')
+  },
+}
+
+// ───────────────────────── 场景 3：首曲丢响应 + 重启恢复（I1/I2） ─────────────────────────
+const lostResponseRecovery: Scenario = {
+  name: 'lost-response-recovery',
+  title: '首曲写入丢响应 → pending → 重启先回读再决定（I1/I2）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    setFavs(emu, 'qq', [])
+
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+    const neteaseA = idFor('netease', 'A')
+    const neteaseB = idFor('netease', 'B')
+
+    // 第一次：写入已生效但响应丢失。
+    emu.faults.dropResponseAfterApply = 1
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `写入结果不明时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.check(first.json?.aborted === true, '报告必须标记 aborted')
+    ctx.check(String(first.json?.abortReason ?? '').includes('不明'), `中止原因必须说明结果不明（实际 ${String(first.json?.abortReason)}）`)
+    ctx.eq(ctx.stats().writes, 1, '仿真器侧写入确实已生效 1 次')
+    ctx.eq(ctx.stats().writeIds.join(','), neteaseA, '生效的必须是第一首')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标平台此时已收藏第一首')
+    const pendingEntry = ctx.entry(sodaA)
+    ctx.check(pendingEntry?.state === 'pending', `第一首账本必须为 pending（实际 ${JSON.stringify(pendingEntry)}）`)
+    ctx.eq(pendingEntry?.attempts, 1, 'pending 记录必须已登记 1 次尝试')
+    ctx.check(ctx.entry(sodaB) === undefined, '中止后第二首不得留下任何账本记录')
+
+    // 第二次：全新进程（真实重启），故障已恢复。
+    ctx.resetStats()
+    emu.faults.dropResponseAfterApply = 0
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `重启后应完成（stderr：${second.stderr.trim()}）`)
+    ctx.check(Array.isArray(second.json?.confirmedByReadback) && second.json.confirmedByReadback.includes(sodaA), '第一首必须靠回读确认，而不是重发')
+    ctx.check(Array.isArray(second.json?.written) && second.json.written.includes(sodaB), '第二首应正常新增')
+    ctx.eq(ctx.now().writes, 1, '重启后只应新增第二首')
+    ctx.eq(ctx.now().writeIds.join(','), neteaseB, '重启后不得重发第一首')
+    ctx.check(hasPath(ctx.now().paths, 'GET /likelist'), '重启后必须先回读目标平台')
+    ctx.check(ctx.entry(sodaA)?.state === 'confirmed', '回读后第一首必须转为 confirmed')
+    ctx.check(ctx.entry(sodaB)?.state === 'confirmed', '第二首必须为 confirmed')
+
+    // 第三次：幂等，零写入。
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '已确认的曲目不得重复写入（I1）')
+    ctx.eq(ctx.now().writeAttempts, 0, '已确认的曲目不得再发写入请求')
+    ctx.eq(third.json?.plan?.counts?.done, 2, '两首都应显示为已同步')
+    assertNoDestructive(ctx, '丢响应恢复')
+    ctx.note(`写入序列：${[neteaseA, neteaseB].join(' → ')}；重启后零重发`)
+  },
+}
+
+// ───────────────────────── 场景 3b：结果未知（丢响应/超时）→ 回读查无也不重发（I1/I2/I3） ─────────────────────────
+const unknownOutcomeNoResend: Scenario = {
+  name: 'unknown-outcome-no-resend',
+  title: '写入结果未知（响应丢失/超时）→ 回读查无也不盲目重发，保持 pending 待人工核对',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const neteaseA = idFor('netease', 'A')
+
+    // 第一次：请求在生效前就断开。客户端无法区分「没送达」与「已送达但响应丢了」→ 一律按结果未知处理。
+    emu.faults.dropRequestBeforeApply = 1
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `结果未知时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.check(first.json?.aborted === true, '报告必须标记 aborted')
+    ctx.eq(ctx.stats().writes, 0, '写入未送达，目标不应有变化')
+    ctx.eq(ctx.stats().writeAttempts, 1, '确实发出过 1 次写入请求')
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '账本必须保持 pending')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '必须登记 1 次尝试')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'unknown', '结局必须记为「结果未知」')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标确实未收藏')
+
+    // 第二次：全新进程（真实重启）。回读查无也不能重发——那会把用户手动移出的曲目重新写回去。
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `结果未知时不得中止，也不得写入（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '结果未知时回读查无也不得重发（I1/I3）')
+    ctx.eq(ctx.now().writeAttempts, 0, '结果未知时不得再发出写入请求')
+    ctx.check(hasPath(ctx.now().paths, 'GET /likelist'), '必须先回读目标平台')
+    ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `不得发出写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '必须保持 pending 等待人工核对')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '不得再登记尝试')
+    const skipped = (second.json?.skipped ?? []) as Json[]
+    ctx.check(
+      skipped.some((item) => item.sourceId === sodaA && String(item.reason).includes('结果未知')),
+      `必须说明为何不重发（实际 ${JSON.stringify(skipped)}）`,
+    )
+
+    // 第三次：后续任何一轮都不得补写。
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功且零写入（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '结果未知不得在后续任何一轮被补写')
+    ctx.eq(ctx.now().writeAttempts, 0, '结果未知不得在后续任何一轮发出写入请求')
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '账本必须始终保持 pending')
+    assertNoDestructive(ctx, '结果未知不重发')
+    ctx.note('结果未知 → 回读查无也不重发：写入 0 次，账本保持 pending 待人工核对')
+  },
+}
+
+// ───────────────────────── 场景 3c：平台明确拒绝（确定未落库）→ 回读确认未收藏 → 同凭据重发一次 ─────────────────────────
+const definiteRejectionResend: Scenario = {
+  name: 'definite-rejection-resend',
+  title: '平台明确拒绝（确定未落库）→ 回读确认未收藏 → 用同一凭据重发一次',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const neteaseA = idFor('netease', 'A')
+
+    emu.faults.writeEnvelopeError = true
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `明确拒绝时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.check(String(first.json?.abortReason ?? '').includes('拒绝'), `中止原因必须说明被拒绝（实际 ${String(first.json?.abortReason)}）`)
+    ctx.eq(ctx.stats().writes, 0, '明确拒绝时不得有写入生效')
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '账本必须保持 pending')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'rejected', '结局必须记为「明确被拒（确定未落库）」')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标确实未收藏')
+
+    ctx.resetStats()
+    emu.faults.writeEnvelopeError = false
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `重发应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '重发应生效 1 次')
+    ctx.eq(ctx.now().writeIds.join(','), neteaseA, '重发必须使用同一目标凭据')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 2, '尝试次数应为 2（首次 + 一次重发）')
+    ctx.check(ctx.entry(sodaA)?.state === 'confirmed', '重发成功后必须 confirmed')
+    const likeIndex = ctx.now().paths.findIndex((path) => path.includes('POST /like'))
+    const readIndex = ctx.now().paths.findIndex((path) => path.includes('GET /likelist'))
+    ctx.check(readIndex >= 0 && likeIndex > readIndex, `必须先回读再重发（paths：${ctx.now().paths.join(' | ')}）`)
+
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '已确认的曲目不得重复写入（I1）')
+    assertNoDestructive(ctx, '明确拒绝重发')
+    ctx.note('只有「明确被拒（确定未落库）」才允许用同一凭据重发一次')
+  },
+}
+
+// ───────────────────────── 场景 4：401 / 分页中断 / 残缺快照零写入（I4） ─────────────────────────
+const zeroWriteOnDefect: Scenario = {
+  name: 'zero-write-on-defect',
+  title: '401、分页中断、残缺快照一律零写入（I4）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B', 'C'])
+    emu.state.soda.pageSize = 2
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B', 'C'])
+    setFavs(emu, 'qq', [])
+
+    const expectZeroWrite = async (label: string, args: string[], expectCode: number, needle: string, env?: Record<string, string>) => {
+      ctx.resetStats()
+      const run = await ctx.cli(args, env)
+      ctx.eq(run.code, expectCode, `${label}：退出码应为 ${expectCode}（stderr：${run.stderr.trim()}）`)
+      ctx.check(run.stderr.includes(needle) || String(run.json?.abortReason ?? '').includes(needle), `${label}：必须给出原因「${needle}」（stderr：${run.stderr.trim()}）`)
+      ctx.eq(ctx.now().writes, 0, `${label}：不得有任何写入生效`)
+      ctx.eq(ctx.now().writeAttempts, 0, `${label}：不得发出任何写入请求`)
+      ctx.eq(ctx.ledgers().length, 0, `${label}：不得创建账本`)
+    }
+
+    // a) 全站 401：鉴权失效立即中止，绝不当成空列表。
+    emu.faults.unauthorized = true
+    await expectZeroWrite('全站 401', ['sync', 'soda', 'netease', '--yes', '--json'], 4, '授权')
+    emu.faults.unauthorized = false
+
+    // b) 只有目标「我喜欢」接口 401：同样必须中止。
+    emu.faults.unauthorizedPaths = ['/likelist']
+    await expectZeroWrite('目标 401', ['sync', 'soda', 'netease', '--yes', '--json'], 4, '授权')
+    emu.faults.unauthorizedPaths = []
+
+    // c) 汽水分页中断：声明还有更多但没有游标。
+    emu.faults.sodaTruncateCursor = true
+    await expectZeroWrite('分页缺游标', ['sync', 'soda', 'netease', '--yes', '--json'], 1, '游标')
+    emu.faults.sodaTruncateCursor = false
+
+    // d) 游标异常：永远返回同一个游标。
+    emu.faults.sodaRepeatCursor = true
+    await expectZeroWrite('游标重复', ['sync', 'soda', 'netease', '--yes', '--json'], 1, '游标')
+    emu.faults.sodaRepeatCursor = false
+
+    // e) 缺少 has_more 且条数与声明总数不符：残缺快照不得当完整。
+    emu.faults.sodaMissingHasMore = true
+    await expectZeroWrite('缺少 has_more', ['sync', 'soda', 'netease', '--yes', '--json'], 1, '不符')
+    emu.faults.sodaMissingHasMore = false
+
+    // f) 网易云声明数据不完整。
+    emu.faults.neteasePartial = true
+    await expectZeroWrite('网易云 partial', ['sync', 'soda', 'netease', '--yes', '--json'], 1, '不完整')
+    emu.faults.neteasePartial = false
+
+    // g) 未配置汽水签名服务：写请求必须在发出前被拒绝（写入目标是汽水）。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'netease', ['A', 'B', 'C'])
+    setFavs(emu, 'soda', [])
+    setCatalog(emu, 'soda', ['A', 'B', 'C'])
+    setFavs(emu, 'qq', [])
+    ctx.resetStats()
+    const noSigner = await ctx.cli(['sync', 'netease', 'soda', '--yes', '--json'], { QISHUI_SIGNER_URL: '' })
+    ctx.eq(noSigner.code, 3, `缺少签名服务时应中止并返回 3（stderr：${noSigner.stderr.trim()}）`)
+    ctx.check(String(noSigner.json?.abortReason ?? '').includes('签名'), `中止原因必须说明签名服务缺失（实际 ${String(noSigner.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 0, '缺少签名服务时不得有任何写入生效')
+    ctx.eq(ctx.now().writeAttempts, 0, '缺少签名服务时不得把写请求发到平台')
+    ctx.check(!hasPath(ctx.now().paths, 'POST /luna/pc/me/collection/media'), '缺少签名服务时不得出现汽水写请求')
+    const noSignerEntries = ctx.entries()
+    ctx.check(
+      noSignerEntries.length >= 1 && noSignerEntries.every((item) => item.entry?.state === 'pending'),
+      `缺少签名服务时账本只能留下 pending（实际 ${JSON.stringify(noSignerEntries.map((item) => item.entry?.state))}）`,
+    )
+
+    // h) 写请求本身返回 401：立即中止，随后必须先回读再决定。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B', 'C'])
+    emu.state.soda.pageSize = 100
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B', 'C'])
+    setFavs(emu, 'qq', [])
+    ctx.resetStats()
+    emu.faults.writeUnauthorizedAfter = 0
+    const writeAuth = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(writeAuth.code, 3, `写入 401 应中止（stderr：${writeAuth.stderr.trim()}）`)
+    ctx.check(String(writeAuth.json?.abortReason ?? '').includes('鉴权失效'), `中止原因必须说明鉴权失效（实际 ${String(writeAuth.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 0, '写入 401 时不得有写入生效')
+    ctx.check(hasPath(ctx.now().paths, 'POST /like'), `确实发出过一次写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.entry(idFor('soda', 'A'))?.state, 'pending', '写入 401 后必须保持 pending')
+
+    ctx.resetStats()
+    emu.faults.writeUnauthorizedAfter = -1
+    const recover = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(recover.code, 0, `故障恢复后应完成（stderr：${recover.stderr.trim()}）`)
+    const likeIndex = ctx.now().paths.findIndex((path) => path.includes('POST /like'))
+    const readIndex = ctx.now().paths.findIndex((path) => path.includes('GET /likelist'))
+    ctx.check(readIndex >= 0 && likeIndex > readIndex, `恢复时必须先回读再重发（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.now().writes, 3, '恢复后三首各写一次')
+    assertNoDestructive(ctx, '零写入场景')
+    ctx.note('401/分页中断/残缺快照：写入 0 次、账本 0 个；缺签名与写入 401：零生效写入，账本只留 pending')
+  },
+}
+
+// ───────────────────────── 场景 5：换号与选单硬隔离（I5） ─────────────────────────
+const accountIsolation: Scenario = {
+  name: 'account-isolation',
+  title: '换号隔离：会话、账本、选单都不跨账号复用（I5）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 0, `首次同步应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 1, '首次同步写入 1 首')
+    const ledgersBefore = ctx.ledgers()
+    ctx.eq(ledgersBefore.length, 1, '应只有 1 个账本作用域')
+    const oldScope = ledgersBefore[0]!.scope
+    const oldFile = join(ctx.dir, 'ledgers', `${oldScope}.json`)
+    const oldHash = hashFile(oldFile)
+
+    // 目标换号：仿真器切到新账号，但本地会话仍是旧账号 → 必须拒绝。
+    emu.state.netease.accountId = '2002'
+    emu.state.netease.favorites = []
+    ctx.resetStats()
+    const stale = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(stale.code, 1, '会话账号与当前账号不符时必须拒绝')
+    ctx.check(stale.stderr.includes('不符'), `必须提示账号不符（stderr：${stale.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '账号不符时零写入')
+
+    // 重新登录新账号后：必须落到全新作用域，旧账本一字不改。
+    ctx.session('netease', '2002')
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `新账号同步应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '新账号应重新写入 1 首（旧账本不迁移）')
+    const ledgersAfter = ctx.ledgers()
+    ctx.eq(ledgersAfter.length, 2, '换号后必须出现新的账本作用域')
+    ctx.check(ledgersAfter.some((item) => item.scope === oldScope), '旧作用域账本必须仍在')
+    ctx.eq(hashFile(oldFile), oldHash, '旧账号账本内容不得被改写')
+    const newScope = ledgersAfter.map((item) => item.scope).find((scope) => scope !== oldScope)
+    ctx.check(newScope !== undefined, '必须能识别新作用域')
+    const newEntries = ctx.entries().filter((item) => item.scope === newScope)
+    ctx.eq(newEntries.length, 1, '新作用域必须只有本轮条目')
+    ctx.eq(newEntries[0]?.entry?.state, 'confirmed', '新作用域条目应为 confirmed')
+    ctx.check(
+      ctx.entries().every((item) => item.entry?.state !== 'pending'),
+      '换号不得把旧账号的 pending 带进新账号',
+    )
+
+    // 源换号 + 选单隔离：旧账号确认过的歌单不得被新账号复用。
+    emu.state.soda.systemCollectionAvailable = false
+    addSodaPlaylist(emu, { id: '9101', title: '我喜欢', isFavorite: true, tracks: ['P1'] })
+    const confirm = await ctx.cli(['select', 'soda', '--playlist', '9101', '--confirm', '--i-verified'])
+    ctx.eq(confirm.code, 0, `旧账号人工确认应成功（stderr：${confirm.stderr.trim()}）`)
+    ctx.eq(ctx.selection()?.accountId, '1001', '选单记录必须绑定旧账号')
+
+    emu.state.soda.accountId = '1002'
+    emu.state.soda.playlists = []
+    addSodaPlaylist(emu, { id: '9102', title: '我喜欢', isFavorite: true, tracks: ['P2'], ownerId: '1002' })
+    ctx.session('soda', '1002')
+    ctx.resetStats()
+    const afterSwitch = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(afterSwitch.code, 1, '新账号不得复用旧账号的选单确认')
+    ctx.check(afterSwitch.stderr.includes('未确认汽水「我喜欢」来源'), `必须提示未确认来源（stderr：${afterSwitch.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '选单隔离失效时零写入')
+    ctx.eq(ctx.selection()?.accountId, '1001', '旧账号的选单记录不得被改写')
+    assertNoDestructive(ctx, '换号隔离')
+    ctx.note('旧账本哈希不变；新账号独立作用域；选单按账号隔离')
+  },
+}
+
+// ───────────────────────── 场景 6：源取消 / 目标移除抑制（I3） ─────────────────────────
+const suppression: Scenario = {
+  name: 'suppression',
+  title: '源取消不删目标；目标被手动移出后进入 suppressed 不再补写（I3）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+    const neteaseA = idFor('netease', 'A')
+    const neteaseB = idFor('netease', 'B')
+
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 0, `首次同步应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 2, '首次同步写入 2 首')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标已收藏 A')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseB), '目标已收藏 B')
+
+    // 源取消喜欢 A：目标不得被删。
+    emu.state.soda.favorites = emu.state.soda.favorites.filter((track) => track.id !== sodaA)
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `源取消后同步应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '源取消不得触发任何写入')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '源取消后目标收藏必须保留（只增不删）')
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '源取消不得改写账本状态')
+
+    // 目标用户手动移出 B：预览只报告抑制，不落盘、不写入。
+    emu.state.netease.favorites = emu.state.netease.favorites.filter((track) => track.id !== neteaseB)
+    ctx.resetStats()
+    const preview = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(preview.code, 0, `预览应成功（stderr：${preview.stderr.trim()}）`)
+    ctx.check(
+      Array.isArray(preview.json?.suppressions) && preview.json.suppressions.some((item: Json) => item.sourceId === sodaB),
+      `预览必须报告 B 需要抑制（实际 ${JSON.stringify(preview.json?.suppressions)}）`,
+    )
+    ctx.eq(preview.json?.counts?.suppressed, 1, 'B 应显示为已抑制')
+    ctx.eq(ctx.now().writes, 0, '预览不得写入')
+    ctx.eq(ctx.entry(sodaB)?.state, 'confirmed', '预览不得把抑制落盘')
+
+    // 同步：先把抑制落盘，再决定不补写。
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `同步应成功（stderr：${third.stderr.trim()}）`)
+    ctx.check(Array.isArray(third.json?.suppressed) && third.json.suppressed.includes(sodaB), '报告必须包含被抑制的 B')
+    ctx.eq(ctx.now().writes, 0, '被抑制的曲目不得补写')
+    ctx.eq(ctx.now().writeAttempts, 0, '被抑制的曲目不得发出写入请求')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseB), '目标仍不应有 B')
+    ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '账本必须转为 suppressed')
+
+    // 再跑两次、源重新喜欢，都不得反复补写。
+    ctx.resetStats()
+    emu.state.soda.favorites = [emuTrack('soda', 'A'), emuTrack('soda', 'B')]
+    for (let round = 0; round < 2; round += 1) {
+      const again = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+      ctx.eq(again.code, 0, `第 ${round + 4} 次同步应成功（stderr：${again.stderr.trim()}）`)
+      ctx.eq(ctx.now().writes, 0, '抑制后不得反复补写')
+      ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '抑制状态必须保持')
+    }
+    assertNoDestructive(ctx, '抑制场景')
+    ctx.note('源取消不删目标；目标移除后 suppressed 且不再补写')
+  },
+}
+
+// ───────────────────────── 场景 7：同一候选只写一次 / 存疑零写 ─────────────────────────
+const claimsAndUncertain: Scenario = {
+  name: 'claims-and-uncertain',
+  title: '同一目标候选只写一次；歧义与信息不足一律存疑零写入',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    // 源侧两首「同一录音」（不同汽水 ID），目标只有一条候选。
+    emu.state.soda.favorites = [emuTrack('soda', 'A', 0), emuTrack('soda', 'A', 1), emuTrack('soda', 'E'), emuTrack('soda', 'F')]
+    setFavs(emu, 'netease', [])
+    emu.state.netease.catalog = [emuTrack('netease', 'A'), emuTrack('netease', 'E', 0), emuTrack('netease', 'E', 1)]
+    setFavs(emu, 'qq', [])
+
+    const preview = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(preview.code, 0, `预览应成功（stderr：${preview.stderr.trim()}）`)
+    ctx.eq(preview.json?.counts?.ready, 1, '同一候选只能被一首源曲目认领')
+    ctx.eq(preview.json?.counts?.uncertain, 3, '重复录音、歧义候选、信息不足都必须存疑')
+    ctx.eq(ctx.stats().writes, 0, '预览零写入')
+
+    ctx.resetStats()
+    const run = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(run.code, 0, `同步应成功（stderr：${run.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '只应写入 1 首（唯一可信候选）')
+    ctx.eq(ctx.now().writeIds.join(','), idFor('netease', 'A'), '写入的必须是认领的那一条')
+    ctx.check(
+      Array.isArray(run.json?.skipped) && run.json.skipped.length === 3,
+      `三条存疑必须全部跳过（实际 ${JSON.stringify(run.json?.skipped)}）`,
+    )
+    ctx.check(
+      !emu.state.netease.favorites.some((track) => track.id === idFor('netease', 'E', 0)) &&
+        !emu.state.netease.favorites.some((track) => track.id === idFor('netease', 'E', 1)),
+      '歧义候选不得写入',
+    )
+    assertNoDestructive(ctx, '认领与存疑')
+    ctx.note('1 首写入，3 首存疑跳过')
+  },
+}
+
+// ───────────────────────── 场景 8：本地网页只读、跨站防护与同步触发 ─────────────────────────
+const localWeb: Scenario = {
+  name: 'local-web',
+  title: '本地网页：二维码页、连接状态、六向预览只读、跨站拒绝、同步需确认',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'qq', [])
+
+    let port = 0
+    let child: ReturnType<typeof spawn> | null = null
+    for (let attempt = 0; attempt < 5 && port === 0; attempt += 1) {
+      const candidate = 18000 + Math.floor(Math.random() * 2000)
+      const proc = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', String(candidate)], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          MUSICPILOT_STATE: ctx.dir,
+          MUSICPILOT_SODA_BASE: ctx.base,
+          MUSICPILOT_SODA_SEARCH_BASE: ctx.base,
+          MUSICPILOT_NETEASE_BASE: ctx.base,
+          MUSICPILOT_QQ_BASE: ctx.base,
+          QISHUI_SIGNER_URL: `${ctx.base}/sign`,
+          MUSICPILOT_SODA_REQUIRE_SIGNER: '1',
+          MUSICPILOT_SODA_DURATION_UNIT: 'ms',
+          MUSICPILOT_TRUST_BRIDGE: 'off',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      proc.stdout.on('data', (chunk) => {
+        out += String(chunk)
+      })
+      const ready = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 8000)
+        const poll = setInterval(() => {
+          if (/http:\/\/127\.0\.0\.1:(\d+)\//.test(out)) {
+            clearInterval(poll)
+            clearTimeout(timer)
+            resolve(true)
+          }
+        }, 100)
+        proc.on('exit', () => {
+          clearInterval(poll)
+          clearTimeout(timer)
+          resolve(false)
+        })
+      })
+      if (ready) {
+        port = candidate
+        child = proc
+      } else {
+        proc.kill('SIGKILL')
+      }
+    }
+    ctx.check(port !== 0, '本地网页应能启动')
+    if (port === 0 || !child) return
+
+    try {
+      const page = await httpJson(port, { path: '/' })
+      ctx.eq(page.status, 200, '首页应返回 200')
+      ctx.check(page.text.includes('扫码登录'), '首页必须包含扫码登录区块')
+      ctx.check(page.text.includes('六向只读差异预览'), '首页必须包含六向预览区块')
+
+      const directions = await httpJson(port, { path: '/api/directions' })
+      ctx.eq(directions.json?.directions?.length, 6, '接口必须给出 6 个方向')
+
+      const status = await httpJson(port, { path: '/api/status?probe=1' })
+      ctx.eq(status.json?.rows?.length, 3, '状态必须覆盖三个平台')
+      ctx.check(
+        Array.isArray(status.json?.rows) && status.json.rows.every((row: Json) => row.logged === true && String(row.note).includes('联网核对通过')),
+        `三个平台都应联网核对通过（实际 ${JSON.stringify(status.json?.rows)}）`,
+      )
+
+      const soda = await httpJson(port, { path: '/api/soda/state' })
+      ctx.check(soda.json?.logged === true && soda.json?.probe?.ok === true, '汽水判据应可用')
+
+      const preview = await httpJson(port, { method: 'POST', path: '/api/preview', body: { from: 'soda', to: 'netease' } })
+      ctx.eq(preview.status, 200, '预览接口应返回 200')
+      ctx.eq(preview.json?.plan?.readOnly, true, '网页预览必须只读')
+      ctx.eq(preview.json?.plan?.counts?.ready, 2, '应找到 2 首可新增')
+      ctx.eq(ctx.stats().writes, 0, '网页预览不得写入')
+
+      const all = await httpJson(port, { method: 'POST', path: '/api/preview-all', body: {} })
+      ctx.eq(all.json?.plans?.length, 6, '网页一次预览应覆盖 6 个方向')
+      ctx.eq(ctx.stats().writes, 0, '六向网页预览不得写入')
+
+      const noConfirm = await httpJson(port, { method: 'POST', path: '/api/sync', body: { from: 'soda', to: 'netease' } })
+      ctx.eq(noConfirm.status, 400, '未确认时同步接口必须拒绝')
+      ctx.eq(ctx.stats().writes, 0, '未确认时不得写入')
+
+      const crossOrigin = await httpJson(port, {
+        method: 'POST',
+        path: '/api/sync',
+        headers: { Origin: 'http://evil.example' },
+        body: { from: 'soda', to: 'netease', confirm: true },
+      })
+      ctx.eq(crossOrigin.status, 400, '跨站请求必须被拒绝')
+      ctx.check(String(crossOrigin.json?.error ?? '').includes('跨站'), `必须说明跨站原因（实际 ${JSON.stringify(crossOrigin.json)}）`)
+      ctx.eq(ctx.stats().writes, 0, '跨站请求不得写入')
+
+      const badHost = await httpJson(port, { path: '/api/status', headers: { Host: 'evil.example' } })
+      ctx.eq(badHost.status, 400, '非本机 Host 必须被拒绝')
+
+      const synced = await httpJson(port, { method: 'POST', path: '/api/sync', body: { from: 'soda', to: 'netease', confirm: true } })
+      ctx.eq(synced.status, 200, `确认后同步应成功（${JSON.stringify(synced.json?.error ?? '')}）`)
+      ctx.eq(synced.json?.report?.written?.length, 2, '应新增 2 首')
+      ctx.eq(ctx.stats().writes, 2, '仿真器侧应生效 2 次写入')
+      assertNoDestructive(ctx, '本地网页')
+      ctx.note('网页只读预览 6/6；跨站与非本机 Host 被拒；确认后才写入 2 首')
+    } finally {
+      child.kill('SIGKILL')
+    }
+  },
+}
+
+// ───────────────────────── 场景 9：CLI 安全默认值 ─────────────────────────
+const cliSafety: Scenario = {
+  name: 'cli-safety',
+  title: 'CLI 安全默认值：sync 不带 --yes 只预览；状态文件权限收紧',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+
+    const noYes = await ctx.cli(['sync', 'soda', 'netease'])
+    ctx.eq(noYes.code, 2, '不带 --yes 必须只预览并返回 2')
+    ctx.check(noYes.stdout.includes('未发出任何写入'), '必须说明未发出写入')
+    ctx.eq(ctx.stats().writes, 0, '不带 --yes 不得写入')
+
+    const directions = await ctx.cli(['directions'])
+    ctx.eq(directions.code, 0, 'directions 应成功')
+    ctx.eq(directions.stdout.trim().split('\n').length, 6, '应列出 6 个方向')
+
+    const status = await ctx.cli(['status', '--json'])
+    ctx.eq(status.code, 0, 'status 应成功')
+    ctx.eq((status.json as Json[])?.length, 3, 'status 应覆盖三个平台')
+
+    const missing = await ctx.cli(['preview', 'soda', 'soda'])
+    ctx.eq(missing.code, 1, '同平台方向必须被拒绝')
+    assertNoDestructive(ctx, 'CLI 安全默认值')
+    ctx.note('不带 --yes 零写入；同平台方向被拒')
+  },
+}
+
+// ───────────────────────── 场景 10：多源编号指向同一目标曲目（pending 门禁，I1/I2） ─────────────────────────
+const pendingAliasGate: Scenario = {
+  name: 'pending-alias-gate',
+  title: '另一源编号指向同一目标曲目且处于 pending：只能回读，绝不绕过门禁写入（I1/I2）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA0 = idFor('soda', 'A', 0)
+    const sodaA1 = idFor('soda', 'A', 1)
+    const neteaseA = idFor('netease', 'A', 0)
+
+    // 第一次：源 11 的写入结果未知（请求在生效前断开）→ 账本 pending，目标确实没有这首。
+    emu.faults.dropRequestBeforeApply = 1
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `结果未知时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 0, '目标不应有变化')
+    ctx.eq(ctx.entry(sodaA0)?.state, 'pending', '源 11 的记录必须为 pending')
+    ctx.eq(ctx.entry(sodaA0)?.targetRef?.id, neteaseA, '源 11 记录的目标凭据必须是目标曲目 51')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标确实未收藏')
+
+    // 第二次：源换成另一个编号 12（同一录音），它同样匹配到目标 51 —— 绝不允许绕过 pending 门禁直接写。
+    ctx.resetStats()
+    emu.state.soda.favorites = [emuTrack('soda', 'A', 1)]
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `别名 pending 门禁不得中止，也不得写入（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '别名 pending 门禁下不得写入（I1/I2）')
+    ctx.eq(ctx.now().writeAttempts, 0, '别名 pending 门禁下不得发出写入请求')
+    ctx.check(hasPath(ctx.now().paths, 'GET /likelist'), '必须先回读目标平台')
+    ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `不得发出写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.entry(sodaA1), undefined, '别名源编号不得新建账本记录')
+    ctx.eq(ctx.entry(sodaA0)?.state, 'pending', '原 pending 记录必须保持 pending')
+    ctx.eq(ctx.entry(sodaA0)?.attempts, 1, '不得为别名再登记一次尝试')
+    const skipped = (second.json?.skipped ?? []) as Json[]
+    ctx.check(
+      skipped.some((item) => item.sourceId === sodaA1 && String(item.reason).includes('另一源编号')),
+      `必须说明被门禁拦下（实际 ${JSON.stringify(skipped)}）`,
+    )
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标仍不得被写入')
+
+    // 第三次：故障恢复后源 12 依然不得绕过门禁。
+    ctx.resetStats()
+    emu.faults.dropRequestBeforeApply = 0
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功且零写入（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, 'pending 未解除前任何源编号都不得写入')
+    ctx.eq(ctx.now().writeAttempts, 0, 'pending 未解除前任何源编号都不得发出写入请求')
+    assertNoDestructive(ctx, '别名 pending 门禁')
+    ctx.note('源 12 命中同一目标 51 的 pending 门禁：回读查无也不写，零写入')
+  },
+}
+
+// ───────────────────────── 场景 11：多源编号指向同一目标曲目（suppressed 抑制，I3） ─────────────────────────
+const suppressedAliasGate: Scenario = {
+  name: 'suppressed-alias-gate',
+  title: '另一源编号指向同一目标曲目且已被用户移出（suppressed）：绝不绕过抑制补写（I3）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA0 = idFor('soda', 'A', 0)
+    const sodaA1 = idFor('soda', 'A', 1)
+    const neteaseA = idFor('netease', 'A', 0)
+
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 0, `首次同步应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 1, '首次同步写入 1 首')
+    ctx.eq(ctx.entry(sodaA0)?.state, 'confirmed', '源 11 记录必须为 confirmed')
+
+    // 用户手动把目标曲目移出「我喜欢」。
+    emu.state.netease.favorites = []
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `同步应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '被移出的曲目不得补写')
+    ctx.eq(ctx.entry(sodaA0)?.state, 'suppressed', '源 11 记录必须转为 suppressed')
+
+    // 源换成另一个编号 12（同一录音），同样匹配到目标 51 —— 抑制按目标曲目生效，不得被绕过。
+    ctx.resetStats()
+    emu.state.soda.favorites = [emuTrack('soda', 'A', 1)]
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `别名抑制不得中止，也不得写入（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '别名不得绕过抑制补写（I3）')
+    ctx.eq(ctx.now().writeAttempts, 0, '别名不得发出写入请求')
+    ctx.eq(ctx.entry(sodaA1), undefined, '别名源编号不得新建账本记录')
+    ctx.eq(ctx.entry(sodaA0)?.state, 'suppressed', '抑制状态必须保持')
+    const skipped = (third.json?.skipped ?? []) as Json[]
+    ctx.check(
+      skipped.some((item) => item.sourceId === sodaA1 && String(item.reason).includes('已被用户移出')),
+      `必须说明抑制原因（实际 ${JSON.stringify(skipped)}）`,
+    )
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标仍不得被写回')
+    assertNoDestructive(ctx, '别名抑制')
+    ctx.note('源 12 命中同一目标 51 的 suppressed：零写入、零请求')
+  },
+}
+
+// ───────────────────────── 场景 12：丢响应已落库 + 用户移出 → 不得重发（I1/I3） ─────────────────────────
+const lostRemoveNoResend: Scenario = {
+  name: 'lost-remove-no-resend',
+  title: '丢响应实际已落库 → 用户手动移出目标 → 重启回读查无也不得重发（I1/I3）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const neteaseA = idFor('netease', 'A')
+
+    // 第一次：写入已生效但响应丢失 → 账本 pending（结果未知），目标此时确实已收藏。
+    emu.faults.dropResponseAfterApply = 1
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `响应丢失时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 1, '写入确实已生效 1 次')
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '账本必须为 pending')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'unknown', '结局必须记为「结果未知」')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标此时已收藏')
+
+    // 用户随后手动把目标曲目移出「我喜欢」。
+    emu.state.netease.favorites = []
+
+    // 第二次：重启回读查无 —— 既可能是「没送达」，也可能是「送达后被用户删掉」，绝不允许补写。
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `回读查无时不得中止，也不得写入（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '结果未知时回读查无不得重发（避免把用户移出的曲目写回）')
+    ctx.eq(ctx.now().writeAttempts, 0, '不得发出写入请求')
+    ctx.check(hasPath(ctx.now().paths, 'GET /likelist'), '必须先回读目标平台')
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '必须保持 pending 待人工核对')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '不得再登记尝试')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标仍不得被写回')
+
+    // 第三次：依然不得补写。
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功且零写入（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '后续任何一轮都不得补写')
+    ctx.eq(ctx.now().writeAttempts, 0, '后续任何一轮都不得发出写入请求')
+    assertNoDestructive(ctx, '丢响应后用户移出')
+    ctx.note('丢响应已落库 + 用户移出：回读查无也不重发，零写入')
+  },
+}
+
+// ───────────────────────── 场景 13：并发同步互斥（I1） ─────────────────────────
+const concurrentSyncMutex: Scenario = {
+  name: 'concurrent-sync-mutex',
+  title: '两个并发 sync 同一作用域：进程内队列 + 文件锁，每首只写一次（I1）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+    const neteaseA = idFor('netease', 'A')
+    const neteaseB = idFor('netease', 'B')
+
+    // 放慢写入，制造两个进程真正重叠的窗口。
+    emu.faults.writeDelayMs = 300
+    ctx.resetStats()
+    const [one, two] = await Promise.all([
+      ctx.cli(['sync', 'soda', 'netease', '--yes', '--json']),
+      ctx.cli(['sync', 'soda', 'netease', '--yes', '--json']),
+    ])
+    ctx.eq(one.code, 0, `并发同步之一应成功（stderr：${one.stderr.trim()}）`)
+    ctx.eq(two.code, 0, `并发同步之二应成功（stderr：${two.stderr.trim()}）`)
+    const stats = ctx.now()
+    ctx.eq(stats.writes, 2, `两个并发同步合计只能生效 2 次写入（实际 ${stats.writes}）`)
+    ctx.eq(stats.writeIds.filter((id) => id === neteaseA).length, 1, `目标 ${neteaseA} 只能被写 1 次`)
+    ctx.eq(stats.writeIds.filter((id) => id === neteaseB).length, 1, `目标 ${neteaseB} 只能被写 1 次`)
+    ctx.eq(new Set(stats.writeIds).size, stats.writeIds.length, `不得出现重复写入（实际 ${stats.writeIds.join(',')}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', 'A 必须为 confirmed')
+    ctx.eq(ctx.entry(sodaB)?.state, 'confirmed', 'B 必须为 confirmed')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, 'A 只登记 1 次尝试')
+    ctx.eq(ctx.entry(sodaB)?.attempts, 1, 'B 只登记 1 次尝试')
+
+    // 第三次：幂等，零写入。
+    emu.faults.writeDelayMs = 0
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三次同步应成功（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '已确认的曲目不得重复写入（I1）')
+    assertNoDestructive(ctx, '并发互斥')
+    ctx.note(`并发两次 sync 合计写入 ${stats.writes} 次，无重复`)
+  },
+}
+
+// ───────────────────────── 场景 14：QQ / 汽水残缺包络零写入（I4） ─────────────────────────
+const envelopeCompleteness: Scenario = {
+  name: 'envelope-completeness',
+  title: 'QQ / 汽水残缺包络（partial、空对象）一律拒绝且零写入（I4）',
+  async run(ctx) {
+    const { emu } = ctx
+    const expectDefect = async (label: string, arm: () => void, args: string[], needle: string) => {
+      ctx.fresh()
+      seedAccounts(emu)
+      ctx.sessions()
+      setFavs(emu, 'soda', ['A'])
+      setFavs(emu, 'netease', ['A'])
+      setFavs(emu, 'qq', ['A'])
+      for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+      arm()
+      ctx.resetStats()
+      const run = await ctx.cli(args)
+      ctx.eq(run.code, 1, `${label}：残缺包络必须中止并返回 1（stderr：${run.stderr.trim()}）`)
+      ctx.check(run.stderr.includes(needle), `${label}：必须给出原因「${needle}」（stderr：${run.stderr.trim()}）`)
+      ctx.eq(ctx.now().writes, 0, `${label}：不得有任何写入生效`)
+      ctx.eq(ctx.now().writeAttempts, 0, `${label}：不得发出任何写入请求`)
+      ctx.eq(ctx.ledgers().length, 0, `${label}：不得创建账本`)
+      ctx.eq(ctx.entries().length, 0, `${label}：不得留下任何账本条目`)
+    }
+
+    // a) QQ 作为源：读取包络带 partial。
+    await expectDefect('QQ 源 partial', () => { emu.faults.qqPartial = true }, ['sync', 'qq', 'netease', '--yes', '--json'], '不完整')
+    // b) QQ 作为目标：读取包络带 partial。
+    await expectDefect('QQ 目标 partial', () => { emu.faults.qqPartial = true }, ['sync', 'netease', 'qq', '--yes', '--json'], '不完整')
+    // c) QQ「我喜欢」返回空对象 {}：绝不能当成空列表放行。
+    await expectDefect('QQ 空对象', () => { emu.faults.qqEmptyObject = true }, ['sync', 'qq', 'netease', '--yes', '--json'], '空对象')
+    // d) 汽水作为源：系统探测与读取包络带 partial。
+    await expectDefect('汽水源 partial', () => { emu.faults.sodaPartial = true }, ['sync', 'soda', 'netease', '--yes', '--json'], '不完整')
+    // e) 汽水作为目标：读取包络带 partial。
+    await expectDefect('汽水目标 partial', () => { emu.faults.sodaPartial = true }, ['sync', 'netease', 'soda', '--yes', '--json'], '不完整')
+    // f) 汽水收藏读取返回空对象 {}（源与目标两个方向）。
+    await expectDefect('汽水空对象（源）', () => { emu.faults.sodaEmptyObject = true }, ['sync', 'soda', 'netease', '--yes', '--json'], '空对象')
+    await expectDefect('汽水空对象（目标）', () => { emu.faults.sodaEmptyObject = true }, ['sync', 'netease', 'soda', '--yes', '--json'], '空对象')
+    assertNoDestructive(ctx, '残缺包络')
+    ctx.note('QQ/汽水 partial 与空对象：7 个组合全部中止，写入 0 次、账本 0 个')
+  },
+}
+
+// ───────────────────────── 场景 15：汽水系统探测失败绝不静默回退旧歌单（I4） ─────────────────────────
+const sodaProbeFatal: Scenario = {
+  name: 'soda-probe-fatal',
+  title: '汽水系统喜欢探测鉴权失败/空响应：必须中止，绝不静默回退旧歌单（I4）',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    emu.state.soda.systemCollectionAvailable = false
+    setFavs(emu, 'soda', [])
+    addSodaPlaylist(emu, { id: '9201', title: '我喜欢', isFavorite: true, tracks: ['A'] })
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+
+    // 1) 人工确认歌单。
+    const confirm = await ctx.cli(['select', 'soda', '--playlist', '9201', '--confirm', '--i-verified'])
+    ctx.eq(confirm.code, 0, `人工确认应成功（stderr：${confirm.stderr.trim()}）`)
+    ctx.eq(ctx.selection()?.playlistId, '9201', '选单记录必须落盘')
+
+    // 2) 探测正常完成且明确返回「无系统收藏」时，才允许回退到人工确认歌单。
+    const legit = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(legit.code, 0, `探测明确无系统收藏时应允许使用人工确认歌单（stderr：${legit.stderr.trim()}）`)
+    ctx.eq(legit.json?.counts?.ready, 1, '回退来源应带来 1 首可新增')
+    ctx.eq(ctx.stats().writes, 0, '预览只读')
+
+    // 3) 探测鉴权失败 / 空响应：必须中止且零写入，绝不回退旧选择。
+    emu.state.soda.systemCollectionAvailable = true
+    const expectFatal = async (label: string, arm: () => void) => {
+      arm()
+      ctx.resetStats()
+      const run = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+      ctx.eq(run.code, 1, `${label}：探测失败必须中止并返回 1（stderr：${run.stderr.trim()}）`)
+      ctx.check(run.stderr.includes('探测失败'), `${label}：必须说明探测失败（stderr：${run.stderr.trim()}）`)
+      ctx.check(run.stderr.includes('未确认汽水「我喜欢」来源'), `${label}：必须拒绝使用旧选单`)
+      ctx.eq(ctx.now().writes, 0, `${label}：不得有任何写入生效`)
+      ctx.eq(ctx.now().writeAttempts, 0, `${label}：不得发出任何写入请求`)
+      ctx.eq(ctx.ledgers().length, 0, `${label}：不得创建账本`)
+      ctx.eq(ctx.selection()?.playlistId, '9201', `${label}：旧选单记录不得被改写`)
+      emu.faults.probeStatus = 0
+      emu.faults.probeEmptyBody = false
+    }
+    await expectFatal('探测 401', () => { emu.faults.probeStatus = 401 })
+    await expectFatal('探测 403', () => { emu.faults.probeStatus = 403 })
+    await expectFatal('探测空响应', () => { emu.faults.probeEmptyBody = true })
+    assertNoDestructive(ctx, '汽水探测失败')
+    ctx.note('探测 401/403/空响应：全部中止，零写入，未回退旧歌单')
+  },
+}
+
+// ───────────────────────── 场景 16：写入途中换号（I5） ─────────────────────────
+const accountSwitchMidWrite: Scenario = {
+  name: 'account-switch-mid-write',
+  title: '写入途中换号：写前发现必须零写入中止；写后才发现按结果未知处理（I5）',
+  async run(ctx) {
+    const { emu } = ctx
+
+    // a) QQ 桥在取播放会话票据时切号：写入请求绝不能发出。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'qq', ['A'])
+    setFavs(emu, 'soda', [])
+    const neteaseA = idFor('netease', 'A')
+    const qqA = idFor('qq', 'A')
+    emu.faults.switchQqAccountOnSession = true
+    ctx.resetStats()
+    const before = await ctx.cli(['sync', 'netease', 'qq', '--yes', '--json'])
+    ctx.eq(before.code, 3, `写前换号必须中止并返回 3（stderr：${before.stderr.trim()}）`)
+    ctx.check(before.json?.aborted === true, '报告必须标记 aborted')
+    ctx.check(String(before.json?.abortReason ?? '').includes('不一致'), `中止原因必须说明账号不一致（实际 ${String(before.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 0, '写前换号不得有任何写入生效')
+    ctx.eq(ctx.now().writeAttempts, 0, '写前换号不得发出写入请求')
+    ctx.check(!hasPath(ctx.now().paths, 'POST /api/qq/song/like'), `不得出现 QQ 写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.entry(neteaseA)?.state, 'pending', '账本必须保持 pending')
+    ctx.check(!emu.state.qq.favorites.some((track) => track.id === qqA), '目标账号不得被写入')
+    emu.faults.switchQqAccountOnSession = false
+
+    // b) QQ 写入生效后切号：结果未知，绝不能记为成功，后续也不得重发。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'qq', ['A'])
+    setFavs(emu, 'soda', [])
+    emu.faults.switchQqAccountAfterWrite = true
+    ctx.resetStats()
+    const during = await ctx.cli(['sync', 'netease', 'qq', '--yes', '--json'])
+    ctx.eq(during.code, 3, `写入期间换号必须中止并返回 3（stderr：${during.stderr.trim()}）`)
+    ctx.check(during.json?.aborted === true, '报告必须标记 aborted')
+    ctx.check(String(during.json?.abortReason ?? '').includes('未知'), `中止原因必须说明结果未知（实际 ${String(during.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 1, '写入确实已生效（结果未知，不得记为成功）')
+    ctx.eq(ctx.entry(neteaseA)?.state, 'pending', '写入期间换号不得记为 confirmed')
+    ctx.eq(ctx.entry(neteaseA)?.attempts, 1, '只登记 1 次尝试')
+    emu.faults.switchQqAccountAfterWrite = false
+    ctx.resetStats()
+    const again = await ctx.cli(['sync', 'netease', 'qq', '--yes', '--json'])
+    ctx.eq(again.code, 1, `账号已变时必须拒绝（stderr：${again.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '账号已变时不得重发')
+    ctx.eq(ctx.now().writeAttempts, 0, '账号已变时不得发出写入请求')
+
+    // c) 网易云写入生效后切号：同样必须按结果未知处理。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    emu.faults.switchOtherAccountAfterWrite = true
+    ctx.resetStats()
+    const neteaseSwitch = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(neteaseSwitch.code, 3, `网易云写入期间换号必须中止（stderr：${neteaseSwitch.stderr.trim()}）`)
+    ctx.check(String(neteaseSwitch.json?.abortReason ?? '').includes('未知'), `中止原因必须说明结果未知（实际 ${String(neteaseSwitch.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 1, '写入已生效但结果未知')
+    ctx.eq(ctx.entry(idFor('soda', 'A'))?.state, 'pending', '不得记为 confirmed')
+    emu.faults.switchOtherAccountAfterWrite = false
+
+    // d) 汽水写入生效后切号：同样必须按结果未知处理。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'netease', ['A'])
+    setFavs(emu, 'soda', [])
+    setCatalog(emu, 'soda', ['A'])
+    setFavs(emu, 'qq', [])
+    emu.faults.switchOtherAccountAfterWrite = true
+    ctx.resetStats()
+    const sodaSwitch = await ctx.cli(['sync', 'netease', 'soda', '--yes', '--json'])
+    ctx.eq(sodaSwitch.code, 3, `汽水写入期间换号必须中止（stderr：${sodaSwitch.stderr.trim()}）`)
+    ctx.check(String(sodaSwitch.json?.abortReason ?? '').includes('未知'), `中止原因必须说明结果未知（实际 ${String(sodaSwitch.json?.abortReason)}）`)
+    ctx.eq(ctx.now().writes, 1, '写入已生效但结果未知')
+    ctx.eq(ctx.entry(idFor('netease', 'A'))?.state, 'pending', '不得记为 confirmed')
+    emu.faults.switchOtherAccountAfterWrite = false
+    assertNoDestructive(ctx, '写入途中换号')
+    ctx.note('QQ 写前换号零写入；QQ/网易云/汽水写后换号一律按结果未知保持 pending')
+  },
+}
+
+// ───────────────────────── 场景 19：写请求已发出后的异常一律判结果未知（I1/I2） ─────────────────────────
+const writeSentUnknownOutcome: Scenario = {
+  name: 'write-sent-unknown-outcome',
+  title: '写请求已发出后的异常（200 {} 残缺确认 / 写后查号 401）一律判结果未知：保持 pending、绝不重发（I1/I2）',
+  async run(ctx) {
+    const { emu } = ctx
+    const cases: Array<{ label: string; from: PlatformName; to: PlatformName; arm: () => void }> = [
+      { label: 'QQ 200 {}', from: 'netease', to: 'qq', arm: () => { emu.faults.writeAckEmptyObject = true } },
+      { label: '网易云 200 {}', from: 'soda', to: 'netease', arm: () => { emu.faults.writeAckEmptyObject = true } },
+      { label: '汽水 200 {}', from: 'netease', to: 'soda', arm: () => { emu.faults.writeAckEmptyObject = true } },
+      { label: 'QQ 写后查号 401', from: 'netease', to: 'qq', arm: () => { emu.faults.accountUnauthorizedAfterWrite = true } },
+      { label: '网易云写后查号 401', from: 'soda', to: 'netease', arm: () => { emu.faults.accountUnauthorizedAfterWrite = true } },
+      { label: '汽水写后查号 401', from: 'netease', to: 'soda', arm: () => { emu.faults.accountUnauthorizedAfterWrite = true } },
+    ]
+    for (const item of cases) {
+      ctx.fresh()
+      seedAccounts(emu)
+      ctx.sessions()
+      setFavs(emu, item.from, ['A'])
+      setFavs(emu, item.to, [])
+      setCatalog(emu, item.to, ['A'])
+      const sourceId = idFor(item.from, 'A')
+      const targetId = idFor(item.to, 'A')
+      item.arm()
+      ctx.resetStats()
+      const first = await ctx.cli(['sync', item.from, item.to, '--yes', '--json'])
+      ctx.eq(first.code, 3, `${item.label}：必须中止并返回 3（stderr：${first.stderr.trim()}）`)
+      ctx.check(first.json?.aborted === true, `${item.label}：报告必须标记 aborted`)
+      ctx.check(String(first.json?.abortReason ?? '').includes('未知'), `${item.label}：中止原因必须说明结果未知（实际 ${String(first.json?.abortReason)}）`)
+      ctx.eq(ctx.now().writes, 1, `${item.label}：写入确实已生效（结果未知，不得记为未落库）`)
+      ctx.eq(ctx.entry(sourceId)?.state, 'pending', `${item.label}：必须保持 pending`)
+      ctx.eq(ctx.entry(sourceId)?.lastOutcome, 'unknown', `${item.label}：结局必须是「结果未知」，绝不能是 rejected`)
+      ctx.eq(ctx.entry(sourceId)?.attempts, 1, `${item.label}：只登记 1 次尝试`)
+      ctx.check(emu.state[item.to].favorites.some((track) => track.id === targetId), `${item.label}：目标此时确实已收藏`)
+
+      // 故障解除 + 用户手动把目标曲目移出「我喜欢」：重启回读查无也绝不允许重发。
+      emu.faults.writeAckEmptyObject = false
+      emu.faults.accountUnauthorizedAfterWrite = false
+      emu.state[item.to].favorites = []
+      ctx.resetStats()
+      const second = await ctx.cli(['sync', item.from, item.to, '--yes', '--json'])
+      ctx.eq(second.code, 0, `${item.label}：回读查无时不得中止，也不得写入（stderr：${second.stderr.trim()}）`)
+      ctx.eq(ctx.now().writes, 0, `${item.label}：结果未知时绝不允许重发（避免把用户移出的曲目写回）`)
+      ctx.eq(ctx.now().writeAttempts, 0, `${item.label}：不得发出任何写入请求`)
+      ctx.eq(ctx.entry(sourceId)?.state, 'pending', `${item.label}：必须保持 pending 待人工核对`)
+      ctx.eq(ctx.entry(sourceId)?.attempts, 1, `${item.label}：不得再登记尝试`)
+      ctx.check(!emu.state[item.to].favorites.some((track) => track.id === targetId), `${item.label}：目标仍不得被写回`)
+    }
+    assertNoDestructive(ctx, '写请求已发出后的异常')
+    ctx.note('6 个组合（3 平台 × 200 {} / 写后查号 401）一律判结果未知：pending + unknown，用户移出后零重发')
+  },
+}
+
+// ───────────────────────── 场景 20：活进程锁绝不被超时强删（I1） ─────────────────────────
+const liveLockNotStale: Scenario = {
+  name: 'live-lock-not-stale',
+  title: '持锁进程仍存活时锁再老也不删；只有确认已死或损坏超时的锁才清理（I1）',
+  async run(ctx) {
+    const locks = join(ctx.dir, 'locks')
+    mkdirSync(locks, { recursive: true, mode: 0o700 })
+    const scope = 'selftest-live-lock'
+    const file = join(locks, `${scope}.lock`)
+    const old = Date.now() - 20 * 60 * 1000 // 远超 LOCK_STALE_MS（10 分钟）
+
+    // a) 第二个进程面对「存活进程持有的旧锁」：必须拒绝进入，锁文件必须原样保留（不得强删活锁）。
+    writeFileSync(file, JSON.stringify({ pid: process.pid, acquiredAt: old }))
+    const live = await probeLock(ctx.dir, scope, 300)
+    ctx.check(live.out.includes('REFUSED'), `持锁进程仍存活时必须拒绝进入（实际 ${live.out}）`)
+    ctx.check(existsSync(file), '活进程的锁文件必须原样保留（不得因超时被强删）')
+    if (existsSync(file)) ctx.eq(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid, '锁文件内容不得被改写')
+
+    // b) 已死进程的旧锁：必须被清理并允许进入。
+    const dead = spawn(process.execPath, ['-e', 'process.exit(0)'])
+    const deadPid = dead.pid ?? 0
+    await new Promise<void>((resolve) => dead.on('exit', () => resolve()))
+    writeFileSync(file, JSON.stringify({ pid: deadPid, acquiredAt: old }))
+    const gone = await probeLock(ctx.dir, scope, 2000)
+    ctx.check(gone.out.includes('ACQUIRED'), `已死进程的锁必须被清理并允许进入（实际 ${gone.out}）`)
+    ctx.check(!existsSync(file), '释放后锁文件必须删除')
+
+    // c) 内容损坏、拿不到有效 pid 的旧锁：按文件修改时间清理。
+    writeFileSync(file, 'not-json')
+    const past = new Date(Date.now() - 20 * 60 * 1000)
+    utimesSync(file, past, past)
+    const broken = await probeLock(ctx.dir, scope, 2000)
+    ctx.check(broken.out.includes('ACQUIRED'), `损坏且超时的锁必须被清理（实际 ${broken.out}）`)
+    ctx.check(!existsSync(file), '释放后锁文件必须删除')
+
+    // d) 内容损坏但很新的锁：宁可拒绝，也不冒并发重复写的风险。
+    writeFileSync(file, 'not-json')
+    const freshLock = await probeLock(ctx.dir, scope, 300)
+    ctx.check(freshLock.out.includes('REFUSED'), `损坏但未超时的锁不得被清理（实际 ${freshLock.out}）`)
+    ctx.check(existsSync(file), '未超时的锁文件必须保留')
+    rmSync(file, { force: true })
+    ctx.note('活进程旧锁拒绝进入且锁文件保留；死锁与损坏超时的锁才清理')
+  },
+}
+
+// ───────────────────────── 场景 21：attempts === 0 首次写入与 attempts >= 1 重发契约（I2） ─────────────────────────
+const attemptsZeroContract: Scenario = {
+  name: 'attempts-zero-contract',
+  title: 'attempts === 0（从未发出请求）允许首次写入；attempts >= 1 只有 rejected 才重发（I2）',
+  async run(ctx) {
+    const { emu } = ctx
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+    const neteaseA = idFor('netease', 'A')
+    const neteaseB = idFor('netease', 'B')
+
+    // 先正常同步一次，生成真实作用域的账本文件。
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 0, `首次同步应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 2, '首次同步应写入 2 首')
+
+    // 模拟两种崩溃后的磁盘状态，并让目标回到「未收藏」。
+    emu.state.netease.favorites = []
+    ctx.check(
+      patchEntry(ctx.dir, sodaA, (entry) => ({ ...entry, state: 'pending', attempts: 0, lastOutcome: undefined, reason: '崩溃模拟：首次落盘后尚未发出任何写请求' })),
+      '应能改写 A 的账本记录',
+    )
+    ctx.check(
+      patchEntry(ctx.dir, sodaB, (entry) => ({ ...entry, state: 'pending', attempts: 1, lastOutcome: 'unknown', reason: '崩溃模拟：写请求已发出，结果未知' })),
+      '应能改写 B 的账本记录',
+    )
+
+    ctx.resetStats()
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `重启回读后应继续（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '只有 attempts === 0 的曲目允许发出首次写入')
+    ctx.eq(ctx.now().writeIds.join(','), neteaseA, `首次写入必须是 ${neteaseA}`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', 'attempts === 0 的曲目首次写入后应 confirmed')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '首次写入后 attempts 应为 1')
+    ctx.eq(ctx.entry(sodaB)?.state, 'pending', 'attempts >= 1 且结果未知的曲目必须保持 pending')
+    ctx.eq(ctx.entry(sodaB)?.attempts, 1, '不得再登记尝试')
+    ctx.eq(ctx.entry(sodaB)?.lastOutcome, 'unknown', '结局必须保持「结果未知」')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseB), '结果未知的曲目不得被写回')
+
+    // 文档与代码契约必须字面一致。
+    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+    const ledgerSource = readFileSync(join(ROOT, 'ledger.ts'), 'utf8')
+    ctx.check(readme.includes('attempts === 0'), 'README 必须写明 attempts === 0 的首次写入契约')
+    ctx.check(readme.includes("lastOutcome === 'rejected'"), 'README 必须写明只有 rejected 才允许重发')
+    ctx.check(ledgerSource.includes('attempts === 0'), 'ledger.ts 注释必须写明 attempts === 0 的首次写入契约')
+    ctx.check(ledgerSource.includes("lastOutcome === 'rejected'"), 'ledger.ts 注释必须写明只有 rejected 才允许重发')
+
+    ctx.resetStats()
+    const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(third.code, 0, `第三轮应成功且零写入（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '后续任何一轮都不得补写结果未知的曲目')
+    assertNoDestructive(ctx, 'attempts 契约')
+    ctx.note('attempts === 0 允许首次写入；attempts >= 1 且结果未知一律冻结 pending')
+  },
+}
+
+const SCENARIOS: Scenario[] = [
+  sixDirections,
+  sodaInterception,
+  lostResponseRecovery,
+  unknownOutcomeNoResend,
+  definiteRejectionResend,
+  zeroWriteOnDefect,
+  accountIsolation,
+  suppression,
+  claimsAndUncertain,
+  localWeb,
+  cliSafety,
+  pendingAliasGate,
+  suppressedAliasGate,
+  lostRemoveNoResend,
+  concurrentSyncMutex,
+  envelopeCompleteness,
+  sodaProbeFatal,
+  accountSwitchMidWrite,
+  writeSentUnknownOutcome,
+  liveLockNotStale,
+  attemptsZeroContract,
+]
+
+// ───────────────────────── 执行 ─────────────────────────
+async function main(): Promise<void> {
+  const emu = new Emulator()
+  const base = await emu.start()
+  const results: Array<{ name: string; title: string; ok: boolean; checks: number; failures: string[]; notes: string[]; ms: number }> = []
+
+  for (const scenario of SCENARIOS) {
+    const dir = mkdtempSync(join(tmpdir(), 'musicpilot-selftest-'))
+    emu.reset()
+    const failures: string[] = []
+    const notes: string[] = []
+    let checks = 0
+    let carried = { writes: 0, writeAttempts: 0, unlikes: 0, deletes: 0, writeIds: [] as string[], paths: [] as string[] }
+
+    const ctx: Ctx = {
+      dir,
+      emu,
+      base,
+      cli: (args, env) => runCli(dir, base, args, env),
+      check: (cond, message) => {
+        checks += 1
+        if (!cond) failures.push(message)
+      },
+      eq: (actual, expected, message) => {
+        checks += 1
+        if (actual !== expected) failures.push(`${message}（实际 ${JSON.stringify(actual)}，期望 ${JSON.stringify(expected)}）`)
+      },
+      note: (message) => notes.push(message),
+      resetStats: () => {
+        carried = {
+          writes: carried.writes + emu.stats.writes,
+          writeAttempts: carried.writeAttempts + emu.stats.writeAttempts,
+          unlikes: carried.unlikes + emu.stats.unlikes,
+          deletes: carried.deletes + emu.stats.deletes,
+          writeIds: [...carried.writeIds, ...emu.stats.writeIds],
+          paths: [...carried.paths, ...emu.stats.paths],
+        }
+        emu.resetStats()
+      },
+      now: () => emu.stats,
+      fresh: () => {
+        carried = {
+          writes: carried.writes + emu.stats.writes,
+          writeAttempts: carried.writeAttempts + emu.stats.writeAttempts,
+          unlikes: carried.unlikes + emu.stats.unlikes,
+          deletes: carried.deletes + emu.stats.deletes,
+          writeIds: [...carried.writeIds, ...emu.stats.writeIds],
+          paths: [...carried.paths, ...emu.stats.paths],
+        }
+        emu.reset()
+        rmSync(join(dir, 'ledgers'), { recursive: true, force: true })
+        rmSync(join(dir, 'selections'), { recursive: true, force: true })
+      },
+      stats: () => ({
+        writes: carried.writes + emu.stats.writes,
+        writeAttempts: carried.writeAttempts + emu.stats.writeAttempts,
+        writeIds: [...carried.writeIds, ...emu.stats.writeIds],
+        unlikes: carried.unlikes + emu.stats.unlikes,
+        deletes: carried.deletes + emu.stats.deletes,
+        paths: [...carried.paths, ...emu.stats.paths],
+      }),
+      ledgers: () => readLedgers(dir),
+      entries: () => allEntries(dir),
+      entry: (sourceId) => allEntries(dir).find((item) => item.sourceId === sourceId)?.entry,
+      selection: () => readSelection(dir),
+      sessions: (ids) => writeSessions(dir, ids),
+      session: (platform, accountId) => writeSession(dir, platform, accountId),
+    }
+
+    const started = Date.now()
+    try {
+      await scenario.run(ctx)
+    } catch (error) {
+      failures.push(`场景抛出异常：${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
+    }
+    const merged = ctx.stats()
+    if (merged.deletes > 0) failures.push(`场景期间出现 ${merged.deletes} 次 DELETE 请求`)
+    if (merged.unlikes > 0) failures.push(`场景期间出现 ${merged.unlikes} 次取消收藏请求`)
+    const ms = Date.now() - started
+    results.push({ name: scenario.name, title: scenario.title, ok: failures.length === 0, checks, failures, notes, ms })
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  await emu.close()
+
+  const passed = results.filter((item) => item.ok).length
+  process.stdout.write('\n==== Music Pilot 0.2.3-cn.4 离线回环自测 ====\n')
+  for (const item of results) {
+    process.stdout.write(`${item.ok ? 'PASS' : 'FAIL'}  ${item.title}（${item.checks} 项断言，${item.ms} ms）\n`)
+    for (const note of item.notes) process.stdout.write(`      · ${note}\n`)
+    for (const failure of item.failures) process.stdout.write(`      ✗ ${failure}\n`)
+  }
+  process.stdout.write(`\n结果：${passed}/${results.length} 个场景通过，共 ${results.reduce((sum, item) => sum + item.checks, 0)} 项断言\n`)
+
+  const reportFile = process.env.MUSICPILOT_SELFTEST_REPORT
+  if (reportFile) {
+    writeFileSync(reportFile, JSON.stringify({ version: '0.2.3-cn.4', base: 'loopback', passed, total: results.length, results }, null, 2))
+    process.stdout.write(`自测报告：${reportFile}\n`)
+  }
+  process.exit(passed === results.length ? 0 : 1)
+}
+
+await main()

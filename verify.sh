@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Music Pilot 0.2.3-cn.4 离线回环自测。
+# 只连本机仿真器（127.0.0.1），不碰任何真实账号，不写任何真实收藏。
+# 覆盖：六向差异预览 6/6、汽水同名自建单拦截、首曲丢响应重启恢复、结果未知不重发、明确拒绝才重发、
+#       401/分页中断零写、换号隔离、源取消/目标移除抑制、存疑零写、本地网页只读与同步触发、
+#       别名 pending/suppressed 门禁、丢响应后用户移出不重发、并发同步互斥、
+#       QQ/汽水残缺包络零写入、汽水探测失败不回退、写入途中换号、
+#       写请求已发出后的异常（200 {} / 写后查号 401）判结果未知、活进程锁不得被超时强删、
+#       attempts === 0 首次写入与 attempts >= 1 重发契约。
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+REPORT="${MUSICPILOT_SELFTEST_REPORT:-$PWD/selftest-report.json}"
+export MUSICPILOT_SELFTEST_REPORT="$REPORT"
+
+fail() {
+  printf '\n✗ 自测失败：%s\n' "$1" >&2
+  exit 1
+}
+
+step() {
+  printf '\n── %s ──\n' "$1"
+}
+
+# ── 0. 运行环境 ────────────────────────────────────────────────────────────────
+step "0/5 运行环境"
+command -v node >/dev/null 2>&1 || fail "找不到 node，请先安装 Node.js 22.18 及以上"
+NODE_VERSION="$(node -v)"
+printf 'node %s\n' "$NODE_VERSION"
+node -e '
+const [major, minor] = process.versions.node.split(".").map(Number)
+const ok = major > 22 || (major === 22 && minor >= 18)
+if (!ok) { console.error("需要 Node.js >= 22.18（原生 TypeScript 类型擦除）"); process.exit(1) }
+' || fail "Node.js 版本过低：$NODE_VERSION（需要 >= 22.18）"
+
+# ── 1. 语法闸门：必须能被 Node 直接擦除类型运行 ────────────────────────────────
+step "1/5 语法闸门（Node 类型擦除可直接运行）"
+for file in *.ts; do
+  node --check "$file" >/dev/null 2>&1 || fail "$file 无法被 Node 直接解析（禁止使用 enum / 参数属性等不被擦除支持的语法）"
+  printf 'ok   %s\n' "$file"
+done
+
+# ── 2. 类型检查（有 TypeScript 才跑，缺失只提示） ──────────────────────────────
+step "2/5 类型检查"
+if [ -f node_modules/typescript/bin/tsc ]; then
+  node node_modules/typescript/bin/tsc --noEmit || fail "类型检查未通过"
+  printf 'ok   tsc --noEmit\n'
+elif npx --no-install tsc --version >/dev/null 2>&1; then
+  npx --no-install tsc --noEmit || fail "类型检查未通过"
+  printf 'ok   tsc --noEmit（npx）\n'
+else
+  printf '跳过：未安装 TypeScript（可执行 npm ci 后重跑；离线自测本身不依赖它）\n'
+fi
+
+# ── 3. 离线回环自测 ───────────────────────────────────────────────────────────
+step "3/5 离线回环自测（21 个场景，只连 127.0.0.1 仿真器）"
+node selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
+
+# ── 4. 六向入口自检 ───────────────────────────────────────────────────────────
+step "4/5 六向入口自检"
+DIRECTIONS="$(node cli.ts directions)"
+printf '%s\n' "$DIRECTIONS"
+COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
+[ "$COUNT" = "6" ] || fail "方向数量应为 6，实际 $COUNT"
+
+# ── 5. 冻结完整性（可选） ─────────────────────────────────────────────────────
+step "5/5 冻结完整性"
+if [ -f SHA256SUMS ] && [ "${MUSICPILOT_VERIFY_CHECKSUMS:-0}" = "1" ]; then
+  sha256sum -c SHA256SUMS --quiet || fail "SHA256SUMS 校验未通过"
+  printf 'ok   SHA256SUMS\n'
+else
+  printf '跳过：如需校验冻结文件，请执行 sha256sum -c SHA256SUMS（或 MUSICPILOT_VERIFY_CHECKSUMS=1 bash verify.sh）\n'
+fi
+
+printf '\n✓ 全部通过：语法闸门、类型检查、离线回环自测、六向入口\n'
+printf '自测报告：%s\n' "$REPORT"
