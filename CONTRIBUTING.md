@@ -14,7 +14,7 @@
    ```bash
    npm ci
    npx tsc --noEmit
-   bash verify.sh      # 语法闸门 + 类型检查 + 21 场景 / 544 断言 + 六向入口 + 仓库自检
+   bash verify.sh      # 语法闸门 + 类型检查 + 22 场景 / 557 断言 + 六向入口 + 仓库自检
    ```
    改了 `formal/*.tla` 或核心状态机（`engine.ts` / `ledger.ts` / `store.ts` / `adapters.ts` / `soda-select.ts` / `httpc.ts`）时，另外用 `tla2tools.jar` 1.7.4 在 `formal/` 复跑 CI 的三条核心配置：
    ```bash

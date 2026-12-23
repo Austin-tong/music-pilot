@@ -57,6 +57,16 @@ export type StoredSession = {
 
 const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const
 
+/**
+ * 网易云 unikey 门禁：真实 api-enhanced 桥下发的是带连字符的标准 UUID
+ * （例如 a42623d5-31f4-4ff4-b302-a7f8de94bd4f），因此必须放行 `-` 与 `_`。
+ */
+const NETEASE_UNIKEY = /^[A-Za-z0-9_-]{8,128}$/
+
+export function isNeteaseUnikey(value: unknown): value is string {
+  return typeof value === 'string' && NETEASE_UNIKEY.test(value)
+}
+
 function bizTraceId(): string {
   return randomBytes(4).toString('hex')
 }
@@ -80,7 +90,7 @@ async function startNetease(): Promise<QrHandle> {
   const keyPayload = asObject(await client.get('/login/qr/key'), '网易云二维码 key 响应')
   const keyData = asObject(keyPayload.data, '网易云二维码 key 数据')
   const unikey = keyData.unikey
-  check(typeof unikey === 'string' && /^[A-Za-z0-9]{8,128}$/.test(unikey), '网易云未下发可用的 unikey')
+  check(typeof unikey === 'string' && isNeteaseUnikey(unikey), '网易云未下发可用的 unikey')
   const createPayload = asObject(await client.get('/login/qr/create', { key: unikey, qrimg: 'true' }), '网易云二维码响应')
   const createData = asObject(createPayload.data, '网易云二维码数据')
   const image = createData.qrimg
