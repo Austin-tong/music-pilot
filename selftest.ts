@@ -9,7 +9,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1540,6 +1540,90 @@ const attemptsZeroContract: Scenario = {
   },
 }
 
+// ───────────────────────── 场景：网易云带连字符 UUID unikey 回归 ─────────────────────────
+/** 真实 api-enhanced 桥 /login/qr/key 下发的标准 UUID unikey（L3 真机实测）。 */
+const REAL_NETEASE_UNIKEY = 'a42623d5-31f4-4ff4-b302-a7f8de94bd4f'
+/** 1×1 合法 PNG（>64 字节，PNG 魔数正确），满足二维码图片门禁。 */
+const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='
+
+const neteaseUnikeyHyphen: Scenario = {
+  name: 'netease-unikey-hyphen',
+  title: '网易云带连字符 UUID unikey 必须被接受（回归）；非法 unikey 仍被拒',
+  async run(ctx) {
+    const { isNeteaseUnikey } = await import('./login.ts')
+    ctx.check(isNeteaseUnikey(REAL_NETEASE_UNIKEY), `带连字符的真实 UUID unikey ${REAL_NETEASE_UNIKEY} 不得被门禁拒绝`)
+    ctx.check(isNeteaseUnikey('a42623d531f44ff4b302a7f8de94bd4f'), '纯字母数字 unikey 仍应通过')
+    ctx.check(isNeteaseUnikey('unikey_with-under_score'), '含下划线的 unikey 应通过')
+    ctx.check(!isNeteaseUnikey('short'), '过短 unikey 必须被拒')
+    ctx.check(!isNeteaseUnikey('a42623d5 31f4-4ff4-b302-a7f8de94bd4f'), '含空格的 unikey 必须被拒')
+    ctx.check(!isNeteaseUnikey('a42623d5/31f4-4ff4-b302-a7f8de94bd4f'), '含斜杠的 unikey 必须被拒')
+    ctx.check(!isNeteaseUnikey(undefined), '缺失 unikey 必须被拒')
+
+    // 端到端：对一个只下发带连字符 UUID 的本地假桥调用 startQr('netease')。
+    const created: Array<{ path: string; key: string | null }> = []
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const body =
+        url.pathname === '/login/qr/key'
+          ? { code: 200, data: { unikey: REAL_NETEASE_UNIKEY } }
+          : url.pathname === '/login/qr/create'
+            ? { code: 200, data: { qrimg: TINY_PNG } }
+            : { code: 404 }
+      if (url.pathname === '/login/qr/create') created.push({ path: url.pathname, key: url.searchParams.get('key') })
+      const text = JSON.stringify(body)
+      res.writeHead(url.pathname === '/login/qr/key' || url.pathname === '/login/qr/create' ? 200 : 404, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(text)),
+      })
+      res.end(text)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const port = (server.address() as { port: number }).port
+    const base = `http://127.0.0.1:${String(port)}`
+    const probe = join(ctx.dir, 'netease-unikey-probe.mjs')
+    writeFileSync(
+      probe,
+      [
+        `process.env.MUSICPILOT_NETEASE_BASE = ${JSON.stringify(base)}`,
+        `process.env.MUSICPILOT_TRUST_BRIDGE = 'off'`,
+        `const { startQr } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const handle = await startQr('netease')`,
+        `console.log(JSON.stringify({ platform: handle.platform, key: handle.key, hasImage: typeof handle.image === 'string' }))`,
+      ].join('\n'),
+    )
+    const child = spawn(process.execPath, [probe], {
+      cwd: ROOT,
+      env: { ...process.env, MUSICPILOT_STATE: ctx.dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      out += String(chunk)
+    })
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000)
+    const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+    clearTimeout(timer)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+
+    ctx.eq(code, 0, `startQr('netease') 面对带连字符 UUID unikey 应成功（输出：${out.trim()}）`)
+    let handle: Json = null
+    try {
+      handle = JSON.parse(out.trim().split('\n').pop() ?? '')
+    } catch {
+      handle = null
+    }
+    ctx.check(handle !== null, `子进程应输出 JSON 句柄（实际：${out.trim()}）`)
+    ctx.eq(handle?.key, REAL_NETEASE_UNIKEY, '句柄里的 unikey 应原样保留连字符')
+    ctx.eq(handle?.hasImage, true, '应拿到平台下发的二维码图片')
+    ctx.eq(created.length, 1, '应只调用一次 /login/qr/create')
+    ctx.eq(created[0]?.key, REAL_NETEASE_UNIKEY, '带连字符的 unikey 应原样透传给 /login/qr/create')
+    ctx.note(`真实 UUID unikey ${REAL_NETEASE_UNIKEY} 已通过门禁并原样透传给桥`)
+  },
+}
+
 const SCENARIOS: Scenario[] = [
   sixDirections,
   sodaInterception,
@@ -1562,6 +1646,7 @@ const SCENARIOS: Scenario[] = [
   writeSentUnknownOutcome,
   liveLockNotStale,
   attemptsZeroContract,
+  neteaseUnikeyHyphen,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────
