@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { AuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, PLATFORMS, isPlatform, platformLabel, type Platform } from './core.ts'
 import { encode, toSvg } from './qrcode.ts'
-import { loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
+import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
 import { adapterFor } from './adapters.ts'
 import { sodaClient } from './platforms.ts'
 import {
@@ -190,6 +190,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
       url: handle.url,
       expiresAt: handle.expiresAt,
       message: handle.message,
+      pollIntervalMs: QR_POLL_INTERVAL_MS[platform],
     })
   }
   if (method === 'POST' && path === '/api/login/poll') {
@@ -199,7 +200,16 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     if (!entry) throw new Failure('二维码会话不存在或已过期，请重新生成')
     const poll = await pollQr(entry.handle)
     if (poll.status !== 'confirmed') {
-      return send(res, 200, { ok: true, status: poll.status, message: poll.message, retryAfterMs: poll.retryAfterMs ?? 0 })
+      const retryAfterMs = poll.retryAfterMs ?? 0
+      return send(res, 200, {
+        ok: true,
+        status: poll.status,
+        message: poll.message,
+        retryAfterMs,
+        // 冷却剩余秒数：前端据此展示倒计时，冷却期内后端不会向上游发请求。
+        retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+        cooling: poll.cooling === true,
+      })
     }
     if (!poll.cookie) throw new Failure('扫码已确认但未拿到会话 Cookie，请重新扫码')
     const platform = entry.handle.platform
@@ -308,8 +318,10 @@ const PAGE = `<!doctype html>
     <button data-login="soda">汽水音乐</button>
     <button data-login="netease">网易云音乐</button>
     <button data-login="qq">QQ 音乐</button>
+    <button id="loginDiscard" hidden>作废当前二维码</button>
     <span id="loginMsg" class="muted">点击平台按钮生成二维码，用手机客户端扫码。</span>
   </div>
+  <div class="row" style="margin-top:8px"><span id="loginState" class="muted"></span></div>
   <div class="row" style="margin-top:12px"><img id="qr" class="qr" alt="二维码" hidden><div id="qrText" class="muted"></div></div>
 </section>
 
@@ -389,8 +401,64 @@ async function refreshStatus(probe) {
 }
 
 let loginTimer = null;
+let loginTicker = null;
+// 当前正在轮询的二维码会话；非空时平台按钮被禁用，避免误点把正在确认的二维码作废。
+let loginSession = null;
+function setLoginButtons(disabled) {
+  for (const btn of document.querySelectorAll('[data-login]')) btn.disabled = disabled;
+  $('loginDiscard').hidden = !disabled;
+}
+function endLogin(message, bad) {
+  clearTimeout(loginTimer);
+  clearInterval(loginTicker);
+  loginTimer = null;
+  loginTicker = null;
+  loginSession = null;
+  setLoginButtons(false);
+  $('loginState').textContent = '';
+  if (message !== undefined) {
+    if (bad) $('loginMsg').innerHTML = '<span class="bad">' + message + '</span>';
+    else $('loginMsg').textContent = message;
+  }
+}
+// 每秒刷新一次有效期与轮询状态（纯本地倒计时，不打接口）。
+function renderLoginState() {
+  if (!loginSession) return;
+  const left = Math.max(0, Math.ceil((loginSession.expiresAt - Date.now()) / 1000));
+  const cooling = Math.max(0, Math.ceil((loginSession.coolingUntil - Date.now()) / 1000));
+  const parts = ['二维码有效期剩余 ' + left + ' 秒'];
+  if (cooling > 0) parts.push('上游限流冷却中，还需 ' + cooling + ' 秒（冷却期内后端不向上游发请求）');
+  else if (loginSession.nextPollAt) parts.push('下次轮询 ' + Math.max(0, Math.ceil((loginSession.nextPollAt - Date.now()) / 1000)) + ' 秒后（每 ' + Math.round(loginSession.intervalMs / 1000) + ' 秒一轮）');
+  parts.push('状态：' + loginSession.status);
+  $('loginState').textContent = parts.join('；');
+  if (left === 0) endLogin('二维码已过期，请重新生成', true);
+}
+function scheduleLoginPoll(delayMs) {
+  clearTimeout(loginTimer);
+  loginSession.nextPollAt = Date.now() + delayMs;
+  loginTimer = setTimeout(pollLogin, delayMs);
+}
+async function pollLogin() {
+  if (!loginSession) return;
+  const id = loginSession.id;
+  try {
+    const poll = await api('/api/login/poll', { method: 'POST', body: JSON.stringify({ id }) });
+    if (!loginSession || loginSession.id !== id) return;
+    loginSession.status = poll.status;
+    loginSession.coolingUntil = poll.cooling ? Date.now() + (poll.retryAfterMs || 0) : 0;
+    $('loginMsg').textContent = poll.message;
+    if (poll.status === 'confirmed') { $('qr').hidden = true; endLogin(poll.message, false); await refreshStatus(true); return; }
+    if (poll.status === 'expired' || poll.status === 'failed') { endLogin(poll.message, true); return; }
+    // 冷却期按后端给的剩余秒数等待，绝不继续高频打接口。
+    const wait = Math.max(loginSession.intervalMs, poll.retryAfterMs || 0);
+    scheduleLoginPoll(wait);
+    renderLoginState();
+  } catch (error) {
+    endLogin(error.message, true);
+  }
+}
 async function startLogin(platform) {
-  clearInterval(loginTimer);
+  if (loginSession) return; // 按钮已禁用；双保险：已有生效二维码时不再生成新的。
   $('loginMsg').textContent = '正在生成二维码…';
   $('qr').hidden = true;
   $('qrText').textContent = '';
@@ -399,19 +467,22 @@ async function startLogin(platform) {
     if (data.image) { $('qr').src = data.image; $('qr').hidden = false; }
     $('qrText').textContent = data.url ? ('二维码地址：' + data.url) : '';
     $('loginMsg').textContent = data.message + '（有效期至 ' + new Date(data.expiresAt).toLocaleTimeString() + '）';
-    loginTimer = setInterval(async () => {
-      try {
-        const poll = await api('/api/login/poll', { method: 'POST', body: JSON.stringify({ id: data.id }) });
-        $('loginMsg').textContent = poll.message;
-        if (poll.status === 'confirmed') { clearInterval(loginTimer); $('qr').hidden = true; await refreshStatus(true); }
-        if (poll.status === 'expired' || poll.status === 'failed') clearInterval(loginTimer);
-      } catch (error) {
-        clearInterval(loginTimer);
-        $('loginMsg').innerHTML = '<span class="bad">' + error.message + '</span>';
-      }
-    }, 2000);
+    loginSession = {
+      id: data.id,
+      platform,
+      expiresAt: data.expiresAt,
+      intervalMs: data.pollIntervalMs || 6000,
+      coolingUntil: 0,
+      nextPollAt: 0,
+      status: 'waiting',
+    };
+    setLoginButtons(true);
+    clearInterval(loginTicker);
+    loginTicker = setInterval(renderLoginState, 1000);
+    renderLoginState();
+    scheduleLoginPoll(loginSession.intervalMs);
   } catch (error) {
-    $('loginMsg').innerHTML = '<span class="bad">' + error.message + '</span>';
+    endLogin(error.message, true);
   }
 }
 
@@ -500,6 +571,7 @@ fillSelects();
 refreshStatus(false);
 $('refresh').onclick = () => refreshStatus(true);
 for (const btn of document.querySelectorAll('[data-login]')) btn.onclick = () => startLogin(btn.dataset.login);
+$('loginDiscard').onclick = () => { $('qr').hidden = true; endLogin('已作废当前二维码，可重新选择平台生成。', false); };
 $('sodaRefresh').onclick = sodaRefresh;
 $('previewOne').onclick = () => runPreview(false);
 $('previewAll').onclick = () => runPreview(true);

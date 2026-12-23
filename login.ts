@@ -31,7 +31,7 @@ export type QrHandle = {
   createdAt: number
   expiresAt: number
   message: string
-  soda?: { session: SodaPassportSession; jar: Map<string, string>; bridge: string | null }
+  soda?: { session: SodaPassportSession; jar: Map<string, string>; bridge: string | null; /** 上游限流冷却截止时间（毫秒时间戳），冷却期内不再向上游发请求。 */ cooldownUntil: number }
   netease?: { cookie: string | null }
   qq?: { bridgeCookie: string | null }
 }
@@ -43,6 +43,8 @@ export type QrPoll = {
   nickname?: string
   /** 上游要求冷却多久再轮询（汽水限流）。 */
   retryAfterMs?: number
+  /** 本次轮询是否处于上游限流冷却期（冷却期内没有向上游发任何请求）。 */
+  cooling?: boolean
 }
 
 export type StoredSession = {
@@ -56,6 +58,14 @@ export type StoredSession = {
 }
 
 const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const
+/**
+ * 二维码轮询的默认间隔。汽水（api.qishui.com）对高频轮询敏感：约每 2 秒一次会触发
+ * `error_code=7` 并被强制冷却 60 秒，扫码确认后迟迟拿不到登录态。因此汽水默认放慢到 6 秒
+ * （5–8 秒区间内），网易云与 QQ 保持 3 秒。
+ */
+export const QR_POLL_INTERVAL_MS = { netease: 3_000, qq: 3_000, soda: 6_000 } as const
+/** 汽水上游限流（error_code=7）要求的冷却时长：冷却期内后端不再向上游发任何请求。 */
+export const SODA_RATE_LIMIT_COOLDOWN_MS = 60_000
 
 /**
  * 网易云 unikey 门禁：真实 api-enhanced 桥下发的是带连字符的标准 UUID
@@ -240,7 +250,7 @@ async function startSoda(): Promise<QrHandle> {
     createdAt: Date.now(),
     expiresAt: Date.now() + QR_TTL_MS.soda,
     message: '请用汽水音乐 App 扫码并确认登录',
-    soda: { session, jar, bridge },
+    soda: { session, jar, bridge, cooldownUntil: 0 },
   }
   const { payload } = await sodaPassport(handle, 'GET', '/passport/web/get_qrcode/', {
     next: SODA_API,
@@ -268,6 +278,19 @@ async function startSoda(): Promise<QrHandle> {
 async function pollSoda(handle: QrHandle): Promise<QrPoll> {
   const session = handle.soda?.session
   check(session && session.token, '汽水扫码会话缺少 token，请重新生成二维码')
+  const soda = handle.soda
+  check(soda, '汽水扫码会话缺失')
+  // 冷却期门禁：上游限流后必须等满冷却，冷却期内绝不向上游发请求（否则只会把限流越拖越久）。
+  const coolingMs = soda.cooldownUntil - Date.now()
+  if (coolingMs > 0) {
+    const seconds = Math.ceil(coolingMs / 1000)
+    return {
+      status: 'waiting',
+      message: `汽水上游限流冷却中，还需 ${String(seconds)} 秒（冷却期内不再向上游发请求）`,
+      retryAfterMs: coolingMs,
+      cooling: true,
+    }
+  }
   const { payload, cookie } = await sodaPassport(handle, 'POST', '/passport/web/check_qrconnect/', {}, {
     need_logo: 'false',
     need_short_url: 'false',
@@ -286,7 +309,14 @@ async function pollSoda(handle: QrHandle): Promise<QrPoll> {
     return { status: 'expired', message: '二维码已过期，请重新生成' }
   }
   if (errorCode === 7) {
-    return { status: 'waiting', message: '汽水正在确认登录（上游限流），请稍候…', retryAfterMs: 60_000 }
+    soda.cooldownUntil = Date.now() + SODA_RATE_LIMIT_COOLDOWN_MS
+    const seconds = Math.round(SODA_RATE_LIMIT_COOLDOWN_MS / 1000)
+    return {
+      status: 'waiting',
+      message: `汽水上游限流（error_code=7），已进入 ${String(seconds)} 秒冷却，冷却期内不再轮询上游`,
+      retryAfterMs: SODA_RATE_LIMIT_COOLDOWN_MS,
+      cooling: true,
+    }
   }
   if (errorCode === 2046) {
     return {
