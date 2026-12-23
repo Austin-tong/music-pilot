@@ -1837,7 +1837,7 @@ function llmTrack(id: string, title: string, album: string, ms = 215_000): EmuTr
 // ───────────────────────── 场景：LLM 多候选选曲与安全降级 ─────────────────────────
 const llmMatcher: Scenario = {
   name: 'llm-matcher',
-  title: 'LLM 候选选曲：多候选选中原专辑版；无匹配 / 鉴权失败 / 超时 / 幻觉 ID 一律 uncertain 零写入',
+  title: 'LLM 候选选曲：多候选选中原专辑版；无匹配 / 鉴权失败 / 超时 / 幻觉 ID / 非严格 JSON 一律 uncertain 零写入',
   async run(ctx) {
     const { emu } = ctx
     const llm = await startFakeLlm()
@@ -1915,8 +1915,38 @@ const llmMatcher: Scenario = {
       ctx.eq(itemOf(hallucinated)?.state, 'uncertain', '幻觉 ID 必须记为存疑')
       ctx.check(String(itemOf(hallucinated)?.reason ?? '').includes('不存在的 ID'), `必须说明幻觉被拒绝（实际 ${String(itemOf(hallucinated)?.reason)}）`)
 
+      // 6) 严格 JSON 校验：只接受「整段恰好是一个 JSON 对象」（允许首尾空白，或整段被单个 ```json 围栏包住）。
+      //    夹带垃圾文本、多个 JSON、顶层数组/null/字符串/数字 一律拒绝 → uncertain，零写入。
+      const strictCases: Array<{ label: string; content: string }> = [
+        { label: '前置垃圾文本', content: `好的，我的判断是：${verdictContent('2601', '前置垃圾')}` },
+        { label: '后置垃圾文本', content: `${verdictContent('2601', '后置垃圾')}（以上）` },
+        { label: '围栏后还有文本', content: `\`\`\`json\n${verdictContent('2601', '围栏后有文本')}\n\`\`\`\n补充说明` },
+        { label: '两个围栏', content: `\`\`\`json\n${verdictContent('2601', '第一个')}\n\`\`\`\n\`\`\`json\n${verdictContent('2601', '第二个')}\n\`\`\`` },
+        { label: '顶层数组', content: JSON.stringify([{ selectedId: '2601', reason: '数组' }]) },
+        { label: '顶层 null', content: 'null' },
+        { label: '顶层字符串', content: JSON.stringify(verdictContent('2601', '字符串')) },
+        { label: '顶层数字', content: '42' },
+      ]
+      for (const item of strictCases) {
+        setup([llmTrack('2601', 'Jealous', 'Jealous 原专辑', 215_000), llmTrack('2602', 'Jealous', 'Greatest Hits 合集', 216_000)])
+        llm.setHandler(() => ({ content: item.content }))
+        const rejected = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], llmEnv(llm.base))
+        ctx.eq(rejected.code, 0, `${item.label}：同步应正常结束（stderr：${rejected.stderr.trim()}）`)
+        ctx.eq(ctx.now().writes, 0, `${item.label}：必须零写入`)
+        ctx.eq(ctx.now().writeAttempts, 0, `${item.label}：不得发出写入请求`)
+        ctx.eq(itemOf(rejected)?.state, 'uncertain', `${item.label}：必须记为存疑`)
+      }
+      // 7) 唯一允许的宽松形式：整段恰好被单个 ```json 围栏包住（可带首尾空白）→ 正常选曲。
+      setup([llmTrack('2701', 'Jealous', 'Jealous 原专辑', 215_000), llmTrack('2702', 'Jealous', 'Greatest Hits 合集', 216_000)])
+      llm.setHandler(() => ({ content: `\n  \`\`\`json\n${verdictContent('2701', '围栏包裹的原专辑版')}\n\`\`\`  \n` }))
+      const fenced = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], llmEnv(llm.base))
+      ctx.eq(fenced.code, 0, `单个围栏应被接受（stderr：${fenced.stderr.trim()}）`)
+      ctx.eq(ctx.now().writes, 1, '单个围栏包裹的合法 JSON 必须正常写入 1 首')
+      ctx.eq(ctx.now().writeIds.join(','), '2701', '写入的必须是 LLM 选中的原专辑版本')
+      ctx.eq(itemOf(fenced)?.state, 'ready', '单个围栏包裹的合法 JSON 应判为可新增')
+
       assertNoDestructive(ctx, 'LLM 选曲')
-      ctx.note('LLM 选中原专辑版写入 1 首；无匹配 / 401 / 超时 / 幻觉 ID 一律零写入')
+      ctx.note('LLM 选中原专辑版写入 1 首；无匹配 / 401 / 超时 / 幻觉 ID / 非严格 JSON 一律零写入')
     } finally {
       await llm.close()
     }
@@ -1952,6 +1982,7 @@ const checkingLifecycle: Scenario = {
     ctx.eq(ctx.now().writes, 0, 'checking 期间不得补写')
     ctx.eq(ctx.now().writeAttempts, 0, 'checking 期间不得发出写入请求')
     ctx.eq(ctx.entry(sodaA)?.state, 'checking', '一次查无只能进入 checking')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '首次查无必须把累计缺失落盘为 1')
     ctx.check(Array.isArray(stale.json?.checking) && stale.json.checking.includes(sodaA), '报告必须列出待复核条目')
     ctx.eq(stale.json?.suppressed?.length ?? 0, 0, '一次查无不得抑制')
 
@@ -1981,12 +2012,14 @@ const checkingLifecycle: Scenario = {
     const removed = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
     ctx.eq(removed.code, 0, `目标被移出后同步应成功（stderr：${removed.stderr.trim()}）`)
     ctx.eq(ctx.entry(sodaA)?.state, 'checking', '第一次查无必须先进入 checking')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '第一次查无累计缺失必须落盘为 1')
     ctx.eq(ctx.now().writes, 0, 'checking 期间不得补写')
     ctx.resetStats()
     const inWindow = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
     ctx.eq(inWindow.code, 0, `观察窗口内同步应成功（stderr：${inWindow.stderr.trim()}）`)
     ctx.eq(ctx.entry(sodaA)?.state, 'checking', '观察窗口内必须保持 checking')
     ctx.eq(inWindow.json?.suppressed?.length ?? 0, 0, '观察窗口内不得抑制')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '观察窗口内不得累计第二次缺失（misses 必须保持 1）')
     ctx.eq(ctx.now().writes, 0, '观察窗口内不得补写')
 
     // 5) 第二次可靠缺失（窗口已过 + 独立回读仍不在库）→ suppressed，不再补写。
@@ -1995,6 +2028,11 @@ const checkingLifecycle: Scenario = {
     ctx.eq(suppressed.code, 0, `第二次缺失时同步应成功（stderr：${suppressed.stderr.trim()}）`)
     ctx.eq(ctx.entry(sodaA)?.state, 'suppressed', '连续两次可靠缺失后必须转为 suppressed')
     ctx.check(Array.isArray(suppressed.json?.suppressed) && suppressed.json.suppressed.includes(sodaA), '报告必须包含被抑制的条目')
+    ctx.eq(ctx.entry(sodaA)?.misses, 2, '落盘 misses 必须是 2（先 bumpCheckingMiss 原子累计，再转抑制）')
+    ctx.check(
+      String(ctx.entry(sodaA)?.reason ?? '').includes('连续 2 次可靠缺失'),
+      `抑制理由必须与落盘 misses 完全一致（实际 ${String(ctx.entry(sodaA)?.reason)}）`,
+    )
     ctx.eq(ctx.now().writes, 0, '抑制后不得补写')
     ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标仍不得被写回')
     assertNoDestructive(ctx, 'checking 过渡态')
@@ -2105,6 +2143,166 @@ const searchThrottle: Scenario = {
   },
 }
 
+/** 用独立进程占住作用域文件锁（真实跨进程边界），直到 release() 被调用。 */
+async function holdScopeLock(dir: string, scope: string): Promise<{ release: () => Promise<void> }> {
+  const releaseFile = join(dir, 'release-scope-lock')
+  const probe = join(dir, 'lock-holder.mjs')
+  writeFileSync(
+    probe,
+    [
+      `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
+      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `const { existsSync } = await import('node:fs')`,
+      `const handle = await acquireLock(${JSON.stringify(scope)}, { timeoutMs: 10_000 })`,
+      `console.log('ACQUIRED')`,
+      `while (!existsSync(${JSON.stringify(releaseFile)})) await new Promise((resolve) => setTimeout(resolve, 25))`,
+      `handle.release()`,
+      `console.log('RELEASED')`,
+      '',
+    ].join('\n'),
+  )
+  const child = spawn(process.execPath, [probe], { cwd: ROOT, env: { ...process.env, MUSICPILOT_STATE: dir }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`占锁进程 10s 内未取得锁：${out}`)), 10_000)
+    child.stdout.on('data', (chunk) => {
+      out += String(chunk)
+      if (out.includes('ACQUIRED')) {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+    child.stderr.on('data', (chunk) => {
+      out += String(chunk)
+    })
+    child.on('exit', (code) => {
+      clearTimeout(timer)
+      reject(new Error(`占锁进程提前退出（code ${code}）：${out}`))
+    })
+  })
+  return {
+    release: async () => {
+      writeFileSync(releaseFile, 'go')
+      await new Promise<void>((resolve) => child.on('exit', () => resolve()))
+    },
+  }
+}
+
+// ───────────────────────── 场景：过期抑制计划不得误杀（锁内复核） ─────────────────────────
+const staleSuppressionPlan: Scenario = {
+  name: 'stale-suppression-plan',
+  title: '计划快照过期：等锁期间条目已恢复 confirmed 时，锁内复核必须放弃抑制（不累计缺失、零写入）',
+  async run(ctx) {
+    const { emu } = ctx
+    const noWindow = { MUSICPILOT_CHECKING_WINDOW_MS: '0' }
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    const sodaA = idFor('soda', 'A')
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 0, `首次同步应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '写入后应为 confirmed')
+
+    // 目标列表第一次查无 → checking（misses = 1）。
+    emu.state.netease.favorites = []
+    ctx.resetStats()
+    const toChecking = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
+    ctx.eq(toChecking.code, 0, `进入 checking 应成功（stderr：${toChecking.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'checking', '第一次查无必须先进入 checking')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '第一次查无累计缺失必须落盘为 1')
+    ctx.eq(ctx.now().writes, 0, 'checking 期间不得补写')
+
+    // 另一个进程占住作用域锁：CLI 先完成计划阶段（checking + 窗口已过 + 回读仍不在库 → 计划抑制），
+    // 然后阻塞在文件锁上；此时模拟「并发进程已把条目恢复为 confirmed」。
+    const scope = ctx.ledgers()[0]?.scope ?? ''
+    ctx.check(scope.length > 0, '必须能拿到作用域名')
+    const holder = await holdScopeLock(ctx.dir, scope)
+    ctx.resetStats()
+    const pending = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
+    // 计划阶段对网易云的 /likelist 至少两次（列表快照 + 按 ID 独立回读）：说明账本已被读成快照。
+    const deadline = Date.now() + 20_000
+    while (ctx.now().paths.filter((path) => path.includes('/likelist')).length < 2) {
+      if (Date.now() > deadline) {
+        await holder.release()
+        throw new Error('20s 内未观察到计划阶段的两次 /likelist 请求')
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 25))
+    }
+    const patched = patchEntry(ctx.dir, sodaA, (entry) => ({
+      ...entry,
+      state: 'confirmed',
+      misses: undefined,
+      checkingSince: undefined,
+      reason: '模拟并发恢复为 confirmed',
+      updatedAt: Date.now(),
+    }))
+    ctx.check(patched, '必须能改写账本以模拟并发恢复')
+    await holder.release()
+    const run = await pending
+    ctx.eq(run.code, 0, `放锁后同步应正常结束（stderr：${run.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '锁内复核发现已恢复 confirmed：绝不能抑制')
+    ctx.eq(ctx.entry(sodaA)?.misses, undefined, '过期计划不得累计缺失（misses 必须保持未累计）')
+    ctx.eq((run.json?.suppressed ?? []).length, 0, '报告不得把过期计划报成抑制')
+    ctx.eq(ctx.now().writes, 0, '本轮必须零写入')
+    ctx.eq(ctx.now().writeAttempts, 0, '本轮不得发出写入请求')
+    const staleItem = ((run.json?.skipped ?? []) as Json[]).find((item) => item.sourceId === sodaA)
+    ctx.check(Boolean(staleItem), `报告必须如实记录这条过期计划（实际 ${JSON.stringify(run.json?.skipped)}）`)
+    ctx.check(String(staleItem?.reason ?? '').includes('计划快照已过期'), `必须说明计划快照已过期（实际 ${String(staleItem?.reason)}）`)
+    assertNoDestructive(ctx, '过期抑制计划')
+    ctx.note('锁内复核：等锁期间已恢复 confirmed 的条目不被抑制、不累计缺失、零写入')
+  },
+}
+
+// ───────────────────────── 场景：--only 显式传入但无有效 ID ─────────────────────────
+const onlyFlagEmpty: Scenario = {
+  name: 'only-flag-empty',
+  title: '--only 显式传入却解析不出任何有效 ID（空串 / 只有分隔符 / 重复传参）：必须报错退出且零写入，绝不放宽成全量',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B', 'C'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B', 'C'])
+    setFavs(emu, 'qq', [])
+    const sodaB = idFor('soda', 'B')
+    const neteaseB = idFor('netease', 'B')
+    const invalid: string[][] = [
+      ['--only', ''],
+      ['--only', ' , '],
+      ['--only', ','],
+      ['--only', '  '],
+      ['--only', '', '--only', ' , '],
+    ]
+    for (const args of invalid) {
+      for (const command of [
+        ['sync', 'soda', 'netease', '--yes', ...args, '--json'],
+        ['preview', 'soda', 'netease', ...args, '--json'],
+      ]) {
+        ctx.resetStats()
+        const run = await ctx.cli(command)
+        ctx.eq(run.code, 1, `${command.join(' ')}：必须报错退出（实际退出码 ${run.code}）`)
+        ctx.check(run.stderr.includes('--only'), `${command.join(' ')}：必须说明 --only 有误（stderr：${run.stderr.trim()}）`)
+        ctx.eq(run.json, null, `${command.join(' ')}：不得输出报告 JSON`)
+        ctx.eq(ctx.now().writes, 0, `${command.join(' ')}：必须零写入`)
+        ctx.eq(ctx.now().writeAttempts, 0, `${command.join(' ')}：不得发出写入请求`)
+        ctx.eq(ctx.entries().length, 0, `${command.join(' ')}：不得产生任何账本记录（绝不能放宽成全量同步）`)
+      }
+    }
+    // 正常路径不得被一起禁掉：合法 --only 仍然只写指定的那一首。
+    ctx.resetStats()
+    const ok = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--only', sodaB, '--json'])
+    ctx.eq(ok.code, 0, `合法 --only 应成功（stderr：${ok.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '合法 --only 仍应写入 1 首')
+    ctx.eq(ctx.now().writeIds.join(','), neteaseB, '写入的必须是 --only 指定的曲目')
+    assertNoDestructive(ctx, '--only 无有效 ID')
+    ctx.note('显式 --only 无有效 ID：报错退出、零写入、零账本记录；合法 --only 不受影响')
+  },
+}
+
 const SCENARIOS: Scenario[] = [
   sixDirections,
   sodaInterception,
@@ -2133,6 +2331,8 @@ const SCENARIOS: Scenario[] = [
   checkingLifecycle,
   onlyFlag,
   searchThrottle,
+  staleSuppressionPlan,
+  onlyFlagEmpty,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────

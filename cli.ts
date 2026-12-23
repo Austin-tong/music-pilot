@@ -100,11 +100,18 @@ function argsOf(argv: string[]): { positional: string[]; flags: Record<string, s
  */
 function onlyOf(flags: Record<string, string | boolean>, multi: Record<string, string[]>): string[] | undefined {
   if (flags.only === true) fail('--only 需要源曲目 ID，例如 --only 123456 或 --only 123456,789012')
-  const ids = (multi.only ?? [])
+  const raw = multi.only ?? []
+  // 完全没传 --only 才是全量同步；显式传了却解析不出任何有效 ID，必须报错退出，
+  // 绝不能悄悄放宽成全量（否则一次手滑就会把整张歌单写进目标平台）。
+  if (raw.length === 0) return undefined
+  const ids = raw
     .flatMap((value) => value.split(','))
     .map((value) => value.trim())
     .filter((value) => value.length > 0)
-  return ids.length > 0 ? [...new Set(ids)] : undefined
+  if (ids.length === 0) {
+    fail('--only 解析后没有任何有效的源曲目 ID（例如 --only "" 或 --only " , "）：为避免误做全量同步，已直接退出（零写入）')
+  }
+  return [...new Set(ids)]
 }
 
 function requirePlatform(value: string | undefined, what: string): Platform {

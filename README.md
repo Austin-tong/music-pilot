@@ -176,7 +176,7 @@ node cli.ts preview <源> <目标> --only 123,456             # 只处理指定�
 node cli.ts sync <源> <目标> --yes --only 123 --only 456   # 也可重复传参
 ```
 
-`--only <sourceId>` 让 `preview` / `sync` 只针对指定的源曲目执行（可逗号分隔，也可重复传参），彻底避免单曲测试或精细同步时 `--search-limit N` 的次轮名额顺延误写下一首歌；传入未知源曲目 ID 直接报错且零写入。
+`--only <sourceId>` 让 `preview` / `sync` 只针对指定的源曲目执行（可逗号分隔，也可重复传参），彻底避免单曲测试或精细同步时 `--search-limit N` 的次轮名额顺延误写下一首歌；传入未知源曲目 ID 直接报错且零写入。显式传入 `--only` 却解析不出任何有效 ID（例如 `--only ""` 或 `--only " , "`）同样直接报错退出且零写入，**绝不会放宽成全量同步**。
 
 目标搜索默认带间隔 `MUSICPILOT_SEARCH_DELAY_MS=700`（防网易云 `/cloudsearch` 405「操作频繁」）；遇到 HTTP 405/429 自动指数退避重试（`MUSICPILOT_SEARCH_RETRY_LIMIT=3`），重试用尽即报错中止并在错误里说明限流原因与已完成进度，**绝不把限流当成空结果**。
 
@@ -222,11 +222,11 @@ export MUSICPILOT_LLM_MODEL='gpt-4o-mini'
 ## 8. 离线回环自测
 
 ```bash
-bash verify.sh          # 语法闸门 + 类型检查 + 27 场景自测 + 六向入口自检
+bash verify.sh          # 语法闸门 + 类型检查 + 29 场景自测 + 六向入口自检
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**27/27 场景通过，共 686 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**29/29 场景通过，共 810 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -251,10 +251,12 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **写请求已发出后的异常（200 `{}` 残缺确认 / 写后查号 401）** | I1/I2；三平台 6 个组合一律判结果未知：保持 `pending`、`lastOutcome === 'unknown'`、用户移出目标后重启也**零重发** |
 | **活进程锁不得被超时强删** | I1；存活 pid 的旧锁（>10 分钟）必须拒绝进入，死 pid 的锁才能清理 |
 | **`attempts === 0` 崩溃重启契约** | I2；首次落盘后从未发出请求，重启回读查无后允许首次写入；`attempts >= 1` 只有 `rejected` 才重发 |
-| **LLM 候选分析与选曲（多候选 / 无匹配 / 401 / 超时 / 幻觉 ID）** | 选中原专辑版才 `ready`；无匹配、401、超时、编造 ID 一律 `uncertain` 零写入 |
+| **LLM 候选分析与选曲（多候选 / 无匹配 / 401 / 超时 / 幻觉 ID / 非严格 JSON）** | 选中原专辑版才 `ready`；无匹配、401、超时、编造 ID、夹带垃圾文本或顶层非对象的输出 一律 `uncertain` 零写入 |
 | **已写入曲目在目标列表查无** | I3；一次查无只进 `checking`，回读 / 再次见到恢复 `confirmed`，连续两次可靠缺失才 `suppressed` |
 | **`--only` 精准同步** | 只处理指定源曲目 ID（逗号分隔 / 重复传参）；搜索上限不误写下一首；未知 ID 报错零写入 |
 | **目标搜索限流（405/429）** | 指数退避重试后继续；重试用尽必须报错并零写入，不得当成空结果 |
+| **计划快照过期（等锁期间已恢复 `confirmed`）** | I1/I3；锁内复核后放弃抑制，不累计缺失、零写入，报告不得误报抑制 |
+| **`--only` 显式传入但无有效 ID** | 报错退出、零写入、零账本记录；绝不放宽成全量同步 |
 
 ## 9. 校验、CI 与发版
 
@@ -263,12 +265,12 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 27 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 29 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（27 场景 / 686 断言 + 六向预览）。
-  - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（29 场景 / 810 断言 + 六向预览）。
+  - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
 - 贡献流程（禁止直推 `main`、分支开发、本地自测、PR、CI 绿灯、独立验收、合并、打 tag）见 `CONTRIBUTING.md`；凭证与私密数据规范见 `SECURITY.md`。
@@ -292,5 +294,5 @@ bash verify.sh          # 语法闸门 + 类型检查 + 27 场景自测 + 六向
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
-| `selftest.ts` | 27 场景离线回环自测 |
+| `selftest.ts` | 29 场景离线回环自测 |
 | `verify.sh` | 一键自测脚本 |

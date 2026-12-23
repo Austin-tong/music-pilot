@@ -24,6 +24,7 @@ import {
   MAX_ATTEMPTS,
   aliasBlocker,
   assertNoDestructiveEntry,
+  bumpCheckingMiss,
   canResend,
   confirm,
   countByState,
@@ -41,6 +42,11 @@ import {
   type Ledger,
 } from './ledger.ts'
 import { scopeOf, withScopeLock } from './store.ts'
+
+/** 「累计到阈值的可靠缺失」的统一文案：计划阶段与锁内落盘必须完全一致（落盘 misses 与文案同源）。 */
+function secondMissReason(misses: number): string {
+  return `连续 ${misses} 次可靠缺失（阈值 ${CHECKING_MISS_LIMIT} 次）且按 ID 独立回读确认仍不在库：转为抑制，不再补写`
+}
 
 export type PlanState =
   /** 目标「我喜欢」里已经有同一录音。 */
@@ -342,7 +348,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
       entryNotes.set(entry.sourceId, { state: 'done', reason })
       continue
     }
-    const reason = `连续两次可靠缺失（累计 ${(entry.misses ?? 1) + 1} 次，阈值 ${CHECKING_MISS_LIMIT} 次）且按 ID 独立回读确认仍不在库：转为抑制，不再补写`
+    const reason = secondMissReason((entry.misses ?? 1) + 1)
     suppressions.push({ sourceId: entry.sourceId, reason })
     entryNotes.set(entry.sourceId, { state: 'suppressed', reason })
   }
@@ -635,10 +641,38 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     restoreConfirmed(ledger, item.sourceId, item.reason)
     report.confirmedByReadback.push(item.sourceId)
   }
+  /** 计划里要抑制、但锁内复核后并未抑制的源曲目（等锁期间已恢复 confirmed，或累计缺失仍未达阈值）。 */
+  const notSuppressed = new Set<string>()
   for (const item of plan.suppressions) {
+    // 计划是拿锁之前生成的快照：必须以作用域锁内重新打开的账本为准。
     const entry = entryOf(ledger, item.sourceId)
-    if (!entry || (entry.state !== 'confirmed' && entry.state !== 'checking')) continue
-    suppress(ledger, item.sourceId, item.reason)
+    if (!entry) {
+      notSuppressed.add(item.sourceId)
+      continue
+    }
+    if (entry.state !== 'checking') {
+      // 等锁期间已被并发恢复为 confirmed（或已不是 checking）：绝不累计缺失、绝不抑制（零写入）。
+      notSuppressed.add(item.sourceId)
+      if (entry.state === 'confirmed') {
+        report.skipped.push({
+          sourceId: item.sourceId,
+          state: 'present',
+          reason: '计划快照已过期：等锁期间该条目已恢复为 confirmed，本轮不累计缺失、不抑制（零写入）',
+        })
+      }
+      continue
+    }
+    // 原子累计：先 bumpCheckingMiss 落盘 misses+1，只有达到阈值才转抑制，
+    // 保证落盘 misses 与文案、formal/Sync.tla 的 SecondMiss（misses = @+1 且转 suppressed）完全一致。
+    const before = entry.misses ?? 1
+    const bumped = bumpCheckingMiss(ledger, item.sourceId, `按 ID 独立回读确认仍不在库：累计第 ${before + 1} 次可靠缺失`)
+    const misses = bumped.misses ?? before + 1
+    if (misses < CHECKING_MISS_LIMIT) {
+      notSuppressed.add(item.sourceId)
+      report.checking.push(item.sourceId)
+      continue
+    }
+    suppress(ledger, item.sourceId, secondMissReason(misses))
     report.suppressed.push(item.sourceId)
   }
 
@@ -736,6 +770,12 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         }
         break
       }
+      continue
+    }
+
+    if (item.state === 'suppressed' && notSuppressed.has(sourceId)) {
+      // 锁内复核后并未抑制（等锁期间已恢复 confirmed，或累计缺失仍未达阈值）：计划里的抑制条目已过期，
+      // 绝不能再报成抑制（上面的状态迁移循环已如实记录结果）。
       continue
     }
 

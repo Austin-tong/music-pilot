@@ -290,6 +290,12 @@ export function suppress(ledger: Ledger, sourceId: string, reason: string): Ledg
   // 只有「曾经写入成功」的记录才允许转抑制；pending 必须先回读确认，绝不能直接抑制。
   // checking 是 confirmed 曲目在目标列表暂时查无的过渡态：经独立回读确认仍不在库后，才允许转抑制。
   check(entry.state === 'confirmed' || entry.state === 'checking', `曲目 ${sourceId} 不处于 confirmed/checking，拒绝直接抑制`)
+  // checking 必须先经 bumpCheckingMiss 原子累计到阈值才允许转抑制：
+  // 绝不允许跳过累计直接判死刑（落盘 misses 必须与文案、formal/Sync.tla 的 SecondMiss 一致）。
+  check(
+    entry.state !== 'checking' || (entry.misses ?? 0) >= CHECKING_MISS_LIMIT,
+    `曲目 ${sourceId} 累计缺失 ${entry.misses ?? 0} 次未达阈值 ${CHECKING_MISS_LIMIT}，拒绝跳过 bumpCheckingMiss 直接抑制`,
+  )
   entry.state = 'suppressed'
   entry.checkingSince = undefined
   entry.reason = reason

@@ -85,18 +85,24 @@ type ChatResponse = {
   choices?: Array<{ message?: { content?: unknown } }>
 }
 
-function extractJson(text: string): unknown {
-  const trimmed = text.trim()
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
-  const body = fenced ? (fenced[1] ?? '').trim() : trimmed
-  const start = body.indexOf('{')
-  const end = body.lastIndexOf('}')
-  if (start < 0 || end <= start) return null
+/**
+ * 严格解析模型输出：整段必须是**一个** JSON 对象。
+ * 只允许两种宽松：首尾空白；整段恰好被单个 ```json 代码块围栏包住。
+ * 其余一律拒绝——不再截取花括号（否则夹带垃圾文本、多个 JSON、数组/null 都会被悄悄接受）。
+ * 顶层必须是纯对象（非数组、非 null、非字符串/数字）。
+ */
+function extractJson(text: string): Record<string, unknown> | null {
+  let body = text.trim()
+  const fenced = /^```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(body)
+  if (fenced) body = (fenced[1] ?? '').trim()
+  let parsed: unknown
   try {
-    return JSON.parse(body.slice(start, end + 1))
+    parsed = JSON.parse(body)
   } catch {
     return null
   }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  return parsed as Record<string, unknown>
 }
 
 function brief(value: unknown, max = 200): string {
@@ -208,9 +214,8 @@ export async function chooseCandidate(
 }
 
 function parseVerdict(content: string, ids: Set<string>): MatchVerdict | null {
-  const value = extractJson(content)
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
+  const record = extractJson(content)
+  if (record === null) return null
   const reason = typeof record.reason === 'string' && record.reason.trim() ? record.reason.trim().slice(0, 300) : '模型未给出理由'
   const selected = record.selectedId
   if (selected === null || selected === undefined || selected === '') {
