@@ -1623,6 +1623,105 @@ const neteaseUnikeyHyphen: Scenario = {
     ctx.note(`真实 UUID unikey ${REAL_NETEASE_UNIKEY} 已通过门禁并原样透传给桥`)
   },
 }
+// ───────────────────────── 场景 23：汽水 error_code=7 限流冷却门禁 ─────────────────────────
+const sodaRateLimitCooldown: Scenario = {
+  name: 'soda-rate-limit-cooldown',
+  title: '汽水二维码：轮询默认 6 秒一轮；error_code=7 进入 60 秒冷却，冷却期内不再向上游发请求',
+  async run(ctx) {
+    const SODA_TOKEN = 'soda-cooldown-token'
+    let createCalls = 0
+    let checkCalls = 0
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const isCreate = url.pathname === '/passport/web/get_qrcode/'
+      const isCheck = url.pathname === '/passport/web/check_qrconnect/'
+      if (isCreate) createCalls += 1
+      if (isCheck) checkCalls += 1
+      const body = isCreate
+        ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0 } }
+        : isCheck
+          ? { message: 'success', data: { status: '1', error_code: 7, description: '访问太频繁' } }
+          : { message: 'not_found' }
+      const text = JSON.stringify(body)
+      res.writeHead(isCreate || isCheck ? 200 : 404, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(text)),
+      })
+      res.end(text)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const port = (server.address() as { port: number }).port
+    const base = `http://127.0.0.1:${String(port)}`
+    const probe = join(ctx.dir, 'soda-cooldown-probe.mjs')
+    writeFileSync(
+      probe,
+      [
+        `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base)}`,
+        `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base)}`,
+        `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
+        `const { startQr, pollQr, QR_POLL_INTERVAL_MS, SODA_RATE_LIMIT_COOLDOWN_MS } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const handle = await startQr('soda')`,
+        `const polls = []`,
+        `for (let i = 0; i < 3; i += 1) {`,
+        `  const poll = await pollQr(handle)`,
+        `  polls.push({ status: poll.status, message: poll.message, retryAfterMs: poll.retryAfterMs ?? 0, cooling: poll.cooling === true })`,
+        `  await new Promise((resolve) => setTimeout(resolve, 1100))`,
+        `}`,
+        `console.log(JSON.stringify({ polls, interval: QR_POLL_INTERVAL_MS, cooldownMs: SODA_RATE_LIMIT_COOLDOWN_MS, key: handle.key }))`,
+      ].join('\n'),
+    )
+    const child = spawn(process.execPath, [probe], {
+      cwd: ROOT,
+      env: { ...process.env, MUSICPILOT_STATE: ctx.dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      out += String(chunk)
+    })
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000)
+    const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+    clearTimeout(timer)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    ctx.eq(code, 0, `汽水扫码探测子进程应正常退出（输出：${out.trim()}）`)
+    let result: Json = null
+    try {
+      result = JSON.parse(out.trim().split('\n').pop() ?? '')
+    } catch {
+      result = null
+    }
+    ctx.check(result !== null, `子进程应输出 JSON（实际：${out.trim()}）`)
+    const polls: Json[] = Array.isArray(result?.polls) ? result.polls : []
+    ctx.eq(polls.length, 3, '应完成 3 次轮询')
+    // 默认轮询间隔：汽水 6 秒（5–8 秒区间），避免刚出码几秒就被 api.qishui.com 限流。
+    ctx.eq(result?.interval?.soda, 6000, '汽水默认轮询间隔应为 6000 ms')
+    ctx.check((result?.interval?.soda ?? 0) >= 5000 && (result?.interval?.soda ?? 0) <= 8000, '汽水轮询间隔必须落在 5–8 秒区间')
+    ctx.check((result?.interval?.netease ?? 0) > 0 && (result?.interval?.qq ?? 0) > 0, '网易云与 QQ 也必须给出明确的轮询间隔')
+    ctx.eq(result?.cooldownMs, 60_000, '汽水限流冷却时长应为 60 秒')
+    // 第一次轮询：真实打到上游，拿到 error_code=7 后进入冷却。
+    ctx.eq(polls[0]?.status, 'waiting', 'error_code=7 不得判为失败，只能继续等待')
+    ctx.eq(polls[0]?.cooling, true, '第一次轮询必须标记进入冷却期')
+    ctx.eq(polls[0]?.retryAfterMs, 60_000, '第一次轮询必须给出 60 秒冷却')
+    ctx.check(String(polls[0]?.message ?? '').includes('error_code=7'), `冷却提示必须点明上游限流（实际：${String(polls[0]?.message)}）`)
+    ctx.check(String(polls[0]?.message ?? '').includes('冷却'), `冷却提示必须说明进入冷却（实际：${String(polls[0]?.message)}）`)
+    // 冷却期内再次 poll：不得再向上游发请求，只返回剩余冷却时间。
+    ctx.eq(checkCalls, 1, `冷却期内不得向下游汽水接口发重复请求（实际 ${checkCalls} 次）`)
+    ctx.eq(createCalls, 1, '二维码只应创建一次')
+    for (const index of [1, 2]) {
+      const poll = polls[index]
+      ctx.eq(poll?.status, 'waiting', `冷却期内第 ${String(index + 1)} 次轮询应保持等待`)
+      ctx.eq(poll?.cooling, true, `冷却期内第 ${String(index + 1)} 次轮询必须标记 cooling`)
+      ctx.check((poll?.retryAfterMs ?? 0) > 0, `冷却期内必须给出剩余冷却毫秒数（实际 ${String(poll?.retryAfterMs)}）`)
+      ctx.check((poll?.retryAfterMs ?? 0) < (polls[index - 1]?.retryAfterMs ?? 0), '剩余冷却时间必须随时间递减')
+      ctx.check(String(poll?.message ?? '').includes('冷却中'), `冷却期内提示必须写明冷却中（实际：${String(poll?.message)}）`)
+      ctx.check(/\d+\s*秒/.test(String(poll?.message ?? '')), `冷却期内提示必须给出剩余秒数（实际：${String(poll?.message)}）`)
+    }
+    ctx.note(`冷却期内 3 次轮询只向上游发了 ${String(checkCalls)} 次请求，剩余冷却 ${String(polls[2]?.retryAfterMs ?? 0)} ms`)
+  },
+}
 
 const SCENARIOS: Scenario[] = [
   sixDirections,
@@ -1647,6 +1746,7 @@ const SCENARIOS: Scenario[] = [
   liveLockNotStale,
   attemptsZeroContract,
   neteaseUnikeyHyphen,
+  sodaRateLimitCooldown,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────

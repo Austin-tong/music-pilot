@@ -5,7 +5,7 @@ import { writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DIRECTIONS, Failure, isPlatform, platformLabel, type Platform } from './core.ts'
 import { encode, toSvg, type Qr } from './qrcode.ts'
-import { loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
+import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
 import { adapterFor } from './adapters.ts'
 import { NETEASE_BASE, QQ_BASE, SODA_API, SODA_SEARCH_API, assertBridgeTrusted, sodaClient } from './platforms.ts'
 import {
@@ -163,11 +163,13 @@ async function cmdLogin(positional: string[], flags: Record<string, string | boo
   process.stdout.write(`${handle.message}\n`)
 
   const deadline = handle.expiresAt
-  let delay = 2000
+  // 汽水默认 6 秒一轮（过快的轮询会被 api.qishui.com 限流 error_code=7）；冷却期内按剩余秒数等待。
+  const interval: number = QR_POLL_INTERVAL_MS[platform]
+  let delay: number = interval
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, delay))
     const poll = await pollQr(handle)
-    if (poll.retryAfterMs) delay = Math.max(delay, poll.retryAfterMs)
+    delay = poll.retryAfterMs && poll.retryAfterMs > interval ? poll.retryAfterMs : interval
     process.stdout.write(`  ${poll.message}\n`)
     if (poll.status === 'waiting' || poll.status === 'scanned') continue
     if (poll.status === 'expired') fail('二维码已过期，请重新执行 login')
