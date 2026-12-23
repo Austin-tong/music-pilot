@@ -38,7 +38,6 @@ import {
   recordAttempt,
   restoreConfirmed,
   saveLedger,
-  suppress,
   type Ledger,
 } from './ledger.ts'
 import { scopeOf, withScopeLock } from './store.ts'
@@ -92,8 +91,12 @@ export type Plan = {
   counts: Record<PlanState, number>
   /** 计划阶段只读：不发出任何写入请求，也不改写本地账本。 */
   readOnly: true
-  /** 本轮应转为 suppressed 的账本条目（由 sync 在发出第一条写入前落盘）。 */
-  suppressions: Array<{ sourceId: string; reason: string }>
+  /**
+   * 本轮应转为 suppressed 的账本条目（由 sync 在发出第一条写入前落盘）。
+   * expectedCheckingSince 是计划阶段读到的那一轮 checking 的起点：锁内复核必须与它一致，
+   * 否则说明期间已恢复并进入新一轮 checking（ABA），本轮计划作废。
+   */
+  suppressions: Array<{ sourceId: string; reason: string; expectedCheckingSince: number }>
   /** 本轮应从 confirmed 转为 checking 的账本条目（目标列表首次查无）。 */
   checkings: Array<{ sourceId: string; reason: string }>
   /** 本轮应从 checking 恢复为 confirmed 的账本条目（目标列表或独立回读再次见到）。 */
@@ -102,6 +105,9 @@ export type Plan = {
   /** 搜索被平台限流后退避重试的次数。 */
   searchRetries: number
   truncated: boolean
+  /** 计划生成时刻与本轮 checking 观察窗口：锁内复核按同一时钟判断「仍是同一轮且窗口已过」。 */
+  now: number
+  checkingWindowMs: number
 }
 
 export type SyncReport = {
@@ -281,7 +287,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   const items: PlanItem[] = []
   const claimed = new Set<string>()
   const seenSource = new Set<string>()
-  const suppressions: Array<{ sourceId: string; reason: string }> = []
+  const suppressions: Array<{ sourceId: string; reason: string; expectedCheckingSince: number }> = []
   const checkings: Array<{ sourceId: string; reason: string }> = []
   const restores: Array<{ sourceId: string; reason: string }> = []
   /** 本轮对已写入条目的判定：checking / suppressed / done（恢复确认）。 */
@@ -349,7 +355,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
       continue
     }
     const reason = secondMissReason((entry.misses ?? 1) + 1)
-    suppressions.push({ sourceId: entry.sourceId, reason })
+    suppressions.push({ sourceId: entry.sourceId, reason, expectedCheckingSince: since })
     entryNotes.set(entry.sourceId, { state: 'suppressed', reason })
   }
 
@@ -569,6 +575,8 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     searches,
     searchRetries,
     truncated,
+    now,
+    checkingWindowMs,
   }
 }
 
@@ -641,7 +649,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     restoreConfirmed(ledger, item.sourceId, item.reason)
     report.confirmedByReadback.push(item.sourceId)
   }
-  /** 计划里要抑制、但锁内复核后并未抑制的源曲目（等锁期间已恢复 confirmed，或累计缺失仍未达阈值）。 */
+  /** 计划里要抑制、但锁内复核后并未抑制的源曲目（等锁期间已恢复 confirmed、已进入新一轮 checking，或累计缺失仍未达阈值）。 */
   const notSuppressed = new Set<string>()
   for (const item of plan.suppressions) {
     // 计划是拿锁之前生成的快照：必须以作用域锁内重新打开的账本为准。
@@ -662,17 +670,35 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       }
       continue
     }
-    // 原子累计：先 bumpCheckingMiss 落盘 misses+1，只有达到阈值才转抑制，
-    // 保证落盘 misses 与文案、formal/Sync.tla 的 SecondMiss（misses = @+1 且转 suppressed）完全一致。
+    // ABA 防护：必须核对「仍是计划阶段那一轮 checking」且观察窗口按同一时钟仍然已过。
+    // 等锁期间若该条目已被并发恢复并进入新一轮 checking（checkingSince 已变），本轮计划即作废：
+    // 绝不累计缺失、绝不抑制（零写入），交由新一轮 checking 自己走完两次可靠缺失。
+    const currentSince = entry.checkingSince ?? entry.updatedAt
+    const sameRound = currentSince === item.expectedCheckingSince
+    const windowElapsed = plan.now - currentSince >= plan.checkingWindowMs
+    if (!sameRound || !windowElapsed) {
+      notSuppressed.add(item.sourceId)
+      report.skipped.push({
+        sourceId: item.sourceId,
+        state: 'checking',
+        reason: `计划快照已过期：等锁期间该条目已进入新一轮 checking 或观察窗口未过（计划 checkingSince ${item.expectedCheckingSince}，当前 ${currentSince}），本轮不累计缺失、不抑制（零写入）`,
+      })
+      continue
+    }
+    // 单次原子落盘：misses+1 与达到阈值后的转 suppressed 合并为一次更新 + 一次 saveLedger rename，
+    // 磁盘上绝不出现「checking 且 misses 已达阈值」的非法中间态（对齐 formal/Sync.tla 的 SecondMiss 与 I3）。
     const before = entry.misses ?? 1
-    const bumped = bumpCheckingMiss(ledger, item.sourceId, `按 ID 独立回读确认仍不在库：累计第 ${before + 1} 次可靠缺失`)
-    const misses = bumped.misses ?? before + 1
-    if (misses < CHECKING_MISS_LIMIT) {
+    const bumped = bumpCheckingMiss(
+      ledger,
+      item.sourceId,
+      `按 ID 独立回读确认仍不在库：累计第 ${before + 1} 次可靠缺失`,
+      secondMissReason(before + 1),
+    )
+    if (bumped.state !== 'suppressed') {
       notSuppressed.add(item.sourceId)
       report.checking.push(item.sourceId)
       continue
     }
-    suppress(ledger, item.sourceId, secondMissReason(misses))
     report.suppressed.push(item.sourceId)
   }
 

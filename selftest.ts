@@ -2028,7 +2028,11 @@ const checkingLifecycle: Scenario = {
     ctx.eq(suppressed.code, 0, `第二次缺失时同步应成功（stderr：${suppressed.stderr.trim()}）`)
     ctx.eq(ctx.entry(sodaA)?.state, 'suppressed', '连续两次可靠缺失后必须转为 suppressed')
     ctx.check(Array.isArray(suppressed.json?.suppressed) && suppressed.json.suppressed.includes(sodaA), '报告必须包含被抑制的条目')
-    ctx.eq(ctx.entry(sodaA)?.misses, 2, '落盘 misses 必须是 2（先 bumpCheckingMiss 原子累计，再转抑制）')
+    ctx.eq(ctx.entry(sodaA)?.misses, 2, '落盘 misses 必须是 2（misses+1 与转 suppressed 单次原子落盘）')
+    ctx.check(
+      !ctx.entries().some(({ entry }) => entry.state === 'checking' && Number(entry.misses ?? 1) >= 2),
+      '磁盘上不得出现 checking 且 misses >= CHECKING_MISS_LIMIT 的非法中间态（I3）',
+    )
     ctx.check(
       String(ctx.entry(sodaA)?.reason ?? '').includes('连续 2 次可靠缺失'),
       `抑制理由必须与落盘 misses 完全一致（实际 ${String(ctx.entry(sodaA)?.reason)}）`,
@@ -2144,8 +2148,11 @@ const searchThrottle: Scenario = {
 }
 
 /** 用独立进程占住作用域文件锁（真实跨进程边界），直到 release() 被调用。 */
+let scopeLockHolderSeq = 0
 async function holdScopeLock(dir: string, scope: string): Promise<{ release: () => Promise<void> }> {
-  const releaseFile = join(dir, 'release-scope-lock')
+  // 每次占锁用独立的放锁文件名：同一目录里多轮占锁时，上一轮的放锁文件不得让新一轮占锁进程立刻退出。
+  scopeLockHolderSeq += 1
+  const releaseFile = join(dir, `release-scope-lock-${scopeLockHolderSeq}`)
   const probe = join(dir, 'lock-holder.mjs')
   writeFileSync(
     probe,
@@ -2183,6 +2190,8 @@ async function holdScopeLock(dir: string, scope: string): Promise<{ release: () 
   return {
     release: async () => {
       writeFileSync(releaseFile, 'go')
+      // 占锁进程可能已经自行退出：此时不能再等一个永远不会触发的 exit 事件。
+      if (child.exitCode !== null || child.signalCode !== null) return
       await new Promise<void>((resolve) => child.on('exit', () => resolve()))
     },
   }
@@ -2303,6 +2312,190 @@ const onlyFlagEmpty: Scenario = {
   },
 }
 
+/**
+ * 用独立进程验证账本层「misses+1 与转 suppressed 单次原子落盘」：
+ * 父进程不加载被测模块（否则 ledgerSaveStats 会被父进程自己的落盘污染计数）。
+ */
+async function probeLedgerAtomic(dir: string, scope: string, sourceId: string): Promise<{ ok: boolean; out: string; json: Json }> {
+  const probe = join(dir, 'ledger-atomic-probe.mjs')
+  writeFileSync(
+    probe,
+    [
+      `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
+      `const { readFileSync } = await import('node:fs')`,
+      `const { openLedger, markChecking, bumpCheckingMiss, ledgerSaveStats, CHECKING_MISS_LIMIT } = await import(${JSON.stringify(join(ROOT, 'ledger.ts'))})`,
+      `const { ledgerFile } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `const file = ledgerFile(${JSON.stringify(scope)})`,
+      `const readDisk = () => JSON.parse(readFileSync(file, 'utf8'))`,
+      `const illegal = (ledger) => Object.values(ledger.entries ?? {}).filter((entry) => entry.state === 'checking' && (entry.misses ?? 1) >= CHECKING_MISS_LIMIT).length`,
+      `const ledger = openLedger(${JSON.stringify(scope)})`,
+      `const before = ledger.entries[${JSON.stringify(sourceId)}]`,
+      `if (!before || before.state !== 'confirmed') { console.log(JSON.stringify({ error: 'entry not confirmed', state: before?.state ?? null })); process.exit(1) }`,
+      `const now = Date.now()`,
+      `markChecking(ledger, ${JSON.stringify(sourceId)}, '探针：首次查无', now)`,
+      `const afterChecking = readDisk()`,
+      `const illegalBefore = illegal(afterChecking)`,
+      `ledgerSaveStats.saves = 0`,
+      `const bumped = bumpCheckingMiss(ledger, ${JSON.stringify(sourceId)}, '探针：第二次可靠缺失', '探针：连续 2 次可靠缺失（阈值 2 次）且按 ID 独立回读确认仍不在库：转为抑制，不再补写', now + 1)`,
+      `const saves = ledgerSaveStats.saves`,
+      `const disk = readDisk()`,
+      `const diskEntry = disk.entries[${JSON.stringify(sourceId)}]`,
+      `console.log(JSON.stringify({ checkingState: afterChecking.entries[${JSON.stringify(sourceId)}].state, checkingMisses: afterChecking.entries[${JSON.stringify(sourceId)}].misses ?? null, illegalBefore, saves, state: bumped.state, misses: bumped.misses ?? null, checkingSince: bumped.checkingSince ?? null, diskState: diskEntry.state, diskMisses: diskEntry.misses ?? null, diskCheckingSince: diskEntry.checkingSince ?? null, illegalOnDisk: illegal(disk) }))`,
+      '',
+    ].join('\n'),
+  )
+  const child = spawn(process.execPath, [probe], { cwd: ROOT, env: { ...process.env, MUSICPILOT_STATE: dir }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  child.stderr.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+  const line = out
+    .split('\n')
+    .map((item) => item.trim())
+    .filter((item) => item.startsWith('{'))
+    .pop()
+  let json: Json = null
+  try {
+    json = line ? (JSON.parse(line) as Json) : null
+  } catch {
+    json = null
+  }
+  return { ok: code === 0 && json !== null && json.error === undefined, out: out.trim(), json }
+}
+
+// ───────────────────────── 场景：ABA 跨轮 checkingSince + 单次原子落盘 ─────────────────────────
+const checkingAbaAtomic: Scenario = {
+  name: 'checking-aba-atomic',
+  title: 'ABA 防护与单次原子落盘：锁内复核必须核对 checkingSince（跨轮不抑制）；misses+1 与转 suppressed 只落盘一次，磁盘绝不出现 checking 且 misses>=2',
+  async run(ctx) {
+    const { emu } = ctx
+    const noWindow = { MUSICPILOT_CHECKING_WINDOW_MS: '0' }
+    const sodaA = idFor('soda', 'A')
+    const arrange = (): void => {
+      ctx.fresh()
+      seedAccounts(emu)
+      ctx.sessions()
+      setFavs(emu, 'soda', ['A'])
+      setFavs(emu, 'netease', [])
+      setCatalog(emu, 'netease', ['A'])
+      setFavs(emu, 'qq', [])
+    }
+    /** 写入一次再让目标列表查无，返回该轮 checking 的 checkingSince。 */
+    const enterChecking = async (): Promise<number> => {
+      const write = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+      ctx.eq(write.code, 0, `首次同步应成功（stderr：${write.stderr.trim()}）`)
+      ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '写入后应为 confirmed')
+      emu.state.netease.favorites = []
+      ctx.resetStats()
+      const toChecking = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
+      ctx.eq(toChecking.code, 0, `进入 checking 应成功（stderr：${toChecking.stderr.trim()}）`)
+      ctx.eq(ctx.entry(sodaA)?.state, 'checking', '第一次查无必须先进入 checking')
+      ctx.eq(ctx.entry(sodaA)?.misses, 1, '第一次查无累计缺失必须落盘为 1')
+      ctx.eq(ctx.now().writes, 0, 'checking 期间不得补写')
+      const since = Number(ctx.entry(sodaA)?.checkingSince ?? 0)
+      ctx.check(since > 0, 'checking 条目必须落盘 checkingSince')
+      return since
+    }
+    /** 占锁启动一轮 sync，等计划阶段完成（两次 /likelist）后改写账本，再放锁等它结束。 */
+    const runWithPatchedLedger = async (env: Record<string, string>, patch: (entry: Json) => Json): Promise<Run> => {
+      const scope = ctx.ledgers()[0]?.scope ?? ''
+      ctx.check(scope.length > 0, '必须能拿到作用域名')
+      const holder = await holdScopeLock(ctx.dir, scope)
+      ctx.resetStats()
+      const pending = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], env)
+      const deadline = Date.now() + 20_000
+      while (ctx.now().paths.filter((path) => path.includes('/likelist')).length < 2) {
+        if (Date.now() > deadline) {
+          await holder.release()
+          throw new Error('20s 内未观察到计划阶段的两次 /likelist 请求')
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 25))
+      }
+      const patched = patchEntry(ctx.dir, sodaA, patch)
+      ctx.check(patched, '必须能改写账本以模拟并发进入新一轮 checking')
+      await holder.release()
+      return pending
+    }
+
+    // 1) 账本层：misses+1 与转 suppressed 必须是单次原子更新 + 单次落盘（磁盘永不出现 checking 且 misses>=2）。
+    arrange()
+    const write = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(write.code, 0, `首次同步应成功（stderr：${write.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '写入后应为 confirmed')
+    const scope = ctx.ledgers()[0]?.scope ?? ''
+    ctx.check(scope.length > 0, '必须能拿到作用域名')
+    const probe = await probeLedgerAtomic(ctx.dir, scope, sodaA)
+    ctx.check(probe.ok, `账本原子性探针必须成功（${probe.out}）`)
+    ctx.eq(probe.json?.checkingState, 'checking', '探针：首次查无后磁盘必须是 checking')
+    ctx.eq(probe.json?.checkingMisses, 1, '探针：首次查无后磁盘 misses 必须是 1')
+    ctx.eq(probe.json?.illegalBefore, 0, '探针：checking 且 misses=1 是合法态（I3）')
+    ctx.eq(probe.json?.saves, 1, '探针：misses+1 与转 suppressed 只能落盘一次（单次 saveLedger rename）')
+    ctx.eq(probe.json?.state, 'suppressed', '探针：达到阈值必须转 suppressed')
+    ctx.eq(probe.json?.misses, 2, '探针：返回的 misses 必须是 2')
+    ctx.eq(probe.json?.checkingSince, null, '探针：转抑制后不得残留 checkingSince')
+    ctx.eq(probe.json?.diskState, 'suppressed', '探针：磁盘必须已经是 suppressed（不得先落盘 checking 且 misses=2）')
+    ctx.eq(probe.json?.diskMisses, 2, '探针：磁盘 misses 必须是 2')
+    ctx.eq(probe.json?.diskCheckingSince, null, '探针：磁盘不得残留 checkingSince')
+    ctx.eq(probe.json?.illegalOnDisk, 0, '探针：磁盘上不得出现 checking 且 misses >= CHECKING_MISS_LIMIT 的非法中间态')
+    ctx.eq(ctx.entry(sodaA)?.state, 'suppressed', '探针落盘后父进程读到的状态必须是 suppressed')
+    ctx.eq(ctx.entry(sodaA)?.misses, 2, '探针落盘后父进程读到的 misses 必须是 2')
+
+    // 2) ABA：等锁期间条目已恢复并进入新一轮 checking（checkingSince 与计划不一致）→ 必须放弃抑制。
+    arrange()
+    const originalSince = await enterChecking()
+    const aba = await runWithPatchedLedger(noWindow, (entry) => ({
+      ...entry,
+      state: 'checking',
+      misses: 1,
+      checkingSince: originalSince - 60_000,
+      reason: '模拟并发恢复后进入新一轮 checking',
+      updatedAt: Date.now(),
+    }))
+    ctx.eq(aba.code, 0, `放锁后同步应正常结束（stderr：${aba.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'checking', '跨轮 checkingSince 不一致：绝不能抑制')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '跨轮 checkingSince 不一致：不得累计第二次缺失')
+    ctx.eq(Number(ctx.entry(sodaA)?.checkingSince ?? 0), originalSince - 60_000, '不得改写新一轮 checking 的 checkingSince')
+    ctx.eq((aba.json?.suppressed ?? []).length, 0, '报告不得把跨轮计划报成抑制')
+    ctx.eq(ctx.now().writes, 0, '本轮必须零写入')
+    ctx.eq(ctx.now().writeAttempts, 0, '本轮不得发出写入请求')
+    const abaItem = ((aba.json?.skipped ?? []) as Json[]).find((item) => item.sourceId === sodaA)
+    ctx.check(Boolean(abaItem), `报告必须如实记录这条过期计划（实际 ${JSON.stringify(aba.json?.skipped)}）`)
+    ctx.check(String(abaItem?.reason ?? '').includes('计划快照已过期'), `必须说明计划快照已过期（实际 ${String(abaItem?.reason)}）`)
+    ctx.check(Array.isArray(aba.json?.checking) && aba.json.checking.includes(sodaA), '报告必须把它列为待复核（仍在 checking）')
+
+    // 3) ABA：等锁期间进入新一轮 checking 且观察窗口未过 → 同样必须放弃抑制。
+    arrange()
+    await enterChecking()
+    const aged = patchEntry(ctx.dir, sodaA, (entry) => ({ ...entry, checkingSince: Date.now() - 300_000, updatedAt: Date.now() }))
+    ctx.check(aged, '必须能把 checkingSince 推到观察窗口之外')
+    const freshSince = Date.now()
+    const newRound = await runWithPatchedLedger({}, (entry) => ({
+      ...entry,
+      state: 'checking',
+      misses: 1,
+      checkingSince: freshSince,
+      reason: '模拟并发恢复后进入新一轮 checking',
+      updatedAt: freshSince,
+    }))
+    ctx.eq(newRound.code, 0, `放锁后同步应正常结束（stderr：${newRound.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'checking', '新一轮 checking 仍在观察窗口内：绝不能抑制')
+    ctx.eq(ctx.entry(sodaA)?.misses, 1, '不得累计第二次缺失')
+    ctx.eq(Number(ctx.entry(sodaA)?.checkingSince ?? 0), freshSince, '不得改写新一轮 checking 的 checkingSince')
+    ctx.eq((newRound.json?.suppressed ?? []).length, 0, '报告不得报成抑制')
+    ctx.eq(ctx.now().writes, 0, '本轮必须零写入')
+    ctx.eq(ctx.now().writeAttempts, 0, '本轮不得发出写入请求')
+    const newRoundItem = ((newRound.json?.skipped ?? []) as Json[]).find((item) => item.sourceId === sodaA)
+    ctx.check(Boolean(newRoundItem), `报告必须如实记录这条过期计划（实际 ${JSON.stringify(newRound.json?.skipped)}）`)
+    ctx.check(String(newRoundItem?.reason ?? '').includes('计划快照已过期'), `必须说明计划快照已过期（实际 ${String(newRoundItem?.reason)}）`)
+    assertNoDestructive(ctx, 'ABA 跨轮 checking')
+    ctx.note('锁内复核必须核对 checkingSince 与观察窗口：跨轮或窗口未过一律不累计、不抑制、零写入；misses+1 与转 suppressed 单次原子落盘')
+  },
+}
+
 const SCENARIOS: Scenario[] = [
   sixDirections,
   sodaInterception,
@@ -2333,6 +2526,7 @@ const SCENARIOS: Scenario[] = [
   searchThrottle,
   staleSuppressionPlan,
   onlyFlagEmpty,
+  checkingAbaAtomic,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────

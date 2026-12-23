@@ -107,7 +107,11 @@ export function openLedger(scope: string): Ledger {
   return stored
 }
 
+/** 落盘计数：每次 saveLedger 的原子 rename 计 1 次（自测用它断言「单次原子落盘」）。 */
+export const ledgerSaveStats = { saves: 0 }
+
 export function saveLedger(ledger: Ledger): void {
+  ledgerSaveStats.saves += 1
   saveJson(ledgerFile(ledger.scope), ledger)
 }
 
@@ -290,7 +294,7 @@ export function suppress(ledger: Ledger, sourceId: string, reason: string): Ledg
   // 只有「曾经写入成功」的记录才允许转抑制；pending 必须先回读确认，绝不能直接抑制。
   // checking 是 confirmed 曲目在目标列表暂时查无的过渡态：经独立回读确认仍不在库后，才允许转抑制。
   check(entry.state === 'confirmed' || entry.state === 'checking', `曲目 ${sourceId} 不处于 confirmed/checking，拒绝直接抑制`)
-  // checking 必须先经 bumpCheckingMiss 原子累计到阈值才允许转抑制：
+  // checking 必须先经 bumpCheckingMiss 单次原子累计到阈值（落盘时已是 suppressed）才允许再抑制：
   // 绝不允许跳过累计直接判死刑（落盘 misses 必须与文案、formal/Sync.tla 的 SecondMiss 一致）。
   check(
     entry.state !== 'checking' || (entry.misses ?? 0) >= CHECKING_MISS_LIMIT,
@@ -321,14 +325,35 @@ export function markChecking(ledger: Ledger, sourceId: string, reason: string, n
   return entry
 }
 
-/** checking 期间再次可靠查无：misses+1（是否转 suppressed 由调用方按 CHECKING_MISS_LIMIT 决定）。 */
-export function bumpCheckingMiss(ledger: Ledger, sourceId: string, reason: string, now: number = Date.now()): LedgerEntry {
+/**
+ * checking 期间再次可靠查无：misses+1；达到 CHECKING_MISS_LIMIT 时在同一次原子更新里直接转 suppressed。
+ *
+ * 内存里先递增 misses，达到阈值时同步把 state 置为 suppressed，最后只落盘一次（单次 saveLedger rename）：
+ * 磁盘上绝不会出现「checking 且 misses >= CHECKING_MISS_LIMIT」的非法中间态，
+ * 与 formal/Sync.tla 的 SecondMiss（entry="suppressed" /\ misses=@+1 在同一步）与 I3 严格等价。
+ */
+export function bumpCheckingMiss(
+  ledger: Ledger,
+  sourceId: string,
+  reason: string,
+  suppressReason: string,
+  now: number = Date.now(),
+): LedgerEntry {
   const entry = ledger.entries[sourceId]
   check(entry, `账本缺少曲目 ${sourceId} 的记录`)
   check(entry.state === 'checking', `曲目 ${sourceId} 不处于 checking，拒绝累计缺失`)
-  entry.misses = (entry.misses ?? 1) + 1
-  entry.reason = reason
+  const misses = (entry.misses ?? 1) + 1
+  entry.misses = misses
   entry.updatedAt = now
+  if (misses >= CHECKING_MISS_LIMIT) {
+    // 达到阈值：同一次更新内转抑制，绝不先落盘「checking 且 misses 已达阈值」的非法中间态。
+    check(suppressReason.length > 0, `曲目 ${sourceId} 达到抑制阈值 ${CHECKING_MISS_LIMIT} 时必须给出抑制理由`)
+    entry.state = 'suppressed'
+    entry.checkingSince = undefined
+    entry.reason = suppressReason
+  } else {
+    entry.reason = reason
+  }
   saveLedger(ledger)
   return entry
 }
