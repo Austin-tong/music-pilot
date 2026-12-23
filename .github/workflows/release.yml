@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 复跑校验并发布源码压缩包
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      - name: 类型检查
+        run: npx tsc --noEmit
+
+      - name: 离线回环自测（21 场景 / 544 断言 + 六向入口）
+        run: bash verify.sh
+
+      - name: 打包源码压缩包与 SHA256SUMS
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          DIST="${RUNNER_TEMP}/dist"
+          ARCHIVE="music-pilot-${VERSION}.tar.gz"
+          mkdir -p "$DIST"
+          tar -czf "$DIST/$ARCHIVE" \
+            --exclude-vcs \
+            --exclude='./node_modules' \
+            --exclude='./state' \
+            --exclude='./selftest-report.json' \
+            -C . .
+          ( cd "$DIST" && sha256sum "$ARCHIVE" > SHA256SUMS )
+          cat "$DIST/SHA256SUMS"
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ runner.temp }}/dist/music-pilot-${{ github.ref_name }}.tar.gz
+            ${{ runner.temp }}/dist/SHA256SUMS
+          generate_release_notes: true

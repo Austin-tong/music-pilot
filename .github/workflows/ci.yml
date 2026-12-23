@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify（Node 24 自测）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      - name: 类型检查
+        run: npx tsc --noEmit
+
+      - name: 离线回环自测（21 场景 / 544 断言 + 六向入口）
+        run: bash verify.sh
+
+  formal-tla:
+    name: formal-tla（TLC 核心配置）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 下载 tla2tools.jar v1.7.4（SHA256 校验）
+        run: |
+          set -euo pipefail
+          curl -fsSL -o tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar" | sha256sum -c -
+
+      # 三个核心配置单 worker 全图 BFS 合计 < 5 秒，故每次 PR 必跑（不按路径裁剪）。
+      # 完整图 Sync.cfg / Race.cfg 的 I1、I2Contract 为已知基线违例，只作人工复验，不作门禁。
+      - name: TLC Sync（strict-hypothesis / 常规上游，I2 I3 I4 I5）
+        working-directory: formal
+        run: java -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -workers 1 -metadir "${RUNNER_TEMP}/tlc-sync" -config Sync-ci.cfg Sync.tla
+
+      - name: TLC Race（web 单进程，Reopen）
+        working-directory: formal
+        run: java -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -workers 1 -metadir "${RUNNER_TEMP}/tlc-race-web" -config Race-ci-web.cfg Race.tla
+
+      - name: TLC Race（published 正常锁，Reopen）
+        working-directory: formal
+        run: java -XX:+UseParallelGC -cp ../tla2tools.jar tlc2.TLC -workers 1 -metadir "${RUNNER_TEMP}/tlc-race-published" -config Race-ci-published.cfg Race.tla
