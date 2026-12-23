@@ -5,4 +5,5 @@ selftest-report.json
 .env.*
 *.log
 *.jar
+formal/states/
 .DS_Store

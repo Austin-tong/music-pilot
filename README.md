@@ -83,7 +83,6 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `MUSICPILOT_SODA_PASSPORT_BRIDGE` | 空 | 汽水扫码改走本地桥（官方安全组件页面代发请求） |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA`、`MUSICPILOT_SODA_DURATION_UNIT` | 见 `platforms.ts` | 汽水 UA 与时长单位 |
 | `MUSICPILOT_SELFTEST_REPORT` | `<目录>/selftest-report.json` | 自测报告输出路径 |
-| `MUSICPILOT_VERIFY_CHECKSUMS` | `0` | `verify.sh` 是否顺带校验 `SHA256SUMS` |
 
 ## 4. 扫码入口（三平台）
 
@@ -225,13 +224,22 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **活进程锁不得被超时强删** | I1；存活 pid 的旧锁（>10 分钟）必须拒绝进入，死 pid 的锁才能清理 |
 | **`attempts === 0` 崩溃重启契约** | I2；首次落盘后从未发出请求，重启回读查无后允许首次写入；`attempts >= 1` 只有 `rejected` 才重发 |
 
-## 9. 冻结与校验
+## 9. 校验、CI 与发版
+
+仓库内**不再保留手工冻结清单**（原根目录 `SHA256SUMS` 已删除）；完整性由 Git commit / tag 与 Release 产物承担。
 
 ```bash
-sha256sum -c SHA256SUMS     # 校验冻结文件
+npm ci
+npx tsc --noEmit        # 类型检查
+bash verify.sh          # 语法闸门 + 类型检查 + 21 场景自测 + 六向入口自检 + 仓库自检
 ```
 
-`SHA256SUMS` **不包含** `node_modules/`（可用 `npm ci` 重建）与 `selftest-report.json`（运行时产物，每次自测重写）。
+- **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（21 场景 / 544 断言 + 六向预览）。
+  - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
+  - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
+- **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
+- 贡献流程（禁止直推 `main`、分支开发、本地自测、PR、CI 绿灯、独立验收、合并、打 tag）见 `CONTRIBUTING.md`；凭证与私密数据规范见 `SECURITY.md`。
 
 ## 10. 文件职责
 

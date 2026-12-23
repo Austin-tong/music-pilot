@@ -64,14 +64,22 @@ printf '%s\n' "$DIRECTIONS"
 COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
 [ "$COUNT" = "6" ] || fail "方向数量应为 6，实际 $COUNT"
 
-# ── 5. 冻结完整性（可选） ─────────────────────────────────────────────────────
-step "5/5 冻结完整性"
-if [ -f SHA256SUMS ] && [ "${MUSICPILOT_VERIFY_CHECKSUMS:-0}" = "1" ]; then
-  sha256sum -c SHA256SUMS --quiet || fail "SHA256SUMS 校验未通过"
-  printf 'ok   SHA256SUMS\n'
+# ── 5. 仓库自检（Git 仓库友好，不依赖任何手工冻结清单） ────────────────────────
+step "5/5 仓库自检"
+for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts selftest.ts cli.ts \
+            formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
+            formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
+  [ -f "$file" ] || fail "缺少必需文件：$file"
+done
+printf 'ok   必需源码与 TLA+ 模型/配置齐全\n'
+
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  TRACKED="$(git ls-files -- state selftest-report.json .env '*.jar' || true)"
+  [ -z "$TRACKED" ] || fail "以下本机状态/凭据产物不应被 Git 跟踪：$TRACKED"
+  printf 'ok   未跟踪任何本机状态/凭据产物\n'
 else
-  printf '跳过：如需校验冻结文件，请执行 sha256sum -c SHA256SUMS（或 MUSICPILOT_VERIFY_CHECKSUMS=1 bash verify.sh）\n'
+  printf '跳过：不在 Git 仓库内，跳过跟踪文件自检\n'
 fi
 
-printf '\n✓ 全部通过：语法闸门、类型检查、离线回环自测、六向入口\n'
+printf '\n✓ 全部通过：语法闸门、类型检查、离线回环自测、六向入口、仓库自检\n'
 printf '自测报告：%s\n' "$REPORT"
