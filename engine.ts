@@ -6,9 +6,10 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RejectedFailure, UncertainFailure } from './httpc.ts'
-import { DIRECTIONS, Failure, check, norm, sameRecording, type Platform, type Track } from './core.ts'
-import { adapterFor, type Account, type Adapter, type Snapshot, type WriteRef } from './adapters.ts'
+import { RateLimitedFailure, RejectedFailure, UncertainFailure } from './httpc.ts'
+import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
+import { adapterFor, type Account, type Adapter, type Found, type Snapshot, type WriteRef } from './adapters.ts'
+import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
 import { requireSession } from './login.ts'
 import { sodaClient } from './platforms.ts'
 import {
@@ -19,6 +20,7 @@ import {
   type SodaSelection,
 } from './soda-select.ts'
 import {
+  CHECKING_MISS_LIMIT,
   MAX_ATTEMPTS,
   aliasBlocker,
   assertNoDestructiveEntry,
@@ -28,10 +30,12 @@ import {
   decideWrite,
   describeRef,
   entryOf,
+  markChecking,
   markRejected,
   openLedger,
   outcomeOf,
   recordAttempt,
+  restoreConfirmed,
   saveLedger,
   suppress,
   type Ledger,
@@ -49,6 +53,8 @@ export type PlanState =
   | 'pending'
   /** 目标曲目曾被同步过，但已被用户手动移出，不再补写。 */
   | 'suppressed'
+  /** 目标曲目暂时不在目标列表（可能是平台缓存延迟）：观察期内不补写、不抑制。 */
+  | 'checking'
   /** 信息不足或存在歧义，绝不写入，需要人工判断。 */
   | 'uncertain'
   /** 目标平台搜不到同一录音。 */
@@ -82,15 +88,27 @@ export type Plan = {
   readOnly: true
   /** 本轮应转为 suppressed 的账本条目（由 sync 在发出第一条写入前落盘）。 */
   suppressions: Array<{ sourceId: string; reason: string }>
+  /** 本轮应从 confirmed 转为 checking 的账本条目（目标列表首次查无）。 */
+  checkings: Array<{ sourceId: string; reason: string }>
+  /** 本轮应从 checking 恢复为 confirmed 的账本条目（目标列表或独立回读再次见到）。 */
+  restores: Array<{ sourceId: string; reason: string }>
   searches: number
+  /** 搜索被平台限流后退避重试的次数。 */
+  searchRetries: number
   truncated: boolean
 }
 
 export type SyncReport = {
   plan: Plan
   written: string[]
+  /**
+   * 目标平台回读确认已在库的条目：包含 pending 记录的回读确认，
+   * 以及 checking 观察期内再次见到/独立回读确认后恢复为 confirmed 的条目。
+   */
   confirmedByReadback: string[]
   suppressed: string[]
+  /** 本轮进入或保持在 checking 观察期的条目。 */
+  checking: string[]
   pending: string[]
   skipped: Array<{ sourceId: string; state: PlanState; reason: string }>
   aborted: boolean
@@ -105,13 +123,85 @@ export type PlanOptions = {
   resolve?: boolean
   /** 本次最多搜索多少首，超出的记为 unresolved。默认 500。 */
   searchLimit?: number
+  /** 只处理这些源曲目 ID（--only）；未传或为空表示全部。指定了不存在的 ID 直接报错（零写入）。 */
+  only?: string[]
+  /** 两次目标搜索之间的最小间隔（毫秒）。默认读 MUSICPILOT_SEARCH_DELAY_MS，缺省 700。 */
+  searchDelayMs?: number
+  /** 搜索被限流（HTTP 405/429）时最多退避重试几次。默认读 MUSICPILOT_SEARCH_RETRY_LIMIT，缺省 3。 */
+  searchRetryLimit?: number
+  /** checking 缓存观察窗口（毫秒）：窗口内不累计第二次缺失。默认读 MUSICPILOT_CHECKING_WINDOW_MS，缺省 120000。 */
+  checkingWindowMs?: number
+  /** 当前时间（毫秒），仅供自测注入，默认 Date.now()。 */
+  now?: number
 }
 
 const DEFAULT_SEARCH_LIMIT = 500
+/** 网易云批量 /cloudsearch 会回 405「操作频繁」：默认每次搜索间隔 700ms。 */
+const DEFAULT_SEARCH_DELAY_MS = 700
+const DEFAULT_SEARCH_RETRY_LIMIT = 3
+/** 限流退避基数与上限（毫秒）。 */
+const SEARCH_BACKOFF_BASE_MS = 500
+const SEARCH_BACKOFF_MAX_MS = 30_000
+/** 目标平台写入后的缓存观察窗口：窗口内一次查无绝不抑制。 */
+const DEFAULT_CHECKING_WINDOW_MS = 120_000
 const SYSTEM_LABEL = '系统「我喜欢」'
 
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  return Number.isSafeInteger(value) && value >= 0 ? value : fallback
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 艺人是否可对应（至少一个归一化艺人键相同）；用于 LLM 选曲后的最后一道安全闸。 */
+function artistOverlap(source: Track, candidate: Track): boolean {
+  const wanted = new Set(artistKeys(source.artist))
+  return artistKeys(candidate.artist).some((key) => wanted.has(key))
+}
+
+/** 把搜索结果转成交给模型的候选视图（只给事实字段，不给 ISRC）。 */
+function toMatchCandidate(found: Found): MatchCandidate {
+  return { id: found.ref.id, title: found.track.title, artist: found.track.artist, album: found.track.album, ms: found.track.ms }
+}
+
+type Throttle = { delayMs: number; retryLimit: number; onRetry: () => void }
+
+/**
+ * 带节流与限流退避的目标搜索。
+ * 被平台限流（HTTP 405「操作频繁」/ 429）时按指数退避重试有限次；
+ * 重试用尽后抛 Failure 并说明限流原因与已完成进度，绝不把限流当成「搜不到」。
+ */
+async function searchWithThrottle(
+  target: Adapter,
+  track: Track,
+  throttle: Throttle,
+  progress: { searched: number; decided: number },
+): Promise<Found[]> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await target.search(track.title, track.artist)
+    } catch (error) {
+      if (!(error instanceof RateLimitedFailure)) throw error
+      if (attempt >= throttle.retryLimit) {
+        throw new Failure(
+          `目标平台搜索被限流（HTTP ${error.status}，操作频繁）：已退避重试 ${throttle.retryLimit} 次仍失败；` +
+            `本轮已完成 ${progress.decided} 首判定、${progress.searched} 次搜索，其余未处理，本轮零写入。${error.message}`,
+        )
+      }
+      const backoff = Math.max(error.retryAfterMs ?? 0, Math.max(throttle.delayMs, SEARCH_BACKOFF_BASE_MS) * 2 ** attempt)
+      throttle.onRetry()
+      await sleep(Math.min(backoff, SEARCH_BACKOFF_MAX_MS))
+    }
+  }
+}
+
 function emptyCounts(): Record<PlanState, number> {
-  return { present: 0, done: 0, ready: 0, pending: 0, suppressed: 0, uncertain: 0, unmatched: 0, unresolved: 0 }
+  return { present: 0, done: 0, ready: 0, pending: 0, suppressed: 0, checking: 0, uncertain: 0, unmatched: 0, unresolved: 0 }
 }
 
 function assertSessionAccount(sessionAccountId: string | undefined, account: Account): void {
@@ -186,20 +276,123 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   const claimed = new Set<string>()
   const seenSource = new Set<string>()
   const suppressions: Array<{ sourceId: string; reason: string }> = []
-  const suppressedIds = new Set<string>()
+  const checkings: Array<{ sourceId: string; reason: string }> = []
+  const restores: Array<{ sourceId: string; reason: string }> = []
+  /** 本轮对已写入条目的判定：checking / suppressed / done（恢复确认）。 */
+  const entryNotes = new Map<string, { state: PlanState; reason: string }>()
   const resolve = options.resolve !== false
   const searchLimit = options.searchLimit ?? DEFAULT_SEARCH_LIMIT
+  const searchDelayMs = options.searchDelayMs ?? envInt('MUSICPILOT_SEARCH_DELAY_MS', DEFAULT_SEARCH_DELAY_MS)
+  const searchRetryLimit = options.searchRetryLimit ?? envInt('MUSICPILOT_SEARCH_RETRY_LIMIT', DEFAULT_SEARCH_RETRY_LIMIT)
+  const checkingWindowMs = options.checkingWindowMs ?? envInt('MUSICPILOT_CHECKING_WINDOW_MS', DEFAULT_CHECKING_WINDOW_MS)
+  const now = options.now ?? Date.now()
   let searches = 0
+  let searchRetries = 0
   let truncated = false
 
-  // I3：已确认写入的目标曲目若已不在目标「我喜欢」里，判定为用户手动移出 → 应转抑制，不再补写。
-  // 预览阶段只记录「应抑制」，不落盘；由 sync 在发出第一条写入前统一落盘。
+  // --only：只处理指定的源曲目；指定了源「我喜欢」里没有的 ID 直接报错（零写入）。
+  const only = options.only && options.only.length > 0 ? new Set(options.only) : null
+  if (only) {
+    const known = new Set(sourceRead.tracks.map((track) => track.id))
+    const unknown = [...only].filter((id) => !known.has(id))
+    check(unknown.length === 0, `--only 指定的源曲目不在源「我喜欢」里：${unknown.join('、')}（零写入）`)
+  }
+
+  // I3 + 平台缓存延迟：已写入的目标曲目不在目标「我喜欢」里时，
+  //   confirmed → checking（首次查无：观察期，不补写也不抑制）；
+  //   checking  → 观察期过后再次查无，再按 ID 独立回读确认：仍在库则恢复 confirmed，确实不在库才转 suppressed；
+  //   目标列表或回读再次见到 → 立即恢复 confirmed。
+  // 预览阶段只记录「应迁移」，不落盘；由 sync 在发出第一条写入前统一落盘。
   for (const entry of Object.values(ledger.entries)) {
-    if (entry.state !== 'confirmed') continue
-    if (byId.has(entry.targetRef.id)) continue
-    const reason = '目标「我喜欢」已无该曲目，判定为用户手动移出：进入抑制状态，不再补写'
+    if (only && !only.has(entry.sourceId)) continue
+    if (entry.state !== 'confirmed' && entry.state !== 'checking') continue
+    if (byId.has(entry.targetRef.id)) {
+      if (entry.state === 'checking') {
+        const reason = '目标「我喜欢」再次见到该曲目：checking 恢复为 confirmed（不补写）'
+        restores.push({ sourceId: entry.sourceId, reason })
+        entryNotes.set(entry.sourceId, { state: 'done', reason })
+      }
+      continue
+    }
+    if (entry.state === 'confirmed') {
+      const reason = '目标「我喜欢」暂时查不到该曲目（可能是平台缓存延迟）：进入 checking 观察期，不补写也不抑制'
+      checkings.push({ sourceId: entry.sourceId, reason })
+      entryNotes.set(entry.sourceId, { state: 'checking', reason })
+      continue
+    }
+    const since = entry.checkingSince ?? entry.updatedAt
+    if (now - since < checkingWindowMs) {
+      const reason = `目标「我喜欢」仍查不到该曲目，但仍在缓存观察窗口内（已过 ${Math.round((now - since) / 1000)}s < ${Math.round(checkingWindowMs / 1000)}s）：保持 checking，不补写也不抑制`
+      entryNotes.set(entry.sourceId, { state: 'checking', reason })
+      continue
+    }
+    // 第二次可靠缺失：按 ID 独立回读确认，仍不在库才允许转抑制。
+    let present: boolean
+    try {
+      present = await target.has(entry.targetRef)
+    } catch (error) {
+      // 回读失败不是「查无」：绝不据此抑制，保持 checking（本轮零写入）。
+      const reason = `按 ID 独立回读失败，无法确认目标曲目是否仍在库：保持 checking，不补写也不抑制（${describe(error)}）`
+      entryNotes.set(entry.sourceId, { state: 'checking', reason })
+      continue
+    }
+    if (present) {
+      const reason = '按 ID 独立回读确认目标平台仍收藏该曲目（目标列表为缓存延迟）：checking 恢复为 confirmed（不补写）'
+      restores.push({ sourceId: entry.sourceId, reason })
+      entryNotes.set(entry.sourceId, { state: 'done', reason })
+      continue
+    }
+    const reason = `连续两次可靠缺失（累计 ${(entry.misses ?? 1) + 1} 次，阈值 ${CHECKING_MISS_LIMIT} 次）且按 ID 独立回读确认仍不在库：转为抑制，不再补写`
     suppressions.push({ sourceId: entry.sourceId, reason })
-    suppressedIds.add(entry.sourceId)
+    entryNotes.set(entry.sourceId, { state: 'suppressed', reason })
+  }
+
+  /** 把一个真实搜到的候选落到计划里（目标维度门禁与认领规则都在这里）。 */
+  const acceptCandidate = (track: Track, found: Found, reason: string): void => {
+    if (byId.has(found.ref.id)) {
+      items.push({ state: 'present', source: track, target: byId.get(found.ref.id), reason: '目标「我喜欢」已有同一录音' })
+      return
+    }
+    if (claimed.has(found.ref.id)) {
+      items.push({ state: 'uncertain', source: track, reason: '本次计划中另一首源曲目已认领同一目标曲目，拒绝重复写入' })
+      return
+    }
+    // 目标维度门禁：另一个源编号已经对同一目标曲目有记录时，绝不绕过。
+    const alias = aliasBlocker(ledger, found.ref, track.id)
+    if (alias) {
+      claimed.add(found.ref.id)
+      if (alias.state === 'pending') {
+        items.push({
+          state: 'pending',
+          source: track,
+          ref: alias.targetRef,
+          aliasOf: alias.sourceId,
+          reason: `另一源编号 ${alias.sourceId} 对同一目标曲目 ${found.ref.id} 存在未确认的写入记录：必须先回读或人工确认，拒绝绕过门禁直接写入`,
+        })
+        return
+      }
+      if (alias.state === 'checking') {
+        items.push({
+          state: 'checking',
+          source: track,
+          ref: found.ref,
+          reason: `目标曲目 ${found.ref.id} 正处于 checking 观察期（源 ${alias.sourceId}），观察期内不补写`,
+        })
+        return
+      }
+      items.push({
+        state: 'suppressed',
+        source: track,
+        ref: found.ref,
+        reason:
+          alias.state === 'suppressed'
+            ? `目标曲目 ${found.ref.id} 已被用户移出（源 ${alias.sourceId} 记录为 suppressed），其他源编号不得绕过抑制补写`
+            : `目标曲目 ${found.ref.id} 已由源 ${alias.sourceId} 写入成功且已被用户移出，其他源编号不得补写`,
+      })
+      return
+    }
+    claimed.add(found.ref.id)
+    items.push({ state: 'ready', source: track, ref: found.ref, target: found.track, reason })
   }
 
   for (const track of sourceRead.tracks) {
@@ -207,16 +400,29 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     seenSource.add(track.id)
 
     const entry = entryOf(ledger, track.id)
+    if (only && !only.has(track.id)) continue
+    const note = entryNotes.get(track.id)
+    if (note) {
+      items.push({
+        state: note.state,
+        source: track,
+        ref: entry?.targetRef,
+        target: note.state === 'done' && entry ? byId.get(entry.targetRef.id) : undefined,
+        reason: note.reason,
+      })
+      continue
+    }
     if (entry?.state === 'suppressed') {
       items.push({ state: 'suppressed', source: track, reason: entry.reason })
       continue
     }
-    if (entry?.state === 'confirmed' && suppressedIds.has(track.id)) {
-      items.push({ state: 'suppressed', source: track, reason: '目标曲目已被用户移出，本轮转为抑制，不再补写' })
-      continue
-    }
     if (entry?.state === 'confirmed') {
       items.push({ state: 'done', source: track, target: byId.get(entry.targetRef.id), ref: entry.targetRef, reason: entry.reason })
+      continue
+    }
+    if (entry?.state === 'checking') {
+      // 保守分支（entryNotes 已覆盖全部 checking 条目）：观察期内一律不补写。
+      items.push({ state: 'checking', source: track, ref: entry.targetRef, reason: '目标曲目处于 checking 观察期，本轮不补写' })
       continue
     }
     if (entry?.state === 'pending') {
@@ -258,62 +464,83 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
       continue
     }
     searches += 1
-    const candidates = await target.search(track.title, track.artist)
+    // 批量搜索节流：默认每次搜索间隔 700ms；被限流（HTTP 405/429）时指数退避重试，绝不把限流当成空结果。
+    if (searches > 1) await sleep(searchDelayMs)
+    const candidates = await searchWithThrottle(
+      target,
+      track,
+      { delayMs: searchDelayMs, retryLimit: searchRetryLimit, onRetry: () => { searchRetries += 1 } },
+      { searched: searches, decided: items.length },
+    )
     const verified = candidates.filter((candidate) => norm(candidate.track.artist) && candidate.track.ms > 0 && sameRecording(track, candidate.track))
     if (verified.length === 1) {
-      const found = verified[0]!
-      if (byId.has(found.ref.id)) {
-        items.push({ state: 'present', source: track, target: byId.get(found.ref.id), reason: '目标「我喜欢」已有同一录音' })
-        continue
-      }
-      if (claimed.has(found.ref.id)) {
-        items.push({ state: 'uncertain', source: track, reason: '本次计划中另一首源曲目已认领同一目标曲目，拒绝重复写入' })
-        continue
-      }
-      // 目标维度门禁：另一个源编号已经对同一目标曲目有记录时，绝不绕过。
-      const alias = aliasBlocker(ledger, found.ref, track.id)
-      if (alias) {
-        claimed.add(found.ref.id)
-        if (alias.state === 'pending') {
-          items.push({
-            state: 'pending',
-            source: track,
-            ref: alias.targetRef,
-            aliasOf: alias.sourceId,
-            reason: `另一源编号 ${alias.sourceId} 对同一目标曲目 ${found.ref.id} 存在未确认的写入记录：必须先回读或人工确认，拒绝绕过门禁直接写入`,
-          })
-        } else {
-          items.push({
-            state: 'suppressed',
-            source: track,
-            ref: found.ref,
-            reason:
-              alias.state === 'suppressed'
-                ? `目标曲目 ${found.ref.id} 已被用户移出（源 ${alias.sourceId} 记录为 suppressed），其他源编号不得绕过抑制补写`
-                : `目标曲目 ${found.ref.id} 已由源 ${alias.sourceId} 写入成功且已被用户移出，其他源编号不得补写`,
-          })
-        }
-        continue
-      }
-      claimed.add(found.ref.id)
-      items.push({ state: 'ready', source: track, ref: found.ref, target: found.track, reason: '目标缺这首，且已找到唯一可信候选' })
-      continue
-    }
-    if (verified.length > 1) {
-      items.push({ state: 'uncertain', source: track, reason: '目标平台存在多个同名同艺人且时长相近的候选，需要人工确认' })
+      acceptCandidate(track, verified[0]!, '目标缺这首，且已找到唯一可信候选')
       continue
     }
     const similar = candidates.filter((candidate) => norm(candidate.track.title) === norm(track.title))
-    if (similar.length > 0) {
+    // 候选池：同名或带版本后缀（Live/Remix/伴奏…）且信息完整的真实搜索结果。
+    const pool = matchPool(track, candidates.map(toMatchCandidate))
+    if (verified.length === 0 && similar.length === 0 && pool.length === 0) {
+      items.push({ state: 'unmatched', source: track, reason: '目标平台搜索不到同一录音' })
+      continue
+    }
+    // 多候选（同名同艺人且时长相近）或同名/同版本族但艺人、时长不同的相近候选：确定性判据无法裁决，
+    // 交给单模型 LLM 从「真实搜到的候选」里选一首；任何不确定都降级为 uncertain（零写入）。
+    if (pool.length === 0) {
       items.push({
         state: 'uncertain',
         source: track,
-        target: similar[0]!.track,
+        target: similar[0]?.track,
         reason: '目标平台存在同名但艺人或时长不同的曲目，需要人工确认',
       })
       continue
     }
-    items.push({ state: 'unmatched', source: track, reason: '目标平台搜索不到同一录音' })
+    const config = matcherConfig()
+    if (!config) {
+      items.push({
+        state: 'uncertain',
+        source: track,
+        target: (verified[0] ?? similar[0])?.track,
+        reason:
+          (verified.length > 1
+            ? '目标平台存在多个同名同艺人且时长相近的候选'
+            : '目标平台存在同名但艺人或时长不同的曲目') +
+          '，且未配置 LLM 选曲（MUSICPILOT_LLM_BASE_URL / MUSICPILOT_LLM_API_KEY / MUSICPILOT_LLM_MODEL）：需要人工确认',
+      })
+      continue
+    }
+    const verdict = await chooseCandidate(track, pool, config)
+    if (verdict.kind !== 'selected') {
+      const why =
+        verdict.kind === 'none'
+          ? 'LLM 判定没有合适匹配'
+          : verdict.kind === 'hallucinated'
+            ? 'LLM 返回了候选列表中不存在的 ID（幻觉），已拒绝'
+            : 'LLM 选曲不可用'
+      items.push({
+        state: 'uncertain',
+        source: track,
+        target: (verified[0] ?? similar[0])?.track,
+        reason: `${why}（零写入）：${verdict.reason}`,
+      })
+      continue
+    }
+    const chosen = candidates.find((candidate) => candidate.ref.id === verdict.id)
+    if (!chosen) {
+      // 理论上不可达（chooseCandidate 只接受候选池里的 ID）：保守降级为 uncertain。
+      items.push({ state: 'uncertain', source: track, reason: 'LLM 选中的候选不在本次搜索结果里，已拒绝（零写入）' })
+      continue
+    }
+    if (!artistOverlap(track, chosen.track)) {
+      items.push({
+        state: 'uncertain',
+        source: track,
+        target: chosen.track,
+        reason: `LLM 选中的候选艺人与源曲目不对应（${chosen.track.artist} ≠ ${track.artist}），拒绝写入（零写入）`,
+      })
+      continue
+    }
+    acceptCandidate(track, chosen, `LLM 选曲：${verdict.reason}`)
   }
 
   const counts = emptyCounts()
@@ -331,7 +558,10 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     counts,
     readOnly: true,
     suppressions,
+    checkings,
+    restores,
     searches,
+    searchRetries,
     truncated,
   }
 }
@@ -372,6 +602,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     written: [],
     confirmedByReadback: [],
     suppressed: [],
+    checking: [],
     pending: [],
     skipped: [],
     aborted: false,
@@ -390,10 +621,23 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
   // 账号或会话在途中被切换时立即抛 AuthFailure / UncertainFailure 中止，绝不串写到别的账号。
   const expected = { targetAccountId: plan.targetAccount.id, sourceAccountId: plan.sourceAccount.id }
 
-  // I3：先把「目标已被用户移出」的记录落盘为 suppressed，再开始任何写入。
-  for (const item of plan.suppressions) {
+  // 先落盘状态迁移（confirmed → checking、checking → confirmed），再落盘抑制，最后才开始任何写入。
+  // 顺序不能颠倒：抑制只允许从「曾经写入成功」的记录出发。
+  for (const item of plan.checkings) {
     const entry = entryOf(ledger, item.sourceId)
     if (!entry || entry.state !== 'confirmed') continue
+    markChecking(ledger, item.sourceId, item.reason)
+    report.checking.push(item.sourceId)
+  }
+  for (const item of plan.restores) {
+    const entry = entryOf(ledger, item.sourceId)
+    if (!entry || entry.state !== 'checking') continue
+    restoreConfirmed(ledger, item.sourceId, item.reason)
+    report.confirmedByReadback.push(item.sourceId)
+  }
+  for (const item of plan.suppressions) {
+    const entry = entryOf(ledger, item.sourceId)
+    if (!entry || (entry.state !== 'confirmed' && entry.state !== 'checking')) continue
     suppress(ledger, item.sourceId, item.reason)
     report.suppressed.push(item.sourceId)
   }
@@ -567,6 +811,9 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
   for (const sourceId of report.skipped.filter((entry) => entry.state === 'suppressed').map((entry) => entry.sourceId)) {
     if (!report.suppressed.includes(sourceId)) report.suppressed.push(sourceId)
   }
+  for (const sourceId of report.skipped.filter((entry) => entry.state === 'checking').map((entry) => entry.sourceId)) {
+    if (!report.checking.includes(sourceId)) report.checking.push(sourceId)
+  }
   report.ledger = countByState(ledger)
   saveLedger(ledger)
   return report
@@ -582,14 +829,14 @@ export function planSummary(plan: Plan): string {
   return [
     `${plan.from} → ${plan.to}（源 ${plan.sourceAccount.name || plan.sourceAccount.id} / 目标 ${plan.targetAccount.name || plan.targetAccount.id}）`,
     `源选单：${plan.sourceSelection}；目标选单：${plan.targetSelection}`,
-    `共 ${plan.items.length} 首：可新增 ${counts.ready}，已存在 ${counts.present}，已同步 ${counts.done}，待确认 ${counts.pending}，已抑制 ${counts.suppressed}，需人工判断 ${counts.uncertain}，目标无此曲 ${counts.unmatched}，未解析 ${counts.unresolved}`,
+    `共 ${plan.items.length} 首：可新增 ${counts.ready}，已存在 ${counts.present}，已同步 ${counts.done}，待确认 ${counts.pending}，待复核 ${counts.checking}，已抑制 ${counts.suppressed}，需人工判断 ${counts.uncertain}，目标无此曲 ${counts.unmatched}，未解析 ${counts.unresolved}`,
   ].join('\n')
 }
 
 export function reportSummary(report: SyncReport): string {
   const lines = [planSummary(report.plan)]
   lines.push(
-    `本次新增 ${report.written.length} 首，回读确认 ${report.confirmedByReadback.length} 首，保持 pending ${report.pending.length} 首，跳过 ${report.skipped.length} 首`,
+    `本次新增 ${report.written.length} 首，回读确认 ${report.confirmedByReadback.length} 首，待复核 ${report.checking.length} 首，保持 pending ${report.pending.length} 首，跳过 ${report.skipped.length} 首`,
   )
   if (report.aborted) lines.push(`已中止（剩余 ${report.remaining} 首未处理）：${report.abortReason}`)
   return lines.join('\n')

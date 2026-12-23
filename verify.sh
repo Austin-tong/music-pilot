@@ -54,7 +54,7 @@ else
 fi
 
 # ── 3. 离线回环自测 ───────────────────────────────────────────────────────────
-step "3/5 离线回环自测（22 个场景，只连 127.0.0.1 仿真器）"
+step "3/5 离线回环自测（27 个场景，只连 127.0.0.1 仿真器）"
 node selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
 
 # ── 4. 六向入口自检 ───────────────────────────────────────────────────────────
@@ -66,7 +66,7 @@ COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
 
 # ── 5. 仓库自检（Git 仓库友好，不依赖任何手工冻结清单） ────────────────────────
 step "5/5 仓库自检"
-for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts selftest.ts cli.ts \
+for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts matcher.ts selftest.ts cli.ts \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"

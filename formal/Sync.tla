@@ -11,7 +11,8 @@ Init == /\ pc="start"
               round |-> 1, alias |-> FALSE, pending |-> FALSE, read |-> FALSE,
               ref |-> 0, catalog |-> 51, original |-> 51, sent |-> FALSE, other |-> FALSE,
               source |-> TRUE, cancelledLiked |-> FALSE, plan |-> "new",
-              outcome |-> "none", rejected |-> FALSE, permit |-> FALSE, prior |-> 0]
+              outcome |-> "none", rejected |-> FALSE, permit |-> FALSE, prior |-> 0,
+              misses |-> 0, win |-> FALSE]
 Go(a,b) == pc=a /\ pc'=b /\ UNCHANGED x
 Unverified == /\ pc="start" /\ "selection" \in Features
               /\ pc'=IF RequireVerified THEN "stop" ELSE "selected"
@@ -49,8 +50,32 @@ OpenLedger == Go("locked","target")
 RecheckTarget == Go("target","source")
 RejectChanged == Go("target","stop") \/ Go("source","stop")
 RecheckSource == Go("source","persist")
-Suppress == /\ pc="persist" /\ pc'="dispatch"
-            /\ x'=[x EXCEPT !.entry=IF MarkGone /\ x.entry="confirmed" /\ ~x.liked THEN "suppressed" ELSE x.entry]
+\* cn.4 L3: 目标列表查无不再一次判死刑。confirmed -> checking（缓存观察期，
+\* 不补写也不抑制）-> 连续两次可靠缺失（回读确认不在库）才 suppressed。
+FirstMiss == /\ pc="persist" /\ MarkGone /\ x.entry="confirmed" /\ ~x.liked
+            /\ pc'="dispatch"
+            /\ x'=[x EXCEPT !.entry="checking", !.misses=1, !.win=FALSE]
+\* 观察期内目标列表再次见到该曲目：立即恢复 confirmed（不补写）。
+SeenAgain == /\ pc="persist" /\ x.entry="checking" /\ x.liked
+            /\ pc'="dispatch"
+            /\ x'=[x EXCEPT !.entry="confirmed", !.misses=0, !.win=FALSE]
+\* 观察期过后按 ID 独立回读：仍在库 -> 恢复 confirmed（列表只是缓存延迟）。
+ReadbackHit == /\ pc="persist" /\ x.entry="checking" /\ ~x.liked /\ x.win
+              /\ pc'="dispatch"
+              /\ x'=[x EXCEPT !.entry="confirmed", !.liked=TRUE, !.gone=FALSE, !.misses=0, !.win=FALSE]
+\* 回读失败不是「查无」：保持 checking，本轮零写入。
+ReadbackFail == /\ pc="persist" /\ x.entry="checking" /\ ~x.liked /\ x.win
+               /\ pc'="dispatch" /\ UNCHANGED x
+\* 连续两次可靠缺失（misses 达到 2）且回读确认不在库：才转 suppressed。
+SecondMiss == /\ pc="persist" /\ MarkGone /\ x.entry="checking" /\ ~x.liked /\ x.win /\ x.misses=1
+             /\ pc'="dispatch"
+             /\ x'=[x EXCEPT !.entry="suppressed", !.misses=@+1]
+\* 本轮无状态迁移（含观察窗口内保持 checking）。
+NoTransition == /\ pc="persist"
+                /\ ~(MarkGone /\ x.entry="confirmed" /\ ~x.liked)
+                /\ ~(x.entry="checking" /\ x.liked)
+                /\ ~(x.entry="checking" /\ ~x.liked /\ x.win)
+                /\ pc'="dispatch" /\ UNCHANGED x
 Skip == /\ x.plan \in {"skip","cancel"} /\ Go("dispatch","end")
 Begin == /\ pc="dispatch" /\ x.plan="new" /\ ~(x.alias /\ AliasGate) /\ pc'="attempt"
          /\ x'=[x EXCEPT !.entry=IF x.alias THEN x.entry ELSE "pending", !.tries=0, !.outcome="none"]
@@ -87,9 +112,11 @@ MarkRejected == /\ pc="reject" /\ pc'="end" /\ x'=[x EXCEPT !.outcome="rejected"
 Confirm == /\ pc="confirm" /\ pc'="end" /\ x'=[x EXCEPT !.entry="confirmed"]
 \* Alias slice ends after first ID. Second ID separately exercised by HTTP.
 Again == /\ pc="end" /\ x.round<3 /\ ~x.alias /\ ~x.bad /\ ~x.wrong /\ ~x.other /\ x.source
-         /\ (x.round=1 \/ x.entry \in {"pending","suppressed"})
+         /\ (x.round=1 \/ x.entry \in {"pending","suppressed","checking"})
+\* 新一轮开始即表示缓存观察窗口已过（checking 条目本轮可以做独立回读）。
 Restart == /\ Again /\ pc'="snapshot"
-           /\ x'=[x EXCEPT !.round=@+1, !.pending=x.entry="pending", !.read=FALSE, !.sent=FALSE, !.permit=x.rejected, !.prior=x.tries]
+           /\ x'=[x EXCEPT !.round=@+1, !.pending=x.entry="pending", !.read=FALSE, !.sent=FALSE, !.permit=x.rejected, !.prior=x.tries,
+                              !.win=(x.entry="checking")]
 ChangeCatalog == /\ pc="snapshot" /\ x.pending /\ x.catalog=51 /\ ~x.alias /\ x.source
                  /\ pc'="snapshot" /\ x'=[x EXCEPT !.catalog=999]
 UserRemove == /\ pc="snapshot" /\ x.liked /\ x.round=2
@@ -97,15 +124,20 @@ UserRemove == /\ pc="snapshot" /\ x.liked /\ x.round=2
               /\ pc'="snapshot" /\ x'=[x EXCEPT !.liked=FALSE, !.gone=TRUE]
 CancelSource == /\ pc="snapshot" /\ x.round=2 /\ x.source /\ ~x.alias /\ pc'="snapshot"
                 /\ x'=[x EXCEPT !.source=FALSE, !.cancelledLiked=x.liked]
+\* 观察期内用户把目标曲目重新加回「我喜欢」：下次见到即恢复 confirmed。
+UserReadd == /\ pc="snapshot" /\ x.entry="checking" /\ ~x.liked /\ x.round>=2
+            /\ pc'="snapshot" /\ x'=[x EXCEPT !.liked=TRUE, !.gone=FALSE]
 AliasFirst == /\ pc="snapshot" /\ x.round=2 /\ ~x.alias /\ ~x.liked /\ x.source /\ x.catalog=51 /\ ~x.other
               /\ "alias" \in Features /\ pc'="snapshot" /\ x'=[x EXCEPT !.alias=TRUE]
 ChangeLogin == /\ pc="snapshot" /\ x.round=2 /\ ~x.other /\ x.source /\ ~x.alias /\ x.catalog=51
                /\ pc'="snapshot" /\ x'=[x EXCEPT !.other=TRUE, !.entry="none", !.pending=FALSE,
-                        !.gone=FALSE, !.liked=FALSE, !.tries=0, !.applied=0, !.outcome="none", !.rejected=FALSE, !.permit=FALSE, !.prior=0]
+                        !.gone=FALSE, !.liked=FALSE, !.tries=0, !.applied=0, !.outcome="none", !.rejected=FALSE, !.permit=FALSE, !.prior=0,
+                        !.misses=0, !.win=FALSE]
 Done == pc \in {"stop","end"} /\ UNCHANGED vars
 Next == Source \/ Unverified \/ Verified \/ ProbeFails \/ Absent1001 \/ ReadPlaylist \/ NoSelection
      \/ ReadTarget \/ HardFailure \/ PartialN \/ PartialQQ \/ PartialSoda \/ EmptyObject \/ Classify \/ SearchUnique \/ SearchAmbiguous
-     \/ Acquire \/ OpenLedger \/ RecheckTarget \/ RejectChanged \/ RecheckSource \/ Suppress \/ Skip \/ Begin \/ CrashAfterBegin
+     \/ Acquire \/ OpenLedger \/ RecheckTarget \/ RejectChanged \/ RecheckSource \/ Skip \/ Begin \/ CrashAfterBegin
+     \/ FirstMiss \/ SeenAgain \/ ReadbackHit \/ ReadbackFail \/ SecondMiss \/ NoTransition \/ UserReadd
      \/ Recover \/ ReadFailed \/ Has \/ Resend \/ RecordAttempt \/ BridgeSwitch \/ AddAccount \/ RecheckToken
      \/ NotSent \/ AmbiguousError \/ PlaybackSession \/ Send \/ Apply \/ Refused \/ Drop \/ LoseResponse \/ MalformedAck \/ Ack \/ PostAuthFailure
      \/ PostChanged \/ PostOk \/ MarkRejected \/ Confirm \/ Restart \/ ChangeCatalog \/ UserRemove \/ CancelSource \/ AliasFirst \/ ChangeLogin \/ Done
@@ -114,6 +146,9 @@ I2 == (x.pending /\ x.sent) => (x.read /\ x.ref=x.original)
 I3 == /\ (~x.source /\ x.cancelledLiked /\ ~x.gone => x.liked)
       /\ (x.entry="suppressed" => ~x.sent)
       /\ (pc="dispatch" /\ x.gone => x.entry#"confirmed")
+      \* checking 过渡态：首次查无只记 1 次缺失；连续两次可靠缺失才允许抑制。
+      /\ (x.entry="checking" => x.misses=1)
+      /\ (x.entry="suppressed" => x.misses>=2)
 I4 == ~(x.bad /\ x.sent)
 I5 == /\ ~x.suspect /\ ~(x.wrong /\ x.sent)
       /\ (x.other /\ pc="index" => x.entry="none" /\ ~x.pending)
