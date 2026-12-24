@@ -121,6 +121,13 @@ export type Faults = {
   neteasePlaylistPageSize: number
   /** 网易云 /user/playlist 声明的「喜欢的音乐」曲目数比 /playlist/track/all 实际返回的多 N 首（真机 559 vs 551）。 */
   neteasePlaylistDeclaredExtra: number
+  /**
+   * 网易云「喜欢的音乐」歌单的归属字段形态：self=正常带 userId；missing=既无 userId 也无 creator.userId；
+   * foreign=userId 属于别的账号；creator=只有 creator.userId。
+   */
+  neteaseLikedPlaylistOwner: 'self' | 'missing' | 'foreign' | 'creator'
+  /** 网易云 /playlist/track/all 读到空页时仍声明 more=true（分页不前进/截断异常）。 */
+  neteasePlaylistEmptyPageMore: boolean
 }
 
 export type Stats = {
@@ -177,6 +184,8 @@ function emptyFaults(): Faults {
     neteaseLikedPlaylistMissing: false,
     neteasePlaylistPageSize: 0,
     neteasePlaylistDeclaredExtra: 0,
+    neteaseLikedPlaylistOwner: 'self',
+    neteasePlaylistEmptyPageMore: false,
   }
 }
 
@@ -608,8 +617,18 @@ export class Emulator {
         this.playlistStale = stale
       }
       const visible = this.visibleLikedSongs(state)
+      const liked: Record<string, unknown> = {
+        id: Number(EMU_LIKED_PLAYLIST_ID),
+        name: '我喜欢的音乐',
+        specialType: 5,
+        trackCount: visible.length + this.faults.neteasePlaylistDeclaredExtra,
+      }
+      const owner = this.faults.neteaseLikedPlaylistOwner
+      if (owner === 'self') liked.userId = Number(state.accountId)
+      else if (owner === 'foreign') liked.userId = Number(state.accountId) + 1
+      else if (owner === 'creator') liked.creator = { userId: Number(state.accountId) }
       const playlists = [
-        { id: Number(EMU_LIKED_PLAYLIST_ID), name: '我喜欢的音乐', specialType: 5, trackCount: visible.length + this.faults.neteasePlaylistDeclaredExtra, userId: Number(state.accountId) },
+        liked,
         { id: Number(EMU_OTHER_PLAYLIST_ID), name: '自建歌单', specialType: 0, trackCount: 0, userId: Number(state.accountId) },
       ]
       if (this.faults.neteaseLikedPlaylistMissing) playlists.shift()
@@ -627,11 +646,9 @@ export class Emulator {
       const requested = Math.max(1, Number(url.searchParams.get('limit') ?? '1000'))
       const limit = this.faults.neteasePlaylistPageSize > 0 ? this.faults.neteasePlaylistPageSize : requested
       const offset = Math.max(0, Number(url.searchParams.get('offset') ?? '0'))
-      const payload: Record<string, unknown> = {
-        code: 200,
-        songs: this.visibleLikedSongs(state).slice(offset, offset + limit).map(neteaseWire),
-        privileges: [],
-      }
+      const songs = this.visibleLikedSongs(state).slice(offset, offset + limit).map(neteaseWire)
+      const payload: Record<string, unknown> = { code: 200, songs, privileges: [] }
+      if (songs.length === 0 && this.faults.neteasePlaylistEmptyPageMore) payload.more = true
       if (this.faults.neteasePlaylistPartial) payload.partial = true
       return payload
     }

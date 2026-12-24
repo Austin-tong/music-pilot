@@ -403,6 +403,19 @@ const USER_PLAYLIST_PAGE = 50
 /** /playlist/track/all 每页条数（桥按 offset/limit 切片，默认 1000，这里取更保守的 500）。 */
 const PLAYLIST_TRACK_PAGE = 500
 
+/** 上一次发出的防缓存 timestamp（模块级：并发请求共享，保证严格递增、互不重复）。 */
+let lastFreshTimestamp = 0
+
+/**
+ * 防缓存 timestamp：必须严格唯一——同毫秒内的并发请求会拿到相同的 Date.now()，
+ * 相同 URL 会命中桥的同一份 apicache 缓存，等于没防缓存。这里取 max(当前毫秒, 上次 + 1)，
+ * 并发 64 次也保证每个 timestamp 都不重复。
+ */
+function freshTimestamp(): number {
+  lastFreshTimestamp = Math.max(Date.now(), lastFreshTimestamp + 1)
+  return lastFreshTimestamp
+}
+
 class NeteaseAdapter implements Adapter {
   readonly platform = 'netease' as const
   private readonly client: HttpClient
@@ -427,7 +440,7 @@ class NeteaseAdapter implements Adapter {
    * 唯一 timestamp 参数让缓存键每次都不同，x-apicache-force-fetch 头让桥直接绕过缓存。
    */
   private freshGet(path: string, query: Query): Promise<unknown> {
-    return this.client.get(path, { ...query, timestamp: Date.now() }, { 'x-apicache-force-fetch': 'true' })
+    return this.client.get(path, { ...query, timestamp: freshTimestamp() }, { 'x-apicache-force-fetch': 'true' })
   }
 
   /** /likelist 的 ID 列表（防缓存读；残缺包络一律抛 Failure，绝不返回空列表）。 */
@@ -441,8 +454,8 @@ class NeteaseAdapter implements Adapter {
   /**
    * 「喜欢的音乐」歌单（/user/playlist 里 specialType=5 的那条）的全部曲目 ID，防缓存读。
    * /likelist 查无时用它交叉确认：写入已生效但 /likelist 尚未刷新时，歌单往往已经能看到。
-   * 严格 fail-closed：partial、缺字段、找不到歌单、歌单不属于当前账号、
-   * 分页没有前进（整页都是已读过的曲目）一律抛 Failure（调用方零写入），
+   * 严格 fail-closed：partial、缺字段、找不到歌单、歌单缺所属账号 ID、歌单不属于当前账号、
+   * 分页没有前进（整页都是已读过的曲目）、空页却声明还有更多、401/503 一律抛 Failure（调用方零写入），
    * 绝不当作空列表或「查无」。
    * 注意：/user/playlist 声明的 trackCount 不能当完整性判据——真机实测声明 559 首而
    * /playlist/track/all 实际只返回 551 首（部分曲目不可见），拿它卡条数会让真实读取全部中止。
@@ -461,9 +474,11 @@ class NeteaseAdapter implements Adapter {
       for (const item of page) {
         const entry = obj(item, '网易云用户歌单条目')
         if (Number(entry.specialType) !== LIKED_PLAYLIST_SPECIAL_TYPE) continue
-        if (entry.userId !== undefined) {
-          check(numericId(entry.userId, '网易云歌单所属账号 ID') === uid, '网易云「喜欢的音乐」歌单不属于当前账号，读取中止')
-        }
+        // 归属校验不许跳过：userId（或 creator.userId）缺失就中止，绝不把「没校验」当成「校验通过」。
+        const creator = entry.creator === undefined || entry.creator === null ? undefined : obj(entry.creator, '网易云用户歌单条目 creator')
+        const owner = entry.userId ?? creator?.userId
+        check(owner !== undefined && owner !== null, '网易云「喜欢的音乐」歌单缺少所属账号 ID（userId），无法确认归属，读取中止')
+        check(numericId(owner, '网易云歌单所属账号 ID') === uid, '网易云「喜欢的音乐」歌单不属于当前账号，读取中止')
         playlistId = numericId(entry.id, '网易云歌单 ID')
         break
       }
@@ -484,7 +499,11 @@ class NeteaseAdapter implements Adapter {
       )
       const songs = arr(record.songs, '网易云「喜欢的音乐」歌单曲目 songs')
       // 读到空页才算读完：不把「短页」当结尾，避免服务端/代理压小页长时静默截断。
-      if (songs.length === 0) break
+      // 但空页却声明 more=true 属于分页不前进/截断异常，必须中止（真机空页不带 more）。
+      if (songs.length === 0) {
+        check(record.more !== true, '网易云「喜欢的音乐」歌单分页返回空页却声明还有更多，读取中止')
+        break
+      }
       let added = 0
       for (const song of songs) {
         const id = numericId(obj(song, '网易云「喜欢的音乐」歌单曲目').id, '网易云曲目 ID')

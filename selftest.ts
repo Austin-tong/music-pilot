@@ -19,7 +19,8 @@
 //       is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询、
 //       网易云「我喜欢」防缓存读（timestamp + x-apicache-force-fetch）、/likelist 滞后时用「喜欢的音乐」歌单交叉确认
 //       （不误入 checking）、歌单读取异常一律 fail-closed 零写入、服务端压小页长时歌单分页读完并去重、
-//       歌单声明条数多于实到条数（真机 559 vs 551）不得误判为读取不完整。
+//       歌单声明条数多于实到条数（真机 559 vs 551）不得误判为读取不完整、
+//       歌单缺归属字段 / 归属不符 / 空页却声明还有更多一律中止、并发读取的防缓存 timestamp 严格唯一。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
@@ -4413,7 +4414,7 @@ const neteaseLikelistStaleCrosscheck: Scenario = {
 // ───────────────────────── 场景：「喜欢的音乐」歌单读取异常一律 fail-closed ─────────────────────────
 const neteasePlaylistFailClosed: Scenario = {
   name: 'netease-playlist-fail-closed',
-  title: '「喜欢的音乐」歌单读取异常（partial、找不到 specialType=5、401）一律中止且零写入，绝不当成空列表',
+  title: '「喜欢的音乐」歌单读取异常（partial、找不到 specialType=5、缺归属字段、归属不符、空页却声明还有更多、401）一律中止且零写入，绝不当成空列表',
   async run(ctx) {
     const { emu } = ctx
     const expectDefect = async (label: string, arm: () => void, needle: string, codes: number[] = [1]) => {
@@ -4443,8 +4444,29 @@ const neteasePlaylistFailClosed: Scenario = {
     await expectDefect('找不到喜欢的音乐', () => { emu.faults.neteaseLikedPlaylistMissing = true }, '找不到「喜欢的音乐」')
     // c) 歌单曲目读取 401：鉴权失效，必须中止（而不是当作查无）；CLI 对 AuthFailure 的退出码是 4。
     await expectDefect('歌单曲目 401', () => { emu.faults.unauthorizedPaths = ['/playlist/track/all'] }, '重新扫码登录', [1, 4])
+    // d) specialType=5 的歌单既没有 userId 也没有 creator.userId：归属无法确认，绝不能跳过校验当查无处理。
+    await expectDefect('歌单缺归属字段', () => { emu.faults.neteaseLikedPlaylistOwner = 'missing' }, '缺少所属账号')
+    // e) 歌单 userId 属于别的账号：必须严格比对并中止。
+    await expectDefect('歌单归属不符', () => { emu.faults.neteaseLikedPlaylistOwner = 'foreign' }, '不属于当前账号')
+    // f) /playlist/track/all 返回 { code: 200, songs: [], more: true }：分页不前进/截断异常，不得当作读完。
+    await expectDefect('空页却声明还有更多', () => { emu.faults.neteasePlaylistEmptyPageMore = true }, '空页却声明还有更多')
+    // g) 只有 creator.userId 时归属校验照常通过（不得因缺 userId 误中止），目标已拥有则零写入。
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', ['A'])
+    setFavs(emu, 'qq', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+    emu.faults.neteaseLikedPlaylistOwner = 'creator'
+    ctx.resetStats()
+    const viaCreator = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(viaCreator.code, 0, `只有 creator.userId 时不得中止（stderr：${viaCreator.stderr.trim()}）`)
+    ctx.eq(ctx.now().writeAttempts, 0, `目标已拥有，不得发出写入请求（实际 ${ctx.now().writeAttempts}）`)
+    ctx.eq(ctx.now().writes, 0, '零写入')
+    emu.faults.neteaseLikedPlaylistOwner = 'self'
     assertNoDestructive(ctx, '歌单读取异常')
-    ctx.note('歌单 partial / 找不到 / 401：3 个组合全部中止，写入 0 次、账本 0 个')
+    ctx.note('歌单 partial / 找不到 / 401 / 缺归属字段 / 归属不符 / 空页却 more=true：6 个组合全部中止，写入 0 次、账本 0 个；只有 creator.userId 时照常通过')
   },
 }
 
@@ -4489,6 +4511,92 @@ const neteasePlaylistPaging: Scenario = {
     }
     assertNoDestructive(ctx, '歌单分页')
     ctx.note('页长压到 2、/likelist 全查无：歌单分页读满 5 首去重后零写入，无漏读无重复；声明条数多于实到条数不中止')
+  },
+}
+
+// ───────────────────────── 场景：并发读取的防缓存 timestamp 必须严格唯一 ─────────────────────────
+/**
+ * 独立进程里并发读 N 次网易云「我喜欢」，并把时钟冻结在同一毫秒（Date.now() 必然重复）。
+ * 只有单调递增的 timestamp 才能让每个请求的缓存键都不同；返回子进程的结果与它发出的 timestamp。
+ */
+async function probeConcurrentFavorites(dir: string, base: string, times: number): Promise<{ code: number; out: string }> {
+  const probe = join(dir, 'fresh-probe.mjs')
+  writeFileSync(
+    probe,
+    [
+      `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
+      `process.env.MUSICPILOT_NETEASE_BASE = ${JSON.stringify(base)}`,
+      `process.env.MUSICPILOT_TRUST_BRIDGE = 'off'`,
+      `const { adapterFor } = await import(${JSON.stringify(join(ROOT, 'adapters.ts'))})`,
+      `const adapter = adapterFor('netease', { cookie: 'MUSIC_U=emu-selftest' })`,
+      `const realNow = Date.now`,
+      `Date.now = () => 1767000000000`,
+      `const results = await Promise.allSettled(Array.from({ length: ${times} }, () => adapter.favorites()))`,
+      `Date.now = realNow`,
+      `const failed = results.filter((item) => item.status === 'rejected')`,
+      `console.log(JSON.stringify({ total: results.length, failed: failed.length, firstError: failed[0]?.reason?.message ?? null }))`,
+      '',
+    ].join('\n'),
+  )
+  const child = spawn(process.execPath, [probe], {
+    cwd: ROOT,
+    env: { ...process.env, MUSICPILOT_STATE: dir, MUSICPILOT_NETEASE_BASE: base, MUSICPILOT_TRUST_BRIDGE: 'off' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let out = ''
+  child.stdout.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  child.stderr.on('data', (chunk) => {
+    out += String(chunk)
+  })
+  const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+  return { code, out: out.trim() }
+}
+
+const neteaseFreshTimestampUnique: Scenario = {
+  name: 'netease-fresh-timestamp-unique',
+  title: '并发读取时防缓存 timestamp 必须严格唯一：同毫秒并发 64 次也不得重复（重复即命中同一份 apicache 旧 body）',
+  async run(ctx) {
+    const { emu } = ctx
+    ctx.fresh()
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'netease', ['A', 'B'])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A', 'B'])
+    const timestamps: string[] = []
+    emu.onRequest = (info) => {
+      if (info.platform !== 'netease') return
+      const value = new URLSearchParams(info.search).get('timestamp')
+      if (value !== null) timestamps.push(value)
+    }
+    let probe: { code: number; out: string }
+    try {
+      ctx.resetStats()
+      probe = await probeConcurrentFavorites(ctx.dir, ctx.base, 64)
+    } finally {
+      emu.onRequest = null
+    }
+    ctx.eq(probe.code, 0, `并发读取子进程应正常退出（输出：${probe.out}）`)
+    ctx.check(probe.out.includes('"failed":0'), `64 次并发读取都应成功（输出：${probe.out}）`)
+    ctx.check(timestamps.length >= 64 * 3, `64 次并发读取应至少发出 ${64 * 3} 个 timestamp（实际 ${timestamps.length}）`)
+    ctx.eq(
+      new Set(timestamps).size,
+      timestamps.length,
+      `并发 timestamp 必须严格唯一（${timestamps.length} 个里只有 ${new Set(timestamps).size} 个不同）`,
+    )
+    ctx.check(
+      timestamps.every((value) => /^\d{10,}$/.test(value)),
+      'timestamp 必须是毫秒级数字',
+    )
+    ctx.check(
+      timestamps.every((value) => Number(value) >= 1767000000000),
+      'timestamp 不得回退到冻结时刻之前',
+    )
+    ctx.eq(ctx.now().writes, 0, '只读探测不得有任何写入')
+    ctx.eq(ctx.now().writeAttempts, 0, '只读探测不得发出任何写入请求')
+    assertNoDestructive(ctx, '并发唯一 timestamp')
+    ctx.note(`冻结时钟下并发 64 次读取：${timestamps.length} 个 timestamp 全部唯一`)
   },
 }
 
@@ -4718,6 +4826,7 @@ const SCENARIOS: Scenario[] = [
   neteaseLikelistStaleCrosscheck,
   neteasePlaylistFailClosed,
   neteasePlaylistPaging,
+  neteaseFreshTimestampUnique,
   watchAccountSwitchNoCursorDrift,
   watchSearchLimitCursor,
 ]
