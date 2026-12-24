@@ -1,7 +1,7 @@
 // 三平台适配器：账号识别、「我喜欢」完整快照、搜索、写入、按 ID 回读。
 // 硬规则：任何残缺响应（partial / 缺字段 / 空对象）、分页中断、鉴权失效都抛 Failure，
 //         调用方据此零写入中止；写入与回读前必须复核「计划阶段认定的账号」，不一致立即抛 AuthFailure。
-import { AuthFailure, RejectedFailure, UncertainFailure, type HttpClient } from './httpc.ts'
+import { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure, type HttpClient } from './httpc.ts'
 import { Failure, check, numericId, qqMid, text, type Platform, type Track } from './core.ts'
 import { jsonBody, neteaseClient, qqClient, sodaClient, sodaSearchClient } from './platforms.ts'
 
@@ -20,12 +20,13 @@ export type Snapshot = { account: Account; tracks: Track[] }
  */
 export type ExpectedAccounts = { targetAccountId: string; sourceAccountId?: string }
 
-/** 发请求前复核账号：当前账号与计划阶段不一致时抛 AuthFailure（零写入）。 */
+/** 发请求前复核账号：当前账号与计划阶段不一致时抛 AuthFailure（零写入）。必须带上平台归属。 */
 function assertAccount(platform: string, current: Account, expected: ExpectedAccounts | undefined, action: string): void {
   if (!expected) return
   if (current.id !== expected.targetAccountId) {
     throw new AuthFailure(
       `${platform} 当前账号 ${current.id} 与计划阶段认定的账号 ${expected.targetAccountId} 不一致（${action}前）：拒绝继续，零写入`,
+      platform as Platform,
     )
   }
 }
@@ -64,7 +65,12 @@ function notSent(platform: string, error: unknown): Failure {
 function afterSend(platform: string, error: unknown): Failure {
   if (error instanceof RejectedFailure) return error
   if (error instanceof AuthFailure) {
-    return new RejectedFailure(`${platform} 写请求被平台明确拒绝（鉴权失效，请求未被执行）：${describeError(error)}`)
+    // 写路径的鉴权失效：仍属「明确未落库」，但必须保留平台归属，
+    // 让上层只把这一家标为过期，绝不连坐其他平台的方向。
+    return new AuthRejectedFailure(
+      `${platform} 写请求被平台明确拒绝（鉴权失效，请求未被执行）：${describeError(error)}`,
+      error.platform ?? (platform as Platform),
+    )
   }
   return new UncertainFailure(`${platform} 写请求已发出，结果未知（不得记为未落库、不得重发）：${describeError(error)}`)
 }
@@ -605,4 +611,4 @@ export function adapterFor(platform: Platform, session: SessionMaterial): Adapte
   return new QqAdapter(qqClient(session.bridgeCookie ?? '', new Map<string, string>()), session.cookie)
 }
 
-export { AuthFailure, RejectedFailure, UncertainFailure }
+export { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure }

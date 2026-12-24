@@ -48,6 +48,17 @@
 
 回归覆盖：`selftest.ts` 由 30 个场景扩到 **34 个场景**（新增 `watch-auto-sync`、`library-ledger`、`netease-keepalive-refresh`、`platform-auth-isolation`），在 cn.5 上 **34/34 通过、1004 项断言**。
 
+### PR #5 独立复核修复（PilotQA 3 个 P1 + 1 个 P2）
+
+| # | 缺陷 | 修复方式 | 落点 |
+| --- | --- | --- | --- |
+| P1-1 | 触发条件只看「源端是否有新增」：`--dry-run` 先记「已见」导致随后正式执行零写入；某目标首轮 503 后次轮恢复时永久漏同步 | 触发改为**按有向对（src → dst）**判断：每个方向用「目标端是否已覆盖」+ 方向游标 `state/watch-cursors.json` 独立决定；方向游标**只在该方向本轮真正同步完成后**才推进；`--dry-run` **绝不推进**「已见」与方向游标（状态与请求全部只读）；本轮任何方向写入前**一次性算好各方向缺口**（避免同轮靠前方向写入让靠后方向误判已覆盖）；目标 503/临时失败只跳过该方向，下轮恢复必须补齐 | `watch.ts`（`watchRound`：游标读写、`gaps` 预计算、`dryRun` 早退）、`library.ts`（`uncoveredForTarget`） |
+| P1-2 | 单接口 401 归属不明：`/cloudsearch` 401 会连坐无关方向，`/like` 401 只报中止，均未标 expired | 平台请求抛出的鉴权失效统一带平台标识（`AuthFailure` + `platform`）；`watch` 精准定位失效平台，**只暂停并标记该平台 expired**（写会话过期状态供 `doctor` / 网页展示），其余健康方向照常完成；被拒写入不重发 | `httpc.ts`（`AuthFailure` 携带 `platform`）、`adapters.ts`、`watch.ts`、`keepalive.ts:markExpired` |
+| P1-3 | 保活先落盘后验号：账号不匹配时原 Cookie 已被覆盖、`lastRefreshedAt` 已被推进 | 严格**先在内存用新 Cookie 验号**（账号 ID 与当前会话一致），**校验通过才原子落盘**新 Cookie 并推进 `lastRefreshedAt`；校验失败/账号不匹配**绝不覆盖原 Cookie、绝不推进 `lastRefreshedAt`**，仅标记会话过期 | `keepalive.ts`（`runKeepalive` 网易云分支） |
+| P2 | 网页手动触发 sync 成功后未更新 `state/library.json`（与 CLI 不一致） | `/api/sync` 成功后与 CLI 一样原子更新 `state/library.json`（0600），响应带库摘要 | `server.ts`（`/api/sync`） |
+
+回归覆盖：`selftest.ts` 由 34 个场景扩到 **40 个场景**（新增 `watch-outage-recovery`、`watch-dry-run-no-pollution`、`watch-search-auth-isolation`、`watch-write-auth-isolation`、`keepalive-account-mismatch`、`web-sync-updates-library`；仿真器新增 `unavailablePaths`（503）与 `neteaseAccountAfterRefresh`（刷到别人账号）故障注入），**40/40 通过、1121 项断言**。
+
 ---
 
 ## 1. 一条命令启动
@@ -254,11 +265,11 @@ node cli.ts library [--json]                        # 查看本地统一喜欢�
 ## 8. 离线回环自测
 
 ```bash
-bash verify.sh          # 语法闸门 + 类型检查 + 34 场景自测 + 六向入口自检
+bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向入口自检
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**34/34 场景通过，共 1004 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**40/40 场景通过，共 1121 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -294,6 +305,12 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **`state/library.json` 原子落盘与跨平台映射** | 权限 0600、无临时文件残留、规范键与来源平台、三平台映射状态正确、重复同步不新增记录 |
 | **网易云 `/login/refresh` 会话刷新持久化** | 每轮刷新一次并写入新 Cookie + `lastRefreshedAt`；间隔未到跳过；QQ/汽水只探活不改 Cookie |
 | **单平台 401 失效不阻塞其他平台** | 网易云整站 401 → 该平台暂停并提示重登、其余平台照常双向同步、失效平台绝不落成空列表（`library` 中该平台映射为 0）、`doctor` 标过期 |
+| **目标平台首轮 503 → 只跳过该方向 → 恢复后补齐** | 503 不得提示重登、不得标 expired；涉及该平台的方向一律 `skipped` 且**不推进方向游标**；恢复后即使源端本轮零新增也必须补齐漏掉的曲目，且不重复写；补齐后零写入零请求 |
+| **`--dry-run` 不污染状态** | 预览轮零写入零请求、不创建 `state/library.json`、不推进「已见」与方向游标、如实列出各方向待同步缺口（`planned`）；随后正式执行必须真的写入；再次预览不改已落盘的库 |
+| **只有 `/cloudsearch` 401 的精准隔离** | 只标记并暂停网易云（会话 `expired` + 原因，`doctor` 可见），汽水 ↔ QQ 照常同步，网易云侧零写入，绝不连坐 |
+| **只有 `/like` 401 的精准隔离** | 同上，且被拒的写入**只发出 1 次**、不重发；其余方向照常完成 |
+| **保活账号不匹配** | 刷新后的新 Cookie 先在内存验号；账号不匹配时**原 Cookie 不变、`lastRefreshedAt` 不推进**，只标过期；其余平台不被连坐 |
+| **网页手动 sync 更新 `state/library.json`** | `POST /api/sync` 成功后原子落盘（0600），平台映射为 `synced` 且带目标曲目 ID，响应带库摘要，CLI `library` 看到同一份库；重复触发不重复记账 |
 
 ## 9. 校验、CI 与发版
 
@@ -302,11 +319,11 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 34 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（34 场景 / 1004 断言 + 六向预览）。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（40 场景 / 1121 断言 + 六向预览）。
   - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
@@ -334,5 +351,5 @@ bash verify.sh          # 语法闸门 + 类型检查 + 34 场景自测 + 六向
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
-| `selftest.ts` | 34 场景离线回环自测 |
+| `selftest.ts` | 40 场景离线回环自测 |
 | `verify.sh` | 一键自测脚本 |

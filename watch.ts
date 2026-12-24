@@ -2,39 +2,43 @@
 // 每一轮：
 //   1) 三平台登录态保活（keepalive.ts）：失效的平台只暂停并告警，绝不阻塞其余平台；
 //   2) 逐个已登录平台读「我喜欢」快照，把新增喜欢记进统一本地喜欢库（library.ts）；
-//   3) 只对「源平台本轮有新增喜欢」且「目标平台已登录且支持写入」的方向，
-//      复用 engine.ts 的全套能力做增量同步（作用域锁、LLM 选曲、搜索节流、幂等账本、
-//      checking→suppressed 防误删）。汽水缺签名服务时只作只读源，不作写入目标。
+//   3) 对每个有向对（src → dst）独立判断「目标端是否还没覆盖源端的某些曲目」，
+//      只对仍有缺口的方向复用 engine.ts 的全套能力做增量同步（作用域锁、LLM 选曲、
+//      搜索节流、幂等账本、checking→suppressed 防误删）。汽水缺签名服务时只作只读源。
+// 硬规则：
+//   - 触发条件按方向独立判断，绝不看「源平台全局是否已见」：某目标本轮 503/临时失败时，
+//     该方向的缺口会留到下一轮补齐，绝不永久漏同步；
+//   - --dry-run 绝不写本地喜欢库、绝不推进任何「已见」/方向游标（预览不得污染正式执行）；
+//   - 鉴权失效必须带平台归属：只暂停并标记「这一家」过期，绝不连坐其他健康方向。
 // 任何写入仍然只会「新增收藏」，绝不删除（I1–I5 不变量全部由 engine.ts 保证）。
-import { AuthFailure } from './httpc.ts'
-import { DIRECTIONS, PLATFORMS, check, platformLabel, type Platform } from './core.ts'
+import { authPlatformOf, isAuthFailure } from './httpc.ts'
+import { DIRECTIONS, PLATFORMS, check, platformLabel, type Platform, type Track } from './core.ts'
 import { loadSession, patchSession, type StoredSession } from './login.ts'
 import { adapterFor } from './adapters.ts'
 import { sodaRequireSigner } from './platforms.ts'
 import { buildPlan, planSummary, reportSummary, sync, type PlanOptions } from './engine.ts'
 import { keepaliveAll, keepaliveLine, type KeepaliveResult } from './keepalive.ts'
 import {
+  countFresh,
   librarySummary,
   openLibrary,
-  recordPlan,
   recordReport,
   recordSnapshot,
   saveLibrary,
+  uncoveredForTarget,
   type LibrarySummary,
 } from './library.ts'
-
+import { advanceCursor, cursorKey, cursorSet, openCursors, saveCursors, type WatchCursors } from './watch-cursor.ts'
 export const DEFAULT_WATCH_INTERVAL_MS = 300_000
-
 export type WatchRoundOptions = {
   platforms?: readonly Platform[]
-  /** 只读一轮：只做预览与入库，不向任何平台写入。 */
+  /** 只读一轮：只做预览，不向任何平台写入，也绝不修改本地喜欢库与方向游标。 */
   dryRun?: boolean
   searchLimit?: number
   keepaliveIntervalMs?: number
   now?: () => number
   log?: (line: string) => void
 }
-
 export type WatchOptions = WatchRoundOptions & {
   /** 跑一轮就退出（便于自测与 cron/systemd 托管）。 */
   once?: boolean
@@ -42,7 +46,6 @@ export type WatchOptions = WatchRoundOptions & {
   signal?: AbortSignal
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
-
 export type PlatformOutcome = {
   platform: Platform
   label: string
@@ -54,7 +57,6 @@ export type PlatformOutcome = {
   newLikes: number
   message: string
 }
-
 export type DirectionOutcome = {
   from: Platform
   to: Platform
@@ -62,46 +64,53 @@ export type DirectionOutcome = {
   written: number
   message: string
 }
-
 export type WatchRound = {
   startedAt: number
   finishedAt: number
+  dryRun: boolean
   keepalive: KeepaliveResult[]
   platforms: PlatformOutcome[]
   directions: DirectionOutcome[]
   library: LibrarySummary
   alerts: string[]
 }
-
 /** 目标平台是否支持写入：汽水在需要签名服务且未配置时只能作只读源。 */
 export function writableTarget(platform: Platform): boolean {
   if (platform !== 'soda') return true
   if (!sodaRequireSigner()) return true
   return (process.env.QISHUI_SIGNER_URL ?? '').trim().length > 0
 }
-
 function sessionMaterial(session: StoredSession): { cookie: string; bridgeCookie?: string } {
   return { cookie: session.cookie, ...(session.bridgeCookie ? { bridgeCookie: session.bridgeCookie } : {}) }
 }
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
-
-/** 从报错里认出是哪个平台鉴权失效；认不出时返回空数组（由调用方保守处理）。 */
-function suspectPlatforms(message: string, candidates: readonly Platform[]): Platform[] {
-  return candidates.filter((platform) => message.includes(platformLabel(platform)))
-}
-
 export async function runWatchRound(options: WatchRoundOptions = {}): Promise<WatchRound> {
   const clock = options.now ?? (() => Date.now())
   const log = options.log ?? (() => {})
+  const dryRun = options.dryRun === true
   const selected: readonly Platform[] = options.platforms ? [...options.platforms] : PLATFORMS
   for (const platform of selected) check(PLATFORMS.includes(platform), `未知平台：${String(platform)}`)
   const startedAt = clock()
   const alerts: string[] = []
   const library = openLibrary()
-
+  // 方向游标：损坏时按空游标重跑，但本轮绝不覆盖它（写入侧仍由账本与喜欢库幂等保护）。
+  let cursors: WatchCursors = { version: 1, updatedAt: 0, cursors: {} }
+  let cursorsWritable = true
+  try {
+    cursors = openCursors()
+  } catch (error) {
+    cursorsWritable = false
+    alerts.push(`watch 方向游标不可用，本轮按空游标重跑且不覆盖该文件：${messageOf(error)}`)
+  }
+  let cursorsDirty = false
+  /** 只暂停并标记「这一家」过期：绝不连坐其他平台的方向。 */
+  const markExpired = (platform: Platform, message: string): void => {
+    patchSession(platform, { expired: true, expiredAt: clock(), expiredReason: message })
+    paused.set(platform, `已过期需重登：${message}`)
+    alerts.push(`${platformLabel(platform)} 已过期需重登：${message}`)
+  }
   // 1) 保活：逐平台串行且互不影响。
   const keepalive = await keepaliveAll(selected, {
     now: startedAt,
@@ -113,12 +122,11 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     if (item.expired) alerts.push(`${item.label} 会话已过期，需重新扫码：node cli.ts login ${item.platform}`)
     else if (!item.ok) alerts.push(`${item.label} 保活失败（临时异常）：${item.message}`)
   }
-
   const sessions = new Map<Platform, StoredSession>()
   const paused = new Map<Platform, string>()
   const platforms: PlatformOutcome[] = []
-  const newLikes = new Map<Platform, number>()
-
+  const snapshots = new Map<Platform, Track[]>()
+  const accounts = new Map<Platform, string>()
   for (const platform of selected) {
     const session = loadSession(platform)
     const writable = writableTarget(platform)
@@ -136,11 +144,11 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       continue
     }
     sessions.set(platform, session)
+    accounts.set(platform, session.accountId ?? '')
     if (session.expired === true) {
       paused.set(platform, `已过期需重登：${session.expiredReason ?? '上游判定会话失效'}`)
     }
   }
-
   // 2) 读各平台「我喜欢」快照并入库；单个平台失败只暂停它自己。
   for (const platform of selected) {
     const session = sessions.get(platform)
@@ -162,8 +170,10 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
         platforms.push({ platform, label, logged: true, writable, paused: true, favorites: 0, newLikes: 0, message: reason })
         continue
       }
-      const fresh = recordSnapshot(library, platform, snapshot.tracks, clock())
-      newLikes.set(platform, fresh)
+      accounts.set(platform, snapshot.account.id)
+      snapshots.set(platform, snapshot.tracks)
+      // --dry-run 绝不推进「已见」游标：只读地数一数，绝不写库。
+      const fresh = dryRun ? countFresh(library, platform, snapshot.tracks) : recordSnapshot(library, platform, snapshot.tracks, clock())
       const message = fresh > 0 ? `发现 ${fresh} 首新增喜欢` : '无新增喜欢'
       log(`监听 · ${label}：${snapshot.tracks.length} 首，${message}`)
       platforms.push({
@@ -178,11 +188,9 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       })
     } catch (error) {
       const message = messageOf(error)
-      if (error instanceof AuthFailure) {
-        patchSession(platform, { expired: true, expiredAt: clock(), expiredReason: message })
+      if (isAuthFailure(error)) {
+        markExpired(platform, message)
         const reason = `已过期需重登：${message}`
-        paused.set(platform, reason)
-        alerts.push(`${label} ${reason}`)
         platforms.push({ platform, label, logged: true, writable, paused: true, favorites: 0, newLikes: 0, message: reason })
       } else {
         const reason = `本轮读取失败（临时异常，其余平台继续）：${message}`
@@ -193,9 +201,22 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     }
   }
   // 快照已入库：先原子落盘一次，保证即使后面某一方向炸掉，本地库也已经是本轮事实。
-  saveLibrary(library, clock())
-
-  // 3) 只对「源平台有新增喜欢」的方向做增量同步。
+  // --dry-run 绝不落盘。
+  if (!dryRun) saveLibrary(library, clock())
+  // 3) 逐个有向对独立判断缺口：目标端没有本地记录、且该方向游标没处理过的源曲目。
+  //
+  // 缺口必须用「本轮任何方向开始写入之前」的库状态一次性算好：
+  // 同一轮里靠前的方向会把曲目写进目标平台，若边跑边算，靠后的方向（例如 netease → qq）
+  // 会因为「目标刚被别的方向覆盖」而被误判成已同步、整轮跳过。每个有向对都必须各自完成一次判断。
+  const gaps = new Map<string, Track[]>()
+  for (const [from, to] of DIRECTIONS) {
+    if (!selected.includes(from) || !selected.includes(to)) continue
+    const sourceTracks = snapshots.get(from)
+    if (!sourceTracks) continue
+    const key = cursorKey(from, accounts.get(from) ?? '', to, accounts.get(to) ?? '')
+    const done = cursorSet(cursors, key)
+    gaps.set(`${from}->${to}`, uncoveredForTarget(library, to, sourceTracks).filter((track) => !done.has(track.id)))
+  }
   const directions: DirectionOutcome[] = []
   const planOptions: PlanOptions = { ...(options.searchLimit !== undefined ? { searchLimit: options.searchLimit } : {}) }
   for (const [from, to] of DIRECTIONS) {
@@ -215,15 +236,27 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       directions.push({ from, to, status: 'skipped', written: 0, message: `${toLabel} 缺少签名服务，本轮只作只读源` })
       continue
     }
-    if ((newLikes.get(from) ?? 0) === 0) {
-      directions.push({ from, to, status: 'skipped', written: 0, message: `${fromLabel} 本轮无新增喜欢` })
+    const sourceTracks = snapshots.get(from)
+    if (!sourceTracks) {
+      directions.push({ from, to, status: 'skipped', written: 0, message: `${fromLabel} 本轮没有可用快照，跳过` })
+      continue
+    }
+    const key = cursorKey(from, accounts.get(from) ?? '', to, accounts.get(to) ?? '')
+    const uncovered = gaps.get(`${from}->${to}`) ?? []
+    if (uncovered.length === 0) {
+      directions.push({
+        from,
+        to,
+        status: 'skipped',
+        written: 0,
+        message: `${toLabel} 已覆盖 ${fromLabel} 的全部 ${sourceTracks.length} 首喜欢（方向游标已处理），本轮无需同步`,
+      })
       continue
     }
     try {
-      if (options.dryRun === true) {
+      if (dryRun) {
         const plan = await buildPlan(from, to, planOptions)
-        recordPlan(library, plan, clock())
-        const summary = planSummary(plan)
+        const summary = `${planSummary(plan)}\n本方向待补 ${uncovered.length} 首（预览：未写入、未改本地库与游标）`
         log(`预览 · ${fromLabel} → ${toLabel}：${summary}`)
         directions.push({ from, to, status: 'planned', written: 0, message: summary })
       } else {
@@ -232,31 +265,42 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
         saveLibrary(library, clock())
         const summary = reportSummary(report)
         log(`同步 · ${fromLabel} → ${toLabel}：${summary}`)
-        directions.push({
-          from,
-          to,
-          status: report.aborted ? 'failed' : 'synced',
-          written: report.written.length,
-          message: summary,
-        })
-        if (report.aborted) alerts.push(`${fromLabel} → ${toLabel} 本轮中止：${report.abortReason}`)
+        // 鉴权失效：只标记并暂停「这一家」，绝不连坐其他方向。
+        if (report.authFailure) {
+          const platform = report.authFailure.platform
+          if (platform !== null) markExpired(platform, report.authFailure.message)
+          else alerts.push(`${fromLabel} → ${toLabel} 鉴权失效但无法定位平台，本轮只暂停该方向：${report.authFailure.message}`)
+        }
+        if (report.aborted) {
+          // 中止：本方向游标绝不推进，下一轮必须补齐此前没同步到该目标的曲目。
+          alerts.push(`${fromLabel} → ${toLabel} 本轮中止（游标未推进，下轮补齐）：${report.abortReason}`)
+          directions.push({
+            from,
+            to,
+            status: report.authFailure ? 'auth-expired' : 'failed',
+            written: report.written.length,
+            message: summary,
+          })
+        } else {
+          // 完整跑完才推进该方向游标（目标无此曲/信息不足的条目也记为「已处理」，避免每轮重复搜索与模型调用）。
+          advanceCursor(
+            cursors,
+            key,
+            report.plan.items.map((item) => item.source.id),
+          )
+          cursorsDirty = true
+          directions.push({ from, to, status: 'synced', written: report.written.length, message: summary })
+        }
       }
     } catch (error) {
       const message = messageOf(error)
-      if (error instanceof AuthFailure) {
-        const suspects = suspectPlatforms(message, [from, to])
-        if (suspects.length > 0) {
-          for (const platform of suspects) {
-            patchSession(platform, { expired: true, expiredAt: clock(), expiredReason: message })
-            paused.set(platform, `已过期需重登：${message}`)
-            alerts.push(`${platformLabel(platform)} 已过期需重登：${message}`)
-          }
+      if (isAuthFailure(error)) {
+        const platform = authPlatformOf(error)
+        if (platform !== null) {
+          markExpired(platform, message)
         } else {
-          // 认不出是哪家失效：保守起见本轮暂停这条方向涉及的两个平台，但绝不误标「已过期」。
-          for (const platform of [from, to]) {
-            paused.set(platform, `本轮暂停（方向 ${fromLabel} → ${toLabel} 鉴权失效但无法定位平台）：${message}`)
-          }
-          alerts.push(`${fromLabel} → ${toLabel} 鉴权失效但无法定位平台，本轮暂停该方向：${message}`)
+          // 确实无法定位是哪一家：只暂停本方向，绝不把两个平台都标成过期、也绝不连坐其他方向。
+          alerts.push(`${fromLabel} → ${toLabel} 鉴权失效但无法定位平台，本轮只暂停该方向：${message}`)
         }
         directions.push({ from, to, status: 'auth-expired', written: 0, message })
       } else {
@@ -265,11 +309,14 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       }
     }
   }
-
-  saveLibrary(library, clock())
+  if (!dryRun) {
+    saveLibrary(library, clock())
+    if (cursorsDirty && cursorsWritable) saveCursors(cursors, clock())
+  }
   return {
     startedAt,
     finishedAt: clock(),
+    dryRun,
     keepalive,
     platforms,
     directions,
@@ -277,7 +324,6 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     alerts,
   }
 }
-
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => {
     if (signal?.aborted === true) {
@@ -296,7 +342,6 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
-
 /** 常驻监听：默认每 5 分钟一轮；--once 只跑一轮；收到 SIGINT/SIGTERM（AbortSignal）时优雅退出。 */
 export async function watch(options: WatchOptions = {}): Promise<WatchRound[]> {
   const rounds: WatchRound[] = []

@@ -18,7 +18,7 @@ import {
   selectionLabel,
 } from './soda-select.ts'
 import { preview, previewAll, sync } from './engine.ts'
-import { librarySummary, openLibrary } from './library.ts'
+import { librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
 import { sessionLiveness } from './keepalive.ts'
 
 const MAX_BODY = 64 * 1024
@@ -260,7 +260,10 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     const report = await sync(from, to, {
       ...(typeof body.searchLimit === 'number' ? { searchLimit: body.searchLimit } : {}),
     })
-    return send(res, 200, { ok: true, report })
+    // 与 CLI（cli.ts cmdSync）保持一致：每次同步结束都原子更新本地统一喜欢库 state/library.json，
+    // 任一平台新增喜欢 → 同步到其他平台 + 同步到本地记录。
+    const library = updateLibraryFromReport(report)
+    return send(res, 200, { ok: true, report, library: librarySummary(library) })
   }
   send(res, 404, { ok: false, error: `未知接口：${method} ${path}` })
 }

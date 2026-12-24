@@ -159,6 +159,7 @@ export function sodaClient(cookie: string): HttpClient {
   const signer = sodaSigner()
   return new HttpClient({
     base: SODA_API,
+    platform: 'soda',
     cookie,
     headers: {
       Accept: 'application/json, text/javascript',
@@ -178,6 +179,7 @@ export function sodaClient(cookie: string): HttpClient {
 export function sodaSearchClient(cookie: string): HttpClient {
   return new HttpClient({
     base: SODA_SEARCH_API,
+    platform: 'soda',
     cookie,
     headers: { 'User-Agent': UA_ANDROID, 'content-type': 'application/json; charset=UTF-8' },
     params: sodaSearchParams,
@@ -188,6 +190,7 @@ export function sodaSearchClient(cookie: string): HttpClient {
 export function neteaseClient(cookie: string): HttpClient {
   return new HttpClient({
     base: NETEASE_BASE,
+    platform: 'netease',
     cookie,
     headers: { Referer: 'https://music.163.com/', 'User-Agent': UA_WEB, Accept: 'application/json' },
     timeoutMs: 20_000,
@@ -198,6 +201,7 @@ export function neteaseClient(cookie: string): HttpClient {
 export function qqClient(cookie: string, jar?: Map<string, string>): HttpClient {
   return new HttpClient({
     base: QQ_BASE,
+    platform: 'qq',
     cookie,
     jar,
     headers: { Referer: 'https://y.qq.com/', 'User-Agent': UA_WEB, Accept: 'application/json' },

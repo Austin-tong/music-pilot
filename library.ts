@@ -226,6 +226,25 @@ export function recordSnapshot(library: Library, platform: Platform, tracks: rea
   return fresh
 }
 
+/**
+ * 只读地数一数「某平台快照里有几首是本地库还没见过的」——绝不修改库、绝不推进任何「已见」游标。
+ * --dry-run 必须用它：预览绝不能污染后续正式执行的增量判断。
+ */
+export function countFresh(library: Library, platform: Platform, tracks: readonly Track[]): number {
+  let fresh = 0
+  for (const track of tracks) {
+    if (!hasPlatformTrack(library, platform, track)) fresh += 1
+  }
+  return fresh
+}
+/**
+ * 某个方向（from → to）里，源端快照中「目标平台还没有任何本地记录」的曲目。
+ * 目标端一旦有记录（present/synced/checking/suppressed/pending/uncertain），
+ * 就说明这个方向以前已经处理过这一首，本轮不再重复触发（零模型调用、零写入）。
+ */
+export function uncoveredForTarget(library: Library, to: Platform, tracks: readonly Track[]): Track[] {
+  return tracks.filter((track) => findTrack(library, track)?.platforms[to] === undefined)
+}
 function targetStatus(state: Plan['items'][number]['state'], written: boolean): LibraryStatus | null {
   if (written) return 'synced'
   switch (state) {

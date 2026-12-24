@@ -56,7 +56,7 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   --interval <秒>             watch 每轮巡检间隔（默认 300）。
   --platforms <列表>          watch 参与监听的平台（默认三平台全部）。
   --once                      watch 只跑一轮后退出（自测与 cron/systemd 托管用）。
-  --dry-run                   watch 只做只读预览与本地入库，不向任何平台写入。
+  --dry-run                   watch 只做只读预览：不向任何平台写入，也不改本地喜欢库与方向游标。
 环境变量：MUSICPILOT_STATE、MUSICPILOT_SODA_BASE、MUSICPILOT_SODA_SEARCH_BASE、
           MUSICPILOT_NETEASE_BASE、MUSICPILOT_QQ_BASE、MUSICPILOT_TRUST_BRIDGE、
           QISHUI_SIGNER_URL（汽水写请求签名服务，缺失则拒绝写入）

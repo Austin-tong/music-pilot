@@ -44,6 +44,10 @@ export type Faults = {
   unauthorized: boolean
   /** 只有这些路径返回 401。 */
   unauthorizedPaths: string[]
+  /** 只有这些路径返回 503（平台临时不可用：读列表/搜索/写入都拿不到结果，下一轮恢复）。 */
+  unavailablePaths: string[]
+  /** 网易云：/login/refresh 之后，/user/account 返回这个账号 ID（模拟刷新到了别人的 Cookie）；空串表示关闭。 */
+  neteaseAccountAfterRefresh: string
   /** 汽水：声明还有更多但不给游标（分页中断）。 */
   sodaTruncateCursor: boolean
   /** 汽水：永远返回同一个游标（游标异常）。 */
@@ -118,6 +122,8 @@ function emptyFaults(): Faults {
   return {
     unauthorized: false,
     unauthorizedPaths: [],
+    unavailablePaths: [],
+    neteaseAccountAfterRefresh: '',
     sodaTruncateCursor: false,
     sodaRepeatCursor: false,
     sodaMissingHasMore: false,
@@ -292,6 +298,12 @@ export class Emulator {
     if (unauthorized) {
       res.writeHead(401, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+    // 平台临时不可用（503）：不算鉴权失效，也不算写入尝试；调用方必须中止并在下轮补齐。
+    if (this.faults.unavailablePaths.includes(path)) {
+      res.writeHead(503, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'service unavailable' }))
       return
     }
 
@@ -526,7 +538,11 @@ export class Emulator {
       return { code: 200, cookie: `MUSIC_U=emu-refresh-${serial}; __csrf=emu-refresh-${serial}` }
     }
     if (path === '/user/account') {
-      return { code: 200, account: { id: Number(state.accountId) }, profile: { nickname: state.nickname } }
+      const accountId =
+        this.faults.neteaseAccountAfterRefresh.length > 0 && this.stats.refreshes > 0
+          ? this.faults.neteaseAccountAfterRefresh
+          : state.accountId
+      return { code: 200, account: { id: Number(accountId) }, profile: { nickname: state.nickname } }
     }
     if (path === '/likelist') {
       // 缓存延迟注入：写入已生效但列表暂时查不到该曲目（真实平台的常见现象）。

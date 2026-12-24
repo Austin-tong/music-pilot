@@ -1,9 +1,23 @@
 // 唯一出口的 HTTP 客户端：Cookie 罐、零信任失败处理、可选应用级签名。
 // 规则：网络错误、401/403、非 2xx、空响应体、非 JSON 一律抛 Failure，绝不返回空结果。
 import { createHash } from 'node:crypto'
-import { Failure, check } from './core.ts'
+import { Failure, check, type Platform } from './core.ts'
 
-export class AuthFailure extends Failure {}
+/**
+ * 鉴权失效（401/403、会话过期、账号漂移）。
+ * 必须带平台归属：上层（watch）只能暂停并标记「这一家」过期，
+ * 绝不允许因为某个接口 401 就把无关方向（例如另一家平台的方向）连坐跳过。
+ * platform 为 null 表示「确实无法定位」——调用方必须保守处理，但同样不得连坐无关平台。
+ */
+export class AuthFailure extends Failure {
+  readonly platform: Platform | null
+
+  constructor(message: string, platform: Platform | null = null) {
+    super(message)
+    this.name = 'AuthFailure'
+    this.platform = platform
+  }
+}
 
 /**
  * 结果未知的失败：请求可能已经送达并生效（网络中断、超时、5xx、空响应体、非 JSON）。
@@ -21,6 +35,36 @@ export class UncertainFailure extends Failure {}
  * 必须归为 UncertainFailure 并冻结 pending（I1/I2）。
  */
 export class RejectedFailure extends Failure {}
+
+/**
+ * 写路径上的鉴权失效：平台明确拒绝且未执行（可安全重发），但必须保留平台归属，
+ * 让上层只把这一家标记为过期，而不是连坐其他平台。
+ */
+export class AuthRejectedFailure extends RejectedFailure {
+  readonly platform: Platform | null
+
+  constructor(message: string, platform: Platform | null = null) {
+    super(message)
+    this.name = 'AuthRejectedFailure'
+    this.platform = platform
+  }
+}
+
+/** 取出错误（及其 cause 链）里携带的失效平台；不是鉴权失效或无法定位时返回 null。 */
+export function authPlatformOf(error: unknown): Platform | null {
+  if (error instanceof AuthFailure || error instanceof AuthRejectedFailure) return error.platform
+  const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined
+  if (cause !== undefined && cause !== null && cause !== error) return authPlatformOf(cause)
+  return null
+}
+
+/** 是否鉴权失效（含写路径的 AuthRejectedFailure 与被包在 cause 里的情况）。 */
+export function isAuthFailure(error: unknown): boolean {
+  if (error instanceof AuthFailure || error instanceof AuthRejectedFailure) return true
+  const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined
+  if (cause !== undefined && cause !== null && cause !== error) return isAuthFailure(cause)
+  return false
+}
 
 /**
  * 读路径限流：目标平台明确表示「操作频繁」（HTTP 405 / 429）。
@@ -72,6 +116,8 @@ export type ClientOptions = {
   requireSignatureForPost?: boolean
   /** 为 true 时，POST 请求体自动带上 X-SS-STUB（大写 MD5），汽水签名覆盖它。 */
   bodyStub?: boolean
+  /** 本客户端属于哪个平台：401/403 抛出的 AuthFailure 会带上它，供上层精准定位失效平台。 */
+  platform?: Platform
 }
 
 const DEFAULT_TIMEOUT = 15000
@@ -99,9 +145,12 @@ export class HttpClient {
   private readonly requireSignatureForPost: boolean
   private readonly bodyStub: boolean
   private readonly jar: Map<string, string>
+  /** 本客户端所属平台（用于给鉴权失效错误打上平台归属）。 */
+  readonly platform: Platform | null
 
   constructor(options: ClientOptions) {
     this.base = options.base.replace(/\/+$/, '')
+    this.platform = options.platform ?? null
     this.headers = { ...(options.headers ?? {}) }
     this.params = options.params
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT
@@ -225,7 +274,8 @@ export class HttpClient {
     this.absorb(response.headers)
     if (response.status === 401 || response.status === 403) {
       // 明确被拒：请求没有被执行，可以安全地重发。
-      throw new AuthFailure('授权被拒或已过期，请重新扫码登录')
+      // 必须带上平台归属：只有这一家失效，绝不能连坐其他平台的方向。
+      throw new AuthFailure(`授权被拒或已过期，请重新扫码登录（${method} ${path}）`, this.platform)
     }
     if (response.status >= 500) {
       throw new UncertainFailure(`HTTP ${response.status}，服务端异常（未确认是否送达）`)

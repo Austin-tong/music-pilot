@@ -6,7 +6,7 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RateLimitedFailure, RejectedFailure, UncertainFailure } from './httpc.ts'
+import { RateLimitedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
 import { adapterFor, type Account, type Adapter, type Found, type Snapshot, type WriteRef } from './adapters.ts'
 import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
@@ -128,6 +128,11 @@ export type SyncReport = {
   /** 中止时还没处理到的条目数。 */
   remaining: number
   ledger: Record<string, number>
+  /**
+   * 本轮遇到鉴权失效（401/403、会话过期、账号漂移）时记录：
+   * platform 为明确失效的平台；无法定位时为 null（调用方只能暂停本方向，绝不能连坐其他平台）。
+   */
+  authFailure?: { platform: Platform | null; message: string }
 }
 
 export type PlanOptions = {
@@ -707,6 +712,11 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     report.abortReason = reason
     report.remaining = plan.items.length - index
   }
+  /** 写入/回读途中遇到鉴权失效：把失效平台如实记进报告，供上层精准暂停（绝不连坐）。 */
+  const noteAuth = (error: unknown): void => {
+    if (!isAuthFailure(error)) return
+    report.authFailure = { platform: authPlatformOf(error), message: describe(error) }
+  }
 
   for (let index = 0; index < plan.items.length; index += 1) {
     const item = plan.items[index]!
@@ -740,6 +750,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       try {
         present = await target.has(entry.targetRef, expected)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(entryId)
         markAborted(`回读目标平台失败，${entryId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
         break
@@ -784,6 +795,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         confirm(ledger, sourceId, '同凭据重发成功')
         report.written.push(sourceId)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(sourceId)
         if (error instanceof RejectedFailure) {
           // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
@@ -830,6 +842,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       try {
         present = await target.has(alias.targetRef, expected)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(alias.sourceId)
         markAborted(`回读目标平台失败，${alias.sourceId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
         break
@@ -858,6 +871,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       confirm(ledger, sourceId, '写入成功')
       report.written.push(sourceId)
     } catch (error) {
+      noteAuth(error)
       report.pending.push(sourceId)
       if (error instanceof RejectedFailure) {
         // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。

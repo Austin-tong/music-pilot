@@ -130,7 +130,11 @@ function markExpired(platform: Platform, at: number, reason: string): void {
   patchSession(platform, { expired: true, expiredAt: at, expiredReason: reason })
 }
 
-function clearExpired(platform: Platform, at: number, extra: { lastRefreshedAt?: number; lastVerifiedAt?: number }): StoredSession | null {
+function clearExpired(
+  platform: Platform,
+  at: number,
+  extra: { cookie?: string; lastRefreshedAt?: number; lastVerifiedAt?: number },
+): StoredSession | null {
   return patchSession(platform, {
     expired: undefined,
     expiredAt: undefined,
@@ -147,7 +151,10 @@ async function verifyAccount(platform: Platform, session: StoredSession, cookie:
   })
   const account = await adapter.account()
   if (session.accountId && account.id !== session.accountId) {
-    throw new AuthFailure(`${platformLabel(platform)} 当前账号 ${account.id} 与本地会话账号 ${session.accountId} 不一致，请重新扫码登录`)
+    throw new AuthFailure(
+      `${platformLabel(platform)} 当前账号 ${account.id} 与本地会话账号 ${session.accountId} 不一致，请重新扫码登录`,
+      platform,
+    )
   }
 }
 
@@ -160,7 +167,7 @@ async function refreshNeteaseCookie(session: StoredSession): Promise<{ cookie: s
   const record = payload as Record<string, unknown>
   const code = record.code
   if (code === 301 || code === 302 || code === 401) {
-    throw new AuthFailure(`网易云会话已过期（code=${String(code)}），请重新扫码登录`)
+    throw new AuthFailure(`网易云会话已过期（code=${String(code)}），请重新扫码登录`, 'netease')
   }
   check(
     code === undefined || code === null || code === 200 || code === 0,
@@ -193,17 +200,25 @@ export async function keepalivePlatform(platform: Platform, options: KeepaliveOp
   try {
     if (platform === 'netease') {
       const { cookie, changed } = await refreshNeteaseCookie(session)
-      // 先落盘新 Cookie，再联网复核账号：复核通过才把「已过期」标记清掉。
-      patchSession('netease', { ...(changed ? { cookie } : {}), lastRefreshedAt: at })
-      const fresh = loadSession('netease') ?? session
-      await verifyAccount('netease', fresh, cookie)
-      const saved = clearExpired('netease', at, { lastRefreshedAt: at, lastVerifiedAt: at })
-      return result(platform, at, saved ?? fresh, {
+      // 硬规则：先用新 Cookie 在内存里验号，账号 ID 与本地会话一致才允许落盘。
+      // 验号失败/账号不匹配时绝不覆盖原 Cookie、绝不推进 lastRefreshedAt（只由下面的 catch 标记过期）。
+      check(
+        typeof session.accountId === 'string' && session.accountId.length > 0,
+        '本地会话缺少账号 ID，无法校验刷新后的身份：拒绝落盘新 Cookie',
+      )
+      await verifyAccount('netease', session, cookie)
+      // 校验通过后才原子落盘：新 Cookie 与 lastRefreshedAt/已过期清除写在同一次 patchSession 里。
+      const saved = clearExpired('netease', at, {
+        ...(changed ? { cookie } : {}),
+        lastRefreshedAt: at,
+        lastVerifiedAt: at,
+      })
+      return result(platform, at, saved ?? session, {
         action: 'refresh',
         ok: true,
         expired: false,
         changed,
-        message: changed ? '网易云会话已刷新并落盘新 Cookie' : '网易云会话刷新成功，Cookie 未变化',
+        message: changed ? '网易云会话已刷新并落盘新 Cookie（先验号后落盘）' : '网易云会话刷新成功，Cookie 未变化',
       })
     }
     // QQ 与汽水：只读探活，绝不写任何收藏。
