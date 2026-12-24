@@ -821,10 +821,28 @@ const suppression: Scenario = {
       const again = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
       ctx.eq(again.code, 0, `第 ${round + 5} 次同步应成功（stderr：${again.stderr.trim()}）`)
       ctx.eq(ctx.now().writes, 0, '抑制后不得反复补写')
+      ctx.eq(ctx.now().writeAttempts, 0, '目标仍缺失时不得发出写入请求')
       ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '抑制状态必须保持')
     }
+
+    // 用户在目标重新喜欢 B：预览报告恢复但不落盘，同步只更新账本。
+    emu.state.netease.favorites.push(emuTrack('netease', 'B'))
+    ctx.resetStats()
+    const seen = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(seen.code, 0, `预览应成功（stderr：${seen.stderr.trim()}）`)
+    ctx.check(seen.json?.restores?.some((item: Json) => item.sourceId === sodaB), '预览必须报告 B 恢复确认')
+    ctx.eq(seen.json?.counts?.suppressed, 0, '目标已有 B，预览不得再判抑制')
+    ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '预览不得将恢复落盘')
+    const healed = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(healed.code, 0, `同步应成功（stderr：${healed.stderr.trim()}）`)
+    ctx.eq(healed.json?.suppressed?.length, 0, '目标已有 B，同步不得再判抑制')
+    ctx.eq(ctx.entry(sodaB)?.state, 'confirmed', '目标重新出现时账本必须恢复 confirmed')
+    ctx.eq(ctx.entry(sodaB)?.misses, undefined, '恢复时必须清除缺失次数')
+    ctx.eq(ctx.entry(sodaB)?.checkingSince, undefined, '恢复时必须清除观察窗口')
+    ctx.eq(ctx.now().writes, 0, '恢复确认不得补写')
+    ctx.eq(ctx.now().writeAttempts, 0, '恢复确认不得发出写入请求')
     assertNoDestructive(ctx, '抑制场景')
-    ctx.note('源取消不删目标；目标移除后先 checking、连续两次可靠缺失才 suppressed，且不再补写')
+    ctx.note('目标缺失才保持 suppressed；用户重新喜欢后恢复 confirmed，全程不补写')
   },
 }
 
