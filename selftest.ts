@@ -4541,6 +4541,121 @@ const crossSourceResendBlocked: Scenario = {
     ctx.note('另一来源对同一目标曲目还有未结 pending 时，本来源的「明确未落库」重发同样零写入（对齐 formal/Sync.tla 的 I6）')
   },
 }
+// ───────────────────────── 场景：跨来源并发写（目标级锁） ─────────────────────────
+const crossSourceConcurrentWrite: Scenario = {
+  name: 'cross-source-concurrent-write',
+  title: '两个来源并发写同一目标曲目：目标级锁让「跨源扫描 + 发布 pending + 写请求 + 写后结账」整段原子，整轮只发 1 次写入',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'qq', ['A'])
+    setFavs(emu, 'netease', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+    const sodaA = idFor('soda', 'A')
+    const qqA = idFor('qq', 'A')
+    const neteaseA = idFor('netease', 'A')
+
+    // 目标级锁的锁键与 engine.ts 一致：只按「目标平台 + 目标账号」算，不含来源。
+    const { scopeOf } = await import('./store.ts')
+    const targetLock = scopeOf(['target-write', 'netease', '2001'])
+    const pausedFile = join(ctx.dir, 'barrier-paused')
+    const goFile = join(ctx.dir, 'barrier-go')
+    rmSync(pausedFile, { force: true })
+    rmSync(goFile, { force: true })
+
+    // A 的写入结果未知（200 空对象）：账本停在 pending，B 必须被跨源门禁挡住，而不是靠幂等。
+    ctx.resetStats()
+    emu.faults.writeAckEmptyObject = true
+    try {
+      // A：走到「跨源账本已扫过、自己的 pending 尚未发布」那一刻被屏障停住（此时已持目标锁）。
+      const first = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], {
+        MUSICPILOT_BARRIER_LOCK: targetLock,
+        MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
+        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
+      })
+      const pausedDeadline = Date.now() + 15_000
+      while (!existsSync(pausedFile) && Date.now() < pausedDeadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50))
+      }
+      ctx.check(existsSync(pausedFile), 'A 必须停在账本落盘前（屏障未生效，场景无法判定竞态）')
+
+      // B：并发跑另一来源。A 持目标锁期间 B 必须被挡在门外——零写入、不发布自己的 pending。
+      // 给 B 留 5 秒窗口：没有目标锁时它足够走完「计划 → 扫描 → 发布 → 写」，一旦发出写请求就是缺陷。
+      const second = ctx.cli(['sync', 'qq', 'netease', '--yes', '--json'])
+      const windowDeadline = Date.now() + 5_000
+      while (ctx.now().writeAttempts === 0 && Date.now() < windowDeadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      }
+      ctx.eq(ctx.now().writeAttempts, 0, `A 持目标锁期间，B 不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+      ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `A 持目标锁期间不得有写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+
+      // 放行 A，两个方向各自跑完。
+      writeFileSync(goFile, '')
+      const [a, b] = await Promise.all([first, second])
+
+      ctx.eq(ctx.now().writeAttempts, 1, `两个来源合计只能发出 1 次写入请求（实际 ${ctx.now().writeAttempts}）`)
+      ctx.eq(ctx.now().writes, 1, `目标平台只能被写入 1 次（实际 ${ctx.now().writes}）`)
+      ctx.eq(emu.state.netease.favorites.filter((track) => track.id === neteaseA).length, 1, '网易云里该曲目只能有 1 份')
+
+      // 写入的必须是 A；B 被跨源门禁拦下并说明原因，自己不留任何账本条目。
+      ctx.eq(ctx.entry(sodaA)?.state, 'pending', 'A 的账本必须停在 pending（结果未知）')
+      ctx.eq(ctx.entry(sodaA)?.attempts, 1, 'A 只登记 1 次尝试')
+      ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'unknown', 'A 的结局必须是「结果未知」')
+      ctx.eq(ctx.entry(qqA), undefined, 'B 不得为本来源留下任何账本条目')
+      ctx.eq(b.code, 0, `B 被拦截时不得中止（stderr：${b.stderr.trim()}）`)
+      const blocked = (b.json?.skipped ?? []) as Json[]
+      ctx.check(
+        blocked.some((item) => item.sourceId === qqA && String(item.reason).includes('跨来源一律拦截')),
+        `B 必须说明被跨来源拦截（实际 ${JSON.stringify(blocked)}）`,
+      )
+      ctx.check(a.code !== 0, `A 的写入结果未知时应中止并返回非 0（实际 ${a.code}）`)
+      assertNoDestructive(ctx, '跨来源并发写')
+    } finally {
+      emu.faults.writeAckEmptyObject = false
+      rmSync(pausedFile, { force: true })
+      rmSync(goFile, { force: true })
+    }
+    ctx.note('目标级锁把「跨源扫描 + 发布 pending + 写 + 结账」压成原子：两个来源并发只发 1 次写入（对齐 formal/Sync.tla 的 I6 与三条动作断言）')
+  },
+}
+// ───────────────────────── 场景：游标并发合并写 ─────────────────────────
+const watchCursorConcurrentMerge: Scenario = {
+  name: 'watch-cursor-concurrent-merge',
+  title: '两路并发更新不同方向的游标：锁内重读合并 + 0600 原子写，state/watch-cursors.json 零丢失',
+  async run(ctx) {
+    const { advanceCursor, cursorFile, cursorKey, openCursors, saveCursors } = await import('./watch-cursor.ts')
+    rmSync(cursorFile(), { force: true })
+
+    // 两路各自拿着「只有自己方向」的内存游标并发落盘：整本覆写的旧实现里，后写者会抹掉先写者的方向。
+    const sodaToNetease = cursorKey('soda', '1001', 'netease', '2001')
+    const qqToNetease = cursorKey('qq', '3001', 'netease', '2001')
+    const sodaA = idFor('soda', 'A')
+    const qqA = idFor('qq', 'A')
+    const first = openCursors()
+    advanceCursor(first, sodaToNetease, [sodaA])
+    const second = openCursors()
+    advanceCursor(second, qqToNetease, [qqA])
+    await Promise.all([saveCursors(first), saveCursors(second)])
+
+    const merged = openCursors()
+    ctx.check((merged.cursors[sodaToNetease] ?? []).includes(sodaA), `汽水→网易云游标必须保留（实际 ${JSON.stringify(merged.cursors)}）`)
+    ctx.check((merged.cursors[qqToNetease] ?? []).includes(qqA), `QQ→网易云游标必须保留（实际 ${JSON.stringify(merged.cursors)}）`)
+    ctx.eq(statSync(cursorFile()).mode & 0o777, 0o600, '游标文件权限必须是 0600')
+
+    // 同一方向再次落盘：并集去重，不回退已有游标，也不碰另一方向。
+    const again = openCursors()
+    advanceCursor(again, sodaToNetease, [sodaA, idFor('soda', 'B')])
+    await saveCursors(again)
+    const final = openCursors()
+    ctx.eq((final.cursors[sodaToNetease] ?? []).length, 2, '同方向重复游标必须去重')
+    ctx.check((final.cursors[qqToNetease] ?? []).includes(qqA), '另一方向游标不得被覆盖')
+
+    rmSync(cursorFile(), { force: true })
+    ctx.note('游标落盘改为锁内重读合并 + 0600 原子写：两路并发更新不同方向零丢失')
+  },
+}
 // ───────────────────────── 场景：网易云防缓存读（timestamp + 强制回源） ─────────────────────────
 const neteaseFreshReadCacheBust: Scenario = {
   name: 'netease-fresh-read-cache-bust',
@@ -5054,6 +5169,8 @@ const SCENARIOS: Scenario[] = [
   authPlatformAttribution,
   crossSourceUnknownNoResend,
   crossSourceResendBlocked,
+  crossSourceConcurrentWrite,
+  watchCursorConcurrentMerge,
   neteaseFreshReadCacheBust,
   neteaseLikelistStaleCrosscheck,
   neteasePlaylistFailClosed,

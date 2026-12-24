@@ -10,7 +10,7 @@
 //      下一轮必须补齐此前没同步到该目标的曲目。
 //   3) --dry-run 绝不推进、绝不落盘（预览不得污染后续正式执行）。
 import { Failure, type Platform } from './core.ts'
-import { loadJson, saveJson, statePath } from './store.ts'
+import { loadJson, saveJson, scopeOf, statePath, withScopeLock } from './store.ts'
 
 export type WatchCursors = {
   version: 1
@@ -65,10 +65,24 @@ export function openCursors(): WatchCursors {
   return parseCursors(raw)
 }
 
-/** 原子落盘（0600）。 */
-export function saveCursors(cursors: WatchCursors, now = Date.now()): void {
-  cursors.updatedAt = now
-  saveJson(cursorFile(), cursors, 0o600)
+/** 游标文件的锁作用域：所有方向的游标共用一个文件，因此共用一把锁。 */
+const CURSOR_SCOPE = scopeOf(['watch-cursors'])
+
+/**
+ * 在文件锁内对游标做一次「读—改—写」：锁内重读磁盘最新内容，与本进程内存里的游标按方向取并集后
+ * 再原子落盘（0600）。并发的两个 watch（不同方向）必须都走这里——整本覆写会让后写者丢掉先写者
+ * 刚推进的方向游标，下一轮就把那批曲目重新搜索一遍。
+ * 锁内重读遇到损坏文件一律抛 Failure（绝不猜、绝不覆盖）。
+ */
+export async function saveCursors(cursors: WatchCursors, now = Date.now()): Promise<void> {
+  await withScopeLock(CURSOR_SCOPE, async () => {
+    const current = openCursors()
+    const merged: Record<string, string[]> = { ...current.cursors }
+    for (const [key, ids] of Object.entries(cursors.cursors)) {
+      merged[key] = [...new Set([...(merged[key] ?? []), ...ids.filter((id) => id.length > 0)])]
+    }
+    saveJson(cursorFile(), { version: VERSION, updatedAt: now, cursors: merged }, 0o600)
+  })
 }
 
 /** 某方向已处理过的源曲目 ID 集合（只读视图）。 */
