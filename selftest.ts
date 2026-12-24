@@ -15,11 +15,12 @@
 //       换目标账号按（平台 + 账号）维度补齐、/like 401 明确拒写只记 rejected 且库里不留 pending 阻塞重登、
 //       并发同步在文件锁内重读合并 state/library.json（不丢记录）、
 //       写前 / 写后验号 401 保留平台归属（账本语义不变：rejected / unknown），Watch 精准标记该平台 expired、
-//       汽水扫码设备身份持久化（0600，跨二维码与跨重启复用）与 is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询。
+//       汽水扫码设备身份持久化（严格格式校验 + 0600 原子落盘，跨二维码与跨重启复用）、状态目录隔离、
+//       is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -30,6 +31,27 @@ import { Emulator, type EmuTrack, type PlatformName, type Stats } from './emulat
 type Json = any
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
+// 进程内（in-process）场景会经 store.ts 落盘（例如汽水扫码的设备身份）：状态目录必须与仓库默认 state/
+// 以及外部 MUSICPILOT_STATE 彻底隔离，绝不读写真实状态文件，也让只读副本（chmod a-w）能跑通全部场景。
+// store.ts 在首次加载时读取该环境变量，所以必须在任何 store.ts / login.ts 被动态 import 之前设置；
+// 所有子进程 spawn 都显式传各自的 MUSICPILOT_STATE，不受这里影响。
+const EXTERNAL_STATE = process.env.MUSICPILOT_STATE ?? null
+const REPO_STATE = join(ROOT, 'state')
+const IN_PROCESS_STATE = mkdtempSync(join(tmpdir(), 'musicpilot-selftest-state-'))
+process.env.MUSICPILOT_STATE = IN_PROCESS_STATE
+
+/** 记录某个状态目录下 soda-device.json 的现状（未设置 / 缺失 / 权限 + 时间戳 + 内容），用于隔离回归。 */
+function sodaDeviceSnapshot(dir: string | null): string {
+  if (!dir) return 'absent'
+  const file = join(dir, 'soda-device.json')
+  try {
+    const stat = statSync(file)
+    return JSON.stringify({ mode: stat.mode & 0o777, mtimeMs: stat.mtimeMs, size: stat.size, text: readFileSync(file, 'utf8') })
+  } catch {
+    return 'missing'
+  }
+}
+const STATE_BASELINE = { external: sodaDeviceSnapshot(EXTERNAL_STATE), repo: sodaDeviceSnapshot(REPO_STATE) }
 const PLATFORM_LIST: PlatformName[] = ['soda', 'netease', 'qq']
 
 // ───────────────────────── 测试曲目（跨平台同一录音） ─────────────────────────
@@ -1804,6 +1826,22 @@ const sodaDeviceIdentity: Scenario = {
   name: 'soda-device-identity',
   title: '汽水扫码：设备身份落盘 state/soda-device.json（0600）并跨二维码、跨重启复用；is_frontier 取自取码响应',
   async run(ctx) {
+    // 隔离基线：外部 MUSICPILOT_STATE、仓库默认 state、进程内状态目录都不能被本场景触碰。
+    const before = { external: sodaDeviceSnapshot(EXTERNAL_STATE), repo: sodaDeviceSnapshot(REPO_STATE), inProcess: sodaDeviceSnapshot(IN_PROCESS_STATE) }
+    // 落盘设备身份的严格格式（与 platforms.ts 的校验同口径）。
+    const IDENTITY_KEYS = ['device_id', 'install_id', 'ms_token', 'verify_portrait_id'] as const
+    const STRICT: Record<(typeof IDENTITY_KEYS)[number], RegExp> = {
+      device_id: /^[1-9]\d{15}$/,
+      install_id: /^[1-9]\d{14}$/,
+      ms_token: /^[0-9a-f]{88}==$/,
+      verify_portrait_id: /^[1-9]\d{7}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{10}\.login$/,
+    }
+    const canonical = (value: Json): string => JSON.stringify(IDENTITY_KEYS.map((key) => [key, (value ?? {})[key] ?? null]))
+    const assertStrict = (label: string, identity: Json): void => {
+      for (const key of IDENTITY_KEYS) {
+        ctx.check(STRICT[key].test(String(identity?.[key] ?? '')), `${label}：${key} 必须符合严格格式（实际：${String(identity?.[key])}）`)
+      }
+    }
     const headerText = (value: string | string[] | undefined): string | null => (typeof value === 'string' ? value : null)
     const creates: Array<{ deviceId: string | null; installId: string | null; msToken: string | null; portrait: string | null; ua: string | null }> = []
     const checks: Array<{ isFrontier: string | null; token: string | null }> = []
@@ -1903,9 +1941,9 @@ const sodaDeviceIdentity: Scenario = {
     await new Promise<void>((resolve) => server.close(() => resolve()))
 
     ctx.check(first !== null && second !== null, '两次探测都应拿到 JSON 结果')
-    // 生成的设备身份格式。
-    ctx.check(/^\d{16}$/.test(String(first?.first?.device_id ?? '')), `device_id 应为 16 位数字（实际：${String(first?.first?.device_id)}）`)
-    ctx.check(/^\d{15}$/.test(String(first?.first?.install_id ?? '')), `install_id 应为 15 位数字（实际：${String(first?.first?.install_id)}）`)
+    // 生成的设备身份格式（严格：位数、首位非 0、小写 hex + `==`、带 .login 后缀）。
+    assertStrict('首次运行', first?.first)
+    assertStrict('重启后运行', second?.first)
     // 同一进程内连续两次取码：设备身份复用，token 各自不同。
     ctx.eq(first?.second?.device_id, first?.first?.device_id, '同一进程内连续两次取码必须复用同一 device_id')
     ctx.eq(first?.second?.install_id, first?.first?.install_id, '同一进程内连续两次取码必须复用同一 install_id')
@@ -1947,6 +1985,201 @@ const sodaDeviceIdentity: Scenario = {
     ctx.eq(checks[1]?.token, 'soda-device-token-2', '轮询必须带本轮取码的 token')
     ctx.eq(JSON.stringify(first?.polls), JSON.stringify(['waiting', 'waiting']), '两次轮询都应保持等待')
     ctx.note(`device_id ${String(first?.first?.device_id)} 跨 4 次取码、2 个进程保持一致；is_frontier 按取码响应透传`)
+
+    // ── 回归：落盘字段严格校验（不合格一律安全重建并原子落盘） ──
+    const VALID = {
+      device_id: '1234567890123456',
+      install_id: '123456789012345',
+      ms_token: `${'a'.repeat(88)}==`,
+      verify_portrait_id: '12345678-1234-1234-1234-12345678901.login',
+    }
+    const variants: Array<{ label: string; text: string }> = [
+      { label: 'ms_token 被截断到 16 位', text: JSON.stringify({ ...VALID, ms_token: 'a'.repeat(16) }) },
+      { label: 'verify_portrait_id 是 20 个连字符加 .login', text: JSON.stringify({ ...VALID, verify_portrait_id: `${'-'.repeat(20)}.login` }) },
+      { label: 'device_id 只有 15 位', text: JSON.stringify({ ...VALID, device_id: '123456789012345' }) },
+      { label: 'device_id 前导为 0', text: JSON.stringify({ ...VALID, device_id: '0123456789012345' }) },
+      { label: 'install_id 有 16 位', text: JSON.stringify({ ...VALID, install_id: '1234567890123456' }) },
+      { label: '缺少 verify_portrait_id', text: JSON.stringify({ device_id: VALID.device_id, install_id: VALID.install_id, ms_token: VALID.ms_token }) },
+      { label: 'ms_token 是大写十六进制', text: JSON.stringify({ ...VALID, ms_token: `${'A'.repeat(88)}==` }) },
+      { label: 'device_id 是数字而非字符串', text: JSON.stringify({ ...VALID, device_id: 1234567890123456 }) },
+      { label: '落盘的是数组', text: JSON.stringify([VALID]) },
+      { label: '落盘 JSON 已损坏', text: '{"device_id": "1234567890123456", ' },
+    ]
+    // 独立仿真器：只服务于下面的单次探测，不污染上面已断言的 creates / checks。
+    const singleCreates: string[] = []
+    const server2 = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const isCreate = url.pathname === '/passport/web/get_qrcode/'
+      const isCheck = url.pathname === '/passport/web/check_qrconnect/'
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk as Buffer)))
+      req.on('end', () => {
+        if (isCreate) singleCreates.push(url.searchParams.get('device_id') ?? '')
+        const body = isCreate
+          ? {
+              message: 'success',
+              data: {
+                token: `soda-single-token-${String(singleCreates.length)}`,
+                error_code: 0,
+                expire_time: 0,
+                qrcode_index_url: 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next',
+                is_frontier: false,
+              },
+            }
+          : isCheck
+            ? { message: 'success', data: { status: '1', error_code: 0 } }
+            : { message: 'not_found' }
+        const text = JSON.stringify(body)
+        res.writeHead(isCreate || isCheck ? 200 : 404, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(Buffer.byteLength(text)),
+        })
+        res.end(text)
+      })
+    })
+    await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', () => resolve()))
+    const base2 = `http://127.0.0.1:${String((server2.address() as { port: number }).port)}`
+    const singleProbe = join(ctx.dir, 'soda-device-single-probe.mjs')
+    writeFileSync(
+      singleProbe,
+      [
+        `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base2)}`,
+        `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base2)}`,
+        `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
+        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+        `const { existsSync } = await import('node:fs')`,
+        `const handle = await startQr('soda')`,
+        `const poll = await pollQr(handle)`,
+        `const session = handle.soda.session`,
+        `const file = sodaDeviceFile()`,
+        `console.log(JSON.stringify({`,
+        `  identity: { device_id: session.device_id, install_id: session.install_id, ms_token: session.ms_token, verify_portrait_id: session.verify_portrait_id },`,
+        `  token: session.token,`,
+        `  poll: poll.status,`,
+        `  file,`,
+        `  mode: fileMode(file),`,
+        `  saved: loadJson(file),`,
+        `  tmp: existsSync(\`\${file}.tmp\`),`,
+        `}))`,
+      ].join('\n'),
+    )
+    const runSingle = async (label: string, stateDir: string): Promise<Json> => {
+      const child = spawn(process.execPath, [singleProbe], {
+        cwd: ROOT,
+        env: { ...process.env, MUSICPILOT_STATE: stateDir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      let err = ''
+      child.stdout.on('data', (chunk) => {
+        out += String(chunk)
+      })
+      child.stderr.on('data', (chunk) => {
+        err += String(chunk)
+      })
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000)
+      const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+      clearTimeout(timer)
+      ctx.eq(code, 0, `${label}：探测子进程应正常退出（stderr：${err.trim()}）`)
+      try {
+        return JSON.parse(out.trim().split('\n').pop() ?? '')
+      } catch {
+        ctx.check(false, `${label}：子进程应输出 JSON（stdout：${out.trim()} / stderr：${err.trim()}）`)
+        return null
+      }
+    }
+
+    for (const [index, variant] of variants.entries()) {
+      const label = `非法落盘（${variant.label}）`
+      const stateDir = join(ctx.dir, `soda-invalid-${String(index + 1)}`)
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(join(stateDir, 'soda-device.json'), variant.text)
+      const result = await runSingle(label, stateDir)
+      ctx.check(result !== null, `${label}：应拿到探测结果`)
+      assertStrict(label, result?.identity)
+      ctx.eq(result?.file, join(stateDir, 'soda-device.json'), `${label}：设备身份必须落在该状态目录的 soda-device.json`)
+      ctx.eq(result?.mode, 0o600, `${label}：重建后的设备身份文件权限必须为 0600`)
+      ctx.eq(statSync(join(stateDir, 'soda-device.json')).mode & 0o777, 0o600, `${label}：从文件系统复核权限必须为 0600`)
+      ctx.eq(result?.tmp, false, `${label}：不得遗留 .tmp 临时文件`)
+      ctx.eq(canonical(result?.saved), canonical(result?.identity), `${label}：落盘内容必须与实际使用的身份一致`)
+      ctx.eq(
+        JSON.stringify(Object.keys((result?.saved ?? {}) as Json).sort()),
+        JSON.stringify([...IDENTITY_KEYS].sort()),
+        `${label}：落盘只应包含四个身份字段`,
+      )
+      // 非法值一个都不许原样复用。
+      let parsed: Json = null
+      try {
+        parsed = JSON.parse(variant.text)
+      } catch {
+        parsed = null
+      }
+      const bad = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Json) : null
+      if (bad) {
+        for (const key of IDENTITY_KEYS) {
+          if (bad[key] === undefined) continue
+          ctx.check(String(result?.identity?.[key]) !== String(bad[key]), `${label}：非法 ${key} 不得被原样复用`)
+        }
+      }
+      ctx.eq(result?.poll, 'waiting', `${label}：探测轮询应保持等待`)
+    }
+
+    // ── 回归：原子写权限严格 0600（预建 0644 的 .tmp 或 0644 的正式文件都不得留下 0644） ──
+    const staleDir = join(ctx.dir, 'soda-stale-tmp')
+    mkdirSync(staleDir, { recursive: true })
+    const staleTmp = join(staleDir, 'soda-device.json.tmp')
+    writeFileSync(staleTmp, `${JSON.stringify(VALID, null, 2)}\n`)
+    chmodSync(staleTmp, 0o644)
+    const stale = await runSingle('预建 0644 的 .tmp', staleDir)
+    ctx.check(stale !== null, '预建 0644 的 .tmp：应拿到探测结果')
+    ctx.eq(stale?.mode, 0o600, '预建 0644 的 .tmp 时，正式文件权限必须严格为 0600')
+    ctx.eq(statSync(join(staleDir, 'soda-device.json')).mode & 0o777, 0o600, '预建 0644 的 .tmp：从文件系统复核权限必须为 0600')
+    ctx.eq(stale?.tmp, false, '预建的 .tmp 应被 rename 消费，不得遗留')
+    ctx.eq(existsSync(staleTmp), false, '预建的 .tmp 文件不应继续存在')
+    assertStrict('预建 0644 的 .tmp', stale?.identity)
+    ctx.check(stale?.identity?.device_id !== VALID.device_id, '预建的 .tmp 内容不得被当作已落盘身份复用')
+
+    const looseDir = join(ctx.dir, 'soda-loose-mode')
+    mkdirSync(looseDir, { recursive: true })
+    const looseFile = join(looseDir, 'soda-device.json')
+    writeFileSync(looseFile, `${JSON.stringify(VALID, null, 2)}\n`)
+    chmodSync(looseFile, 0o644)
+    const loose = await runSingle('合法内容但权限 0644', looseDir)
+    ctx.check(loose !== null, '合法内容但权限 0644：应拿到探测结果')
+    ctx.eq(loose?.identity?.device_id, VALID.device_id, '内容合法的设备身份应被复用（只修权限，不重建）')
+    ctx.eq(loose?.mode, 0o600, '权限宽松的设备身份文件必须被收紧为 0600')
+    ctx.eq(statSync(looseFile).mode & 0o777, 0o600, '权限宽松：从文件系统复核权限必须为 0600')
+
+    await new Promise<void>((resolve) => server2.close(() => resolve()))
+
+    // ── 回归：状态目录隔离（外部 / 仓库默认 / 进程内状态目录都不被本场景改写） ──
+    const after = { external: sodaDeviceSnapshot(EXTERNAL_STATE), repo: sodaDeviceSnapshot(REPO_STATE), inProcess: sodaDeviceSnapshot(IN_PROCESS_STATE) }
+    ctx.check(IN_PROCESS_STATE.startsWith(tmpdir()), `进程内状态目录必须位于系统临时目录（实际：${IN_PROCESS_STATE}）`)
+    ctx.check(IN_PROCESS_STATE !== REPO_STATE && IN_PROCESS_STATE !== EXTERNAL_STATE, '进程内状态目录必须与仓库默认 state 及外部 MUSICPILOT_STATE 都不同')
+    ctx.eq(after.external, before.external, '本场景不得改写外部 MUSICPILOT_STATE 下的 soda-device.json')
+    ctx.eq(after.repo, before.repo, '本场景不得改写仓库默认 state 下的 soda-device.json')
+    ctx.eq(after.inProcess, before.inProcess, '本场景的探测子进程不得改写进程内状态目录')
+
+    // ── 回归（单元级）：生成器产出必须 100% 通过严格校验，非法样本必须全被拒 ──
+    const { isSodaDeviceIdentity, newSodaDeviceIdentity } = await import('./platforms.ts')
+    let accepted = 0
+    for (let i = 0; i < 200; i += 1) {
+      if (isSodaDeviceIdentity(newSodaDeviceIdentity())) accepted += 1
+    }
+    ctx.eq(accepted, 200, '新生成的设备身份必须 200/200 通过严格校验')
+    ctx.check(isSodaDeviceIdentity(VALID), '手工构造的合法身份应通过严格校验')
+    for (const variant of variants) {
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(variant.text)
+      } catch {
+        parsed = null
+      }
+      ctx.check(!isSodaDeviceIdentity(parsed), `严格校验必须拒绝：${variant.label}`)
+    }
+    ctx.check(!isSodaDeviceIdentity(null) && !isSodaDeviceIdentity('x') && !isSodaDeviceIdentity(42), '非对象必须被拒绝')
+    ctx.note('落盘字段严格校验、原子写严格 0600、状态目录隔离均已回归')
   },
 }
 
@@ -4382,6 +4615,16 @@ async function main(): Promise<void> {
 
   await emu.close()
 
+  // ── 状态目录隔离闸门：整轮自测（含所有进程内场景）都不得读写真实状态目录 ──
+  const leaked: string[] = []
+  if (sodaDeviceSnapshot(EXTERNAL_STATE) !== STATE_BASELINE.external) {
+    leaked.push(`外部 MUSICPILOT_STATE（${EXTERNAL_STATE ?? '未设置'}）下的 soda-device.json 被改写`)
+  }
+  if (sodaDeviceSnapshot(REPO_STATE) !== STATE_BASELINE.repo) {
+    leaked.push(`仓库默认 state（${REPO_STATE}）下的 soda-device.json 被改写`)
+  }
+  const isolationOk = leaked.length === 0
+
   const passed = results.filter((item) => item.ok).length
   process.stdout.write('\n==== Music Pilot 0.2.3-cn.4 离线回环自测 ====\n')
   for (const item of results) {
@@ -4390,13 +4633,19 @@ async function main(): Promise<void> {
     for (const failure of item.failures) process.stdout.write(`      ✗ ${failure}\n`)
   }
   process.stdout.write(`\n结果：${passed}/${results.length} 个场景通过，共 ${results.reduce((sum, item) => sum + item.checks, 0)} 项断言\n`)
+  process.stdout.write('\n==== 状态目录隔离闸门 ====\n')
+  process.stdout.write(`${isolationOk ? 'PASS' : 'FAIL'}  外部 MUSICPILOT_STATE 与仓库默认 state 下的 soda-device.json 整轮未被改写\n`)
+  for (const item of leaked) process.stdout.write(`      ✗ ${item}\n`)
 
   const reportFile = process.env.MUSICPILOT_SELFTEST_REPORT
   if (reportFile) {
-    writeFileSync(reportFile, JSON.stringify({ version: '0.2.3-cn.4', base: 'loopback', passed, total: results.length, results }, null, 2))
+    writeFileSync(
+      reportFile,
+      JSON.stringify({ version: '0.2.3-cn.4', base: 'loopback', passed, total: results.length, isolation: { ok: isolationOk, failures: leaked }, results }, null, 2),
+    )
     process.stdout.write(`自测报告：${reportFile}\n`)
   }
-  process.exit(passed === results.length ? 0 : 1)
+  process.exit(passed === results.length && isolationOk ? 0 : 1)
 }
 
 await main()

@@ -1,5 +1,5 @@
 // 本地状态目录：会话、汽水选单确认、账本、同步锁。全部原子写入，权限 0600。
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Failure, sha256 } from './core.ts'
@@ -27,6 +27,9 @@ export function saveJson(file: string, value: unknown, mode = 0o600): void {
   } finally {
     closeSync(handle)
   }
+  // 临时文件若已存在（上次崩溃残留，或被别处以更宽的权限预建），openSync 的 mode 不会生效，
+  // rename 会原样继承旧权限；显式 chmod 保证最终文件严格是 mode（状态文件一律 0600）。
+  chmodSync(temp, mode)
   renameSync(temp, file)
 }
 

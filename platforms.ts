@@ -327,19 +327,29 @@ export function newSodaDeviceIdentity(): SodaDeviceIdentity {
   }
 }
 
-/** 校验落盘的设备身份：任何一项缺失或格式不对都视为无效，宁可重新生成也不把半截身份发给上游。 */
+/**
+ * 落盘设备身份的严格格式：必须与 `newSodaDeviceIdentity()` 的产出形状逐字符一致。
+ * 宁可整份重建，也绝不把截断（例如只剩 16 位的 ms_token）或畸形（例如 20 个连字符加 `.login`）
+ * 的值原样复用、发给上游。
+ */
+const SODA_DEVICE_ID = /^[1-9]\d{15}$/
+const SODA_INSTALL_ID = /^[1-9]\d{14}$/
+const SODA_MS_TOKEN = /^[0-9a-f]{88}==$/
+const SODA_VERIFY_PORTRAIT_ID = /^[1-9]\d{7}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{10}\.login$/
+
+/** 校验落盘的设备身份：任何一项缺失、类型不对或格式/长度不符都视为无效，宁可重新生成也不把半截身份发给上游。 */
 export function isSodaDeviceIdentity(value: unknown): value is SodaDeviceIdentity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
   return (
     typeof item.device_id === 'string' &&
-    /^\d{16}$/.test(item.device_id) &&
+    SODA_DEVICE_ID.test(item.device_id) &&
     typeof item.install_id === 'string' &&
-    /^\d{15}$/.test(item.install_id) &&
+    SODA_INSTALL_ID.test(item.install_id) &&
     typeof item.ms_token === 'string' &&
-    /^[\w=-]{16,128}$/.test(item.ms_token) &&
+    SODA_MS_TOKEN.test(item.ms_token) &&
     typeof item.verify_portrait_id === 'string' &&
-    /^[\d-]{20,64}\.login$/.test(item.verify_portrait_id)
+    SODA_VERIFY_PORTRAIT_ID.test(item.verify_portrait_id)
   )
 }
 
