@@ -33,7 +33,7 @@ NETEASE_BASE="${MUSICPILOT_NETEASE_BASE:-http://127.0.0.1:3000}"
 QQ_BASE="${MUSICPILOT_QQ_BASE:-http://127.0.0.1:3300}"
 CONSOLE_BASE="${MUSICPILOT_CONSOLE_BASE:-http://127.0.0.1:8730}"
 
-[ -f "$REPO/cli.ts" ] || { echo "不可驱动：$REPO 下找不到 src/cli.ts（脚本定位到的仓库根不对）" >&2; exit 1; }
+[ -f "$REPO/src/cli.ts" ] || { echo "不可驱动：$REPO 下找不到 src/cli.ts（脚本定位到的仓库根不对）" >&2; exit 1; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
