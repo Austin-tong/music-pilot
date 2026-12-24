@@ -53,7 +53,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 - Node.js **≥ 22.18**（原生 TypeScript 类型擦除；已在 v24.24.0 验证）。
 - **零运行时依赖**。`node_modules/` 只用于类型检查（`npm ci` 可重建，缺失时 `verify.sh` 会跳过类型检查）。
 
-## 3. 单模型配置说明
+## 3. 本地状态与环境变量
 
 本版本只有**一套本地状态模型**，全部落在状态目录 `MUSICPILOT_STATE`（默认 `<本目录>/state`；目录 `0700`、文件 `0600`）：
 
@@ -63,6 +63,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `selections/soda.json` | 汽水「我喜欢」来源的人工确认结果与身份指纹 | 账号 |
 | `ledgers/<scope>.json` | 写入账本：`pending` / `confirmed` / `suppressed`、目标凭据、`attempts`、结局 `lastOutcome` | 源平台+源账号+目标平台+目标账号+选单 |
 | `locks/<scope>.lock` | 同一作用域同步互斥锁（`O_EXCL` 原子创建，进程内队列 + 文件锁） | 同账本作用域 |
+| `llm.json` | 已保存的大模型 Provider、API Key、启用状态和当前生效项 | CLI 与本地控制台共享 |
 
 `scope = sha256(JSON.stringify([源平台, 源账号, 源选单, 目标平台, 目标账号, 'system']))` 前 32 位（`store.ts:scopeOf`）。
 账号、平台或源选单任何一项变化都会换作用域，因此切换账号后缓存、账本、pending 记录天然不跨账号复用（不变量 I5）。
@@ -83,7 +84,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `MUSICPILOT_SODA_PASSPORT_BRIDGE` | 空 | 汽水扫码改走本地桥（官方安全组件页面代发请求） |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA`、`MUSICPILOT_SODA_DURATION_UNIT` | 见 `platforms.ts` | 汽水 UA 与时长单位 |
 | `MUSICPILOT_SELFTEST_REPORT` | `<目录>/selftest-report.json` | 自测报告输出路径 |
-| `MUSICPILOT_LLM_BASE_URL` | 空 | LLM 选曲接口（OpenAI-compatible Chat Completions，如 `https://api.openai.com/v1`）；未配置则多候选一律 `uncertain` 零写入 |
+| `MUSICPILOT_LLM_BASE_URL` | 空 | 环境变量连接组的 Base URL（OpenAI-compatible Chat Completions，如 `https://api.openai.com/v1`） |
 | `MUSICPILOT_LLM_API_KEY` | 空 | LLM 接口密钥 |
 | `MUSICPILOT_LLM_MODEL` | 空 | LLM 模型名 |
 | `MUSICPILOT_LLM_TIMEOUT_MS` | `20000` | 单次 LLM 请求超时 |
@@ -200,6 +201,12 @@ node cli.ts sync <源> <目标> --yes --only 123 --only 456   # 也可重复传�
 
 目标平台搜出多个同名/相近候选时，不再一律标 `uncertain` 跳过，而是把源曲目信息（歌名、艺人、专辑、时长、版本特征）与候选列表交给单模型 LLM 判断哪一版最匹配；规则对齐 NAS 部署版：**优先原专辑正式版，避开非对应的 Live / Remix / Instrumental / 翻唱 / 伴奏 / 合集**。
 
+在本地控制台的「大模型选曲配置」卡片新增 Provider，可选用自定义、MiniMax 中国站、LM Studio 本地或 OpenAI 预设。填写 Base URL、服务提供的 Model ID 和 API Key（本地服务不要求鉴权时留空），选择生效 Provider、开启选曲并保存。「测试连通性」仅发一条合成消息，可先测试再保存；测试通过不代表模型能正确选曲。
+
+保存后，使用同一状态目录的 CLI 和控制台在下一次预览或同步读取新配置，无需重启。密钥保存在本机 `llm.json`（POSIX 权限 `0600`），页面/API 只显示掩码；留空保留旧密钥。如需移除旧密钥，可删除该 Provider 后新建。远程服务建议使用 HTTPS；启用后，存疑曲目的元数据会发送给所选 Provider。
+
+也可用环境变量覆盖：以下三项作为一个连接组，任意一项被设置时，必须同时提供完整三项，否则选曲安全降级；不会把磁盘密钥和环境变量 URL 混用。请求超时与重试次数可单独覆盖任一配置来源。
+
 ```bash
 export MUSICPILOT_LLM_BASE_URL='https://api.openai.com/v1'   # OpenAI-compatible Chat Completions
 export MUSICPILOT_LLM_API_KEY='sk-...'
@@ -222,7 +229,7 @@ export MUSICPILOT_LLM_MODEL='gpt-4o-mini'
 ## 8. 离线回环自测
 
 ```bash
-bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向入口自检
+bash verify.sh          # 语法闸门 + 类型检查 + 离线回环自测 + 六向入口自检
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
@@ -290,10 +297,11 @@ bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向
 | `adapters.ts` | 三平台适配器：账号、收藏快照、搜索、写入、是否已收藏 |
 | `soda-select.ts` | 汽水「我喜欢」来源判定、疑似判据、人工确认与指纹 |
 | `ledger.ts` | 写入账本状态机（`pending`/`confirmed`/`checking`/`suppressed`） |
-| `matcher.ts` | LLM 候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
+| `llm-config.ts` | 大模型多 Provider 配置持久化、脱敏及环境变量优先级 |
+| `matcher.ts` | LLM 连通性探针及候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
 | `engine.ts` | 计划生成（只读）与单向增量同步 |
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
-| `selftest.ts` | 30 场景离线回环自测 |
+| `selftest.ts` | 离线回环自测 |
 | `verify.sh` | 一键自测脚本 |

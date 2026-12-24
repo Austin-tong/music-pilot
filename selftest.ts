@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -171,7 +171,7 @@ async function probeLock(dir: string, scope: string, timeoutMs: number): Promise
 // ───────────────────────── 子进程与 HTTP 工具 ─────────────────────────
 type Run = { code: number; stdout: string; stderr: string; json: Json }
 
-async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
+function cliEnv(dir: string, base: string, extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     MUSICPILOT_STATE: dir,
@@ -197,7 +197,11 @@ async function runCli(dir: string, base: string, args: string[], extraEnv: Recor
   ]) {
     if (!(name in extraEnv)) delete env[name]
   }
-  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  return env
+}
+
+async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
+  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env: cliEnv(dir, base, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (chunk) => {
@@ -1777,17 +1781,20 @@ const sodaRateLimitCooldown: Scenario = {
 }
 
 // ───────────────────────── 仿真 LLM（OpenAI-compatible Chat Completions，只监听 127.0.0.1） ─────────────────────────
-type LlmReply = { status?: number; content?: string; raw?: string; delayMs?: number }
+type LlmReply = { status?: number; content?: string; raw?: string; delayMs?: number; location?: string }
 type FakeLlm = {
   base: string
   calls: Json[]
+  requests: { authorization: string | undefined; path: string | undefined; method: string | undefined }[]
   setHandler: (next: (body: Json) => LlmReply | Promise<LlmReply>) => void
   close: () => Promise<void>
 }
 async function startFakeLlm(): Promise<FakeLlm> {
   const calls: Json[] = []
+  const requests: FakeLlm['requests'] = []
   let handler: (body: Json) => LlmReply | Promise<LlmReply> = () => ({ content: '{}' })
   const server = createServer((req, res) => {
+    requests.push({ authorization: req.headers.authorization, path: req.url, method: req.method })
     res.on('error', () => {})
     const chunks: Buffer[] = []
     req.on('data', (chunk) => chunks.push(chunk as Buffer))
@@ -1802,6 +1809,7 @@ async function startFakeLlm(): Promise<FakeLlm> {
         calls.push(body)
         const reply = await handler(body)
         if (reply.delayMs) await new Promise<void>((resolve) => setTimeout(resolve, reply.delayMs))
+        if (reply.location) res.setHeader('Location', reply.location)
         if (reply.raw !== undefined) {
           res.writeHead(reply.status ?? 200, { 'Content-Type': 'application/json' })
           res.end(reply.raw)
@@ -1826,6 +1834,7 @@ async function startFakeLlm(): Promise<FakeLlm> {
   return {
     base: `http://127.0.0.1:${address.port}/v1`,
     calls,
+    requests,
     setHandler: (next) => {
       handler = next
     },
@@ -1850,6 +1859,136 @@ function llmEnv(base: string, extra: Record<string, string> = {}): Record<string
 }
 function llmTrack(id: string, title: string, album: string, ms = 215_000): EmuTrack {
   return { id, title, artist: 'Labrinth', ms, album }
+}
+
+// ───────────────────────── 场景：本地控制台配置与 CLI 共享 ─────────────────────────
+const llmConsoleConfig: Scenario = {
+  name: 'llm-console-config',
+  title: '大模型控制台：多 Provider 持久化与脱敏、连通性探针、CLI 实时共享与环境变量优先',
+  async run(ctx) {
+    const llm = await startFakeLlm()
+    const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', '0'], {
+      cwd: ROOT,
+      env: cliEnv(ctx.dir, ctx.base),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const exited = once(child, 'exit')
+    let stderr = ''
+    child.stderr.on('data', (chunk) => { stderr += String(chunk) })
+    const listening = new Promise<number>((resolve) => {
+      let text = ''
+      child.stdout.on('data', (chunk) => {
+        text += String(chunk)
+        const address = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(text)
+        if (address) resolve(Number(address[1]))
+      })
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const port = await Promise.race([listening, exited.then(() => 0), new Promise<number>((resolve) => { timer = setTimeout(() => resolve(0), 8_000) })])
+      if (timer) clearTimeout(timer)
+      ctx.check(port > 0, `控制台应启动并可使用回环随机端口（stderr：${stderr.trim()}）`)
+      if (!port) return
+      const get = (path: string) => httpJson(port, { path })
+      const post = (path: string, body: unknown, headers?: Record<string, string>) => httpJson(port, { path, method: 'POST', body, ...(headers ? { headers } : {}) })
+      const configPath = '/api/llm/config'
+      const testPath = '/api/llm/test'
+      const file = join(ctx.dir, 'llm.json')
+      const key = 'sk-selftest-private-1234'
+      const page = await get('/')
+      ctx.check(page.text.includes('大模型选曲配置') && page.text.includes('type="password"'), '首页包含大模型卡片和密码输入框')
+      const empty = await get(configPath)
+      ctx.eq(empty.json?.config?.enabled, false, '默认关闭选曲')
+      ctx.eq(empty.json?.presets?.map((p: Json) => p.baseUrl).join(','), ',https://api.minimaxi.com/v1,http://127.0.0.1:1234/v1,https://api.openai.com/v1', '接口返回四种快捷预设')
+      const a = { id: 'first', name: '远端 Provider', protocol: 'openai-compatible', baseUrl: `${llm.base}/`, apiKey: key, model: 'first-model', timeoutMs: 2_000, maxRetries: 0 }
+      const b = { ...a, id: 'second', name: '本地 Provider', baseUrl: `${llm.base}/chat/completions`, apiKey: '', model: 'second-model' }
+      const input = { version: 1, enabled: true, activeId: a.id, providers: [a, b] }
+      ctx.eq((await post(configPath, input, { Origin: 'https://untrusted.example' })).status, 400, '拒绝跨站修改大模型配置')
+      ctx.eq((await post(testPath, { provider: a }, { 'Content-Type': 'text/plain' })).status, 400, '拒绝非 JSON 探针')
+      ctx.check(!existsSync(file), '拒绝的请求不落盘')
+      const saved = await post(configPath, input)
+      ctx.eq(saved.status, 200, '保存两套 Provider')
+      ctx.eq(saved.json?.config?.providers?.length, 2, '保存响应包含两套 Provider')
+      ctx.eq(saved.json?.config?.providers?.[0]?.apiKey, 'sk-***1234', 'API 只返回密钥掩码')
+      ctx.eq(saved.json?.config?.providers?.[0]?.hasKey, true, '有密钥标记')
+      ctx.eq(saved.json?.config?.providers?.[1]?.hasKey, false, '允许无密钥的本地 Provider')
+      ctx.eq(saved.json?.config?.providers?.[0]?.baseUrl, llm.base, 'Base URL 去除末尾斜线')
+      ctx.check(!saved.text.includes(key) && !(await get(configPath)).text.includes(key) && !(await get('/')).text.includes(key), '读写接口及网页都不返回明文密钥')
+      if (process.platform !== 'win32') {
+        ctx.eq(statSync(file).mode & 0o777, 0o600, '配置文件权限为 0600')
+        ctx.eq(statSync(ctx.dir).mode & 0o777, 0o700, '状态目录权限为 0700')
+      }
+      ctx.eq((await post(configPath, { ...input, activeId: 'missing' })).status, 400, '拒绝不存在的生效 Provider')
+      for (const apiKey of ['', saved.json?.config?.providers?.[0]?.apiKey]) {
+        ctx.eq((await post(configPath, { ...input, providers: [{ ...a, apiKey }, b] })).status, 200, '留空或回传掩码可以保存')
+        const disk = JSON.parse(readFileSync(file, 'utf8'))
+        ctx.eq(disk.providers[0].apiKey, key, '留空或回传掩码保留已存密钥')
+      }
+      ctx.check(!readdirSync(ctx.dir).some((name) => /^llm\.json\..+\.tmp$/.test(name)), '成功写入不留下临时文件')
+
+      llm.setHandler(() => ({ content: key })) // 恶意或误配的模型可能直接回显密钥。
+      const beforeProbe = readFileSync(file, 'utf8')
+      const probe = await post(testPath, { provider: { ...a, apiKey: '', model: 'unsaved-probe-model' } })
+      ctx.check(probe.status === 200 && probe.json?.ok === true && !probe.text.includes(key), '探针成功但不回显上游文本')
+      ctx.eq(llm.requests.at(-1)?.authorization, `Bearer ${key}`, '未修改密钥的探针复用原密钥')
+      ctx.eq(llm.requests.at(-1)?.path, '/v1/chat/completions', '探针访问 Chat Completions')
+      ctx.eq(llm.calls.at(-1)?.model, 'unsaved-probe-model', '探针使用草稿模型，不依赖保存')
+      ctx.eq(llm.calls.at(-1)?.messages?.length, 1, '探针只有一条合成消息，不发送曲目信息')
+      ctx.eq(readFileSync(file, 'utf8'), beforeProbe, '探针不会保存草稿')
+      llm.setHandler(() => ({ status: 401, raw: key }))
+      const denied = await post(testPath, {})
+      ctx.check(denied.status === 502 && denied.json?.error.includes('401') && !denied.text.includes(key), '探针只用安全文案报告 HTTP 401')
+      llm.setHandler(() => ({ raw: key }))
+      const invalid = await post(testPath, {})
+      ctx.check(invalid.status === 502 && invalid.json?.error.includes('JSON') && !invalid.text.includes(key), '探针拒绝非法响应且不回显')
+      llm.setHandler(() => ({ status: 307, location: `${llm.base}/redirected` }))
+      const requestCount = llm.requests.length
+      const redirect = await post(testPath, {})
+      ctx.check(redirect.status === 502 && redirect.json?.error.includes('重定向'), '探针拒绝重定向')
+      ctx.eq(llm.requests.length, requestCount + 1, '不把携带凭证的探针转发至重定向目标')
+      llm.setHandler(() => ({ delayMs: 150, content: 'OK' }))
+      const timeout = await post(testPath, { provider: { ...b, timeoutMs: 30 } })
+      ctx.check(timeout.status === 502 && timeout.json?.error.includes('超时'), '探针给出不泄密的超时提示')
+
+      seedAccounts(ctx.emu)
+      ctx.sessions()
+      ctx.emu.state.soda.favorites = [llmTrack('1101', 'Jealous', '原专辑')]
+      ctx.emu.state.netease.catalog = [llmTrack('2201', 'Jealous', '原专辑'), llmTrack('2202', 'Jealous', '合集')]
+      ctx.emu.faults.searchIgnoreQuery = true
+      llm.setHandler(() => ({ content: verdictContent('2201', `echo ${key}`) }))
+      const args = ['preview', 'soda', 'netease', '--json']
+      const cli = await ctx.cli(args)
+      ctx.eq(cli.json?.counts?.ready, 1, 'CLI 使用控制台保存的 Provider 选曲成功')
+      ctx.check(!cli.stdout.includes(key), '选曲输出不回显模型复述的 API Key')
+      ctx.eq(llm.calls.at(-1)?.model, 'first-model', 'CLI 命中首个生效 Provider')
+      ctx.eq((await post(configPath, { ...input, activeId: b.id, providers: [{ ...a, apiKey: '' }, b] })).status, 200, '在同一控制台进程中切换生效项')
+      const web = await post('/api/preview', { from: 'soda', to: 'netease' })
+      ctx.eq(web.json?.plan?.counts?.ready, 1, '运行中的控制台无需重启就使用新配置')
+      ctx.eq(llm.calls.at(-1)?.model, 'second-model', '网页预览命中新 Provider')
+      ctx.eq(llm.requests.at(-1)?.authorization, undefined, '无密钥 Provider 不发送 Authorization')
+      ctx.eq((await ctx.cli(args)).json?.counts?.ready, 1, 'CLI 也使用切换后的配置')
+      ctx.eq(llm.calls.at(-1)?.model, 'second-model', 'CLI 命中新 Provider')
+      ctx.eq((await ctx.cli(args, llmEnv(llm.base, { MUSICPILOT_LLM_MODEL: 'env-model' }))).json?.counts?.ready, 1, '环境变量优先于保存在磁盘的 Provider')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '环境变量指定模型')
+      const count = llm.calls.length
+      ctx.eq((await ctx.cli(args, { MUSICPILOT_LLM_BASE_URL: llm.base })).json?.counts?.uncertain, 1, '环境变量连接组不完整时降级，不混用配置')
+      ctx.eq(llm.calls.length, count, '不把已存配置混发到不完整的环境变量连接组')
+      ctx.eq((await post(configPath, { ...input, enabled: false, activeId: null, providers: [b] })).status, 200, '删除 Provider 并停用')
+      ctx.eq((await get(configPath)).json?.config?.providers?.map((p: Json) => p.id).join(','), b.id, '删除后只剩第二套 Provider')
+      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '停用后 CLI 自动回到存疑')
+      ctx.eq(llm.calls.length, count, '停用后不调用模型')
+      ctx.eq(ctx.stats().writes, 0, '所有配置、探针和预览均不写收藏')
+      writeFileSync(file, `{broken ${key}`)
+      const corrupt = await get(configPath)
+      ctx.check(corrupt.status === 400 && !corrupt.text.includes(key), '损坏配置报告错误但不回显文件内容')
+      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '损坏配置不会中断 CLI 预览')
+    } finally {
+      if (timer) clearTimeout(timer)
+      child.kill('SIGTERM')
+      await exited
+      await llm.close()
+    }
+  },
 }
 
 // ───────────────────────── 场景：LLM 多候选选曲与安全降级 ─────────────────────────
@@ -2539,6 +2678,7 @@ const SCENARIOS: Scenario[] = [
   neteaseUnikeyHyphen,
   sodaRateLimitCooldown,
   llmMatcher,
+  llmConsoleConfig,
   checkingLifecycle,
   onlyFlag,
   searchThrottle,
