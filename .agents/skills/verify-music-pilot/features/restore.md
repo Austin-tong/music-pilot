@@ -4,6 +4,7 @@
 
 ## Sub-features
 
+- **待删清单生成（`bin/restore-targets.mjs`）**：只取各 report 里**实际写入**的 `report.written`（源曲目 ID），经**同一个 report** 的 `plan.items` 按 `source.id` 映射到 `item.target?.id ?? item.ref?.id`；`present` / `done` / `uncertain` / `blocked` / `unmatched` / `unresolved` / `suppressed` / `checking` 一律不进待删名单（它们是用户原有基线或本轮零写入）。严格按 `plan.to` 分流成 `89-restore-qq.txt`（仅 `plan.to === 'qq'`）与 `89-restore-netease.txt`（仅 `plan.to === 'netease'`），再用 `01-baseline-qq-ids.txt` / `01-baseline-netease-ids.txt` 做最后一道基线护栏（命中即排除）。同时兼容 sync-run JSON（顶层就是 report，或 `{ok, report}`）与 watch JSON（`rounds[].directions[]` 里的 `report` / `plan`）。任何无法映射、状态矛盾、跨平台串台、基线文件缺失都**非零退出并删掉旧清单**（fail-closed），此时一步删除都不能做。
 - **平台侧复原（QQ）**：`POST /api/qq/song/like {accountId, accountToken, like:false, track:{source:'qq', id}}`；回读 `POST /api/qq/song/like/check {ids:[id]}` 与 `GET /api/qq/playlist/tracks?id=qq-liked:201`（QQ 喜欢列表 ID **固定为 `qq-liked:201`**，`adapters.ts:651`）。`accountToken` 取自 `GET /api/qq/playback/session`。源码：`adapters.ts`（QQ 写/查）。
 - **平台侧复原（网易云）**：`POST /playlist/tracks?op=del&pid=<喜欢的音乐歌单ID>&tracks=<id>`（带会话 Cookie）；回读 `/playlist/track/all?id=<pid>&limit=500&offset=<n>`，**按实际返回的 `songs.length` 递增 `offset` 分页读到空页并按曲目 ID 去重**（`adapters.ts:476-524`），严禁只读 `limit=500&offset=0` 一页。**不要用** `/like?like=false`——实测返回 200 但不删歌。
 - **网易云歌单 ID 动态发现**：`/user/playlist?uid=<uid>&limit=50&offset=<n>` 里找 `specialType === 5` 的歌单，并**校验 `userId ?? creator.userId` 等于当前 uid**（不等或缺失即中止，`adapters.ts:398-455`）；**不写死本机的 2278085550**，换账号或换环境会直接删错歌单。
@@ -23,6 +24,8 @@ Preconditions:
 
 - 本轮所有写入步骤已完成，驱动与复原的证据已落盘。
 - `$RUN_DIR/state-backup/` 存在（`bin/state-backup.sh` 产物），`$RUN_DIR/baseline.md` 记录了基线完整曲目 ID 列表与关键曲目状态（网易云按分页读到空页）。
+- `$RUN_DIR/01-baseline-qq-ids.txt` 与 `$RUN_DIR/01-baseline-netease-ids.txt` 存在（`pre-check.md` 产物）：待删清单的基线护栏直接读它们，缺一个就 fail-closed 中止。
+- 本轮的 sync / watch `--json` 产物已在 `$RUN_DIR`（名字匹配 `0*(sync|watch)*.json`），或用 `--input` 显式传给 `bin/restore-targets.mjs`。
 - 凭证按 `pre-check.md` **只读抽取**到环境变量，不写进命令历史与证据：
 
 ```bash
@@ -38,26 +41,33 @@ cred_netease_liked_pid     # -> NETEASE_LIKED_PID（/user/playlist specialType=5
 
 ```bash
 set -euo pipefail   # 复原块 fail-closed：任何一步失败立刻停手，绝不静默跳过（跑完可 `set +e`）
-# 0) 汇总本轮写入的（源→目标）目标 ID：多曲、跨方向都逐首处理
-node -e 'const fs=require("node:fs");const seen=new Set();for(const f of process.argv.slice(1)){const j=JSON.parse(fs.readFileSync(f,"utf8"));for(const it of (j.plan?.items??[])){if(it.target?.id)seen.add(it.target.id)}}process.stdout.write([...seen].join("\n")+"\n")' \
-  "$RUN_DIR"/0*-sync-run*.json > "$RUN_DIR/89-restore-targets.txt" || { echo "汇总目标 ID 失败，中止复原" >&2; exit 1; }
-# 文件为空 = 本轮没有写入任何目标 ID（正常），但仍要回读确认条数回基线
+# 0) 生成待删清单：只取「本轮实际写入」的源 ID，经同一 report 的 plan.items 映射到目标 ID，
+#    按 plan.to 分流成两份文件，并排除基线 ID。脚本 fail-closed：无法映射 / 串台 / 基线缺失都非零退出
+#    并删掉旧清单；此时**一步删除都不能做**（绝不退化成「按 plan.items 全量汇总」）。
+run 89-restore-plan.txt node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR" \
+  || { echo "生成待删清单失败（见 89-restore-plan.txt）：中止复原，绝不删除任何曲目" >&2; exit 1; }
+[ -f "$RUN_DIR/89-restore-qq.txt" ] && [ -f "$RUN_DIR/89-restore-netease.txt" ] \
+  || { echo "待删清单缺失：中止复原" >&2; exit 1; }
+# 两份文件都为空 = 本轮没有写入任何目标 ID（正常），但仍要回读确认条数回基线
+# 删除前人工核对：清单里只应有本轮真正写进去的曲目；出现任何基线曲目或不认识的 ID 就停手
+echo "== 待删 QQ（只含 plan.to=qq 且本轮实际写入的目标 ID）=="; cat "$RUN_DIR/89-restore-qq.txt"
+echo "== 待删网易云（只含 plan.to=netease 且本轮实际写入的目标 ID）=="; cat "$RUN_DIR/89-restore-netease.txt"
 
-# 1) QQ：逐首取消喜欢 + 回读（喜欢列表固定 qq-liked:201）
-while IFS= read -r id; do
+# 1) QQ：逐首取消喜欢 + 回读（喜欢列表固定 qq-liked:201）；只删 89-restore-qq.txt 里的 ID
+while IFS= read -r id || [ -n "$id" ]; do
   save_json "90-restore-qq-$id.json" curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/api/qq/song/like \
     -H 'content-type: application/json' \
     -d '{"accountId":"'"$QQ_ACCOUNT_ID"'","accountToken":"'"$QQ_ACCOUNT_TOKEN"'","like":false,"track":{"source":"qq","id":"'"$id"'"}}'
   save_json "91-restore-qq-check-$id.json" curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/api/qq/song/like/check \
     -H 'content-type: application/json' -d '{"ids":["'"$id"'"]}'
-done < "$RUN_DIR/89-restore-targets.txt"
+done < "$RUN_DIR/89-restore-qq.txt"
 save_json 91b-restore-qq-list.json curl -sS --noproxy '*' "http://127.0.0.1:3300/api/qq/playlist/tracks?id=qq-liked:201"
 
-# 2) 网易云：逐首从「喜欢的音乐」删 + 分页绕缓存回读
-while IFS= read -r id; do
+# 2) 网易云：逐首从「喜欢的音乐」删 + 分页绕缓存回读；只删 89-restore-netease.txt 里的 ID
+while IFS= read -r id || [ -n "$id" ]; do
   save_json "92-restore-netease-$id.json" curl -sS --noproxy '*' -X POST \
     "http://127.0.0.1:3000/playlist/tracks?op=del&pid=$NETEASE_LIKED_PID&tracks=$id" -H "Cookie: $NETEASE_COOKIE"
-done < "$RUN_DIR/89-restore-targets.txt"
+done < "$RUN_DIR/89-restore-netease.txt"
 netease_liked_ids > "$RUN_DIR/93-restore-netease-readback.txt"   # pre-check.md：分页读到空页 + 去重
 
 # 3) 本地状态 → 证据清单 → 清场（顺序不能换）
@@ -75,12 +85,16 @@ run 96-cleanup.txt bash .agents/skills/verify-music-pilot/bin/cleanup.sh "$RUN_D
 - **进程与证据**：`evidence.sh` 固化清单并全部校验通过；`cleanup.sh` 报告本轮 pid 已退出（按 `pids` + `pids.cmdline` 校验）、证据文件齐全；若 3000/3300/8730 仍被占用，注明那是其它工作区的服务。
 - 报告里写一行复原结论，例如「平台条数 559→559、目标已无本轮曲目、本地清单一致、证据 N 个文件完好」。
 
-证据：`89`–`97` 的输出。所有平台响应在落盘前已过 `redact`，Cookie / `accountToken` 不进证据。
+证据：`89-restore-plan.txt`（脚本输出与退出码）、`89-restore-qq.txt` / `89-restore-netease.txt`（两份待删清单）、`89-restore-targets.txt`（人读映射：目标 ID ← 源 ID ← 产物文件）、`90`–`97` 的输出。所有平台响应在落盘前已过 `redact`，Cookie / `accountToken` 不进证据。
 
 复原：本文件本身就是复原步骤，执行完即代表本轮收尾完成。
 
 ## Gotchas
 
+- **待删清单绝不能按 `plan.items[].target.id` 全量汇总**：`present` / `done` 等条目带 `target.id`，但它们是用户原有基线，全量汇总会把用户真实收藏删掉。必须只取 `report.written`（源 ID）经同一 report 的 `plan.items` 映射出的目标 ID。
+- **绝不跨平台混删**：QQ 的 mid 只能进 `89-restore-qq.txt`（`POST /api/qq/song/like {like:false}`），网易云的数字 ID 只能进 `89-restore-netease.txt`（`/playlist/tracks?op=del`）。脚本会做形态校验（网易云必须纯数字、QQ 必须是 mid）并拒绝同一 ID 同时出现在两份清单。
+- **基线护栏不可绕过**：待删 ID 命中 `01-baseline-*-ids.txt` 一律排除；基线文件缺失时脚本非零退出（退出码 3），不要为了「跑通」手工造一份空基线。
+- **watch 产物可能映射不了**：watch 的方向只带 `written` 条数（`watch.ts` 的 `DirectionOutcome`），没有 `report` / `plan` 时脚本以退出码 4 中止——这时要人工核对该方向写入了什么再手工复原，绝不猜 ID。
 - 网易云 `/like?like=false` 返回 200 但不删歌；用它「复原」会留下脏数据。
 - 网易云回读必须分页：`offset += songs.length` 读到空页（`code 200` + `songs: []`）并按 ID 去重；空页却带 `more: true`、或整页没有新曲目，都是分页异常要中止，不能当「读完了」。只读一页会把「还在库」误判成「已删」。
 - 网易云桥 2 分钟 apicache + `/likelist` 滞后：立刻回读可能看不到变化，判据用歌单 + 唯一 `timestamp`（或 `x-apicache-force-fetch: true`）。

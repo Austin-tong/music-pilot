@@ -71,7 +71,7 @@ cp "state/ledgers/$SCOPE.json" "$RUN_DIR/08-ledger-healed.json"
 - 平台侧：把目标侧状态还原到基线。**若本轮触发了「重新喜欢」而基线是「不在库」，结束时必须按基线再删一次并完整回读**：
   - QQ：`POST /api/qq/song/like {like:false}`（喜欢列表固定 ID `qq-liked:201`），再 `song/like/check` 响应里 `liked[<mid>]` 为 `false`；
   - 网易云：`POST /playlist/tracks?op=del&pid=<动态发现的歌单ID>&tracks=<id>`，再 `/playlist/track/all` 按实际返回条数递增 `offset` 读到空页回读确认；
-  - 本轮若写过不止一首或跨了方向，按 `planned` / `written` 汇总出的目标 ID 逐首删除并逐首回读。
+  - 本轮若写过不止一首或跨了方向，用 `node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR"` 生成待删清单后逐首删除并逐首回读：**只取实际 `report.written`（源 ID）经同一 report 的 `plan.items` 映射出的目标 ID，按 `plan.to` 分流（`89-restore-qq.txt` / `89-restore-netease.txt`）并排除 `01-baseline-*-ids.txt` 里的基线 ID**；绝不按 `plan.items[].target.id` 全量汇总（`present` / `done` 带 `target.id`，是用户原有基线，全量汇总会误删真实收藏）。
 - 本地：`bash .agents/skills/verify-music-pilot/bin/state-restore.sh "$RUN_DIR" --yes`，把 `state` / `misses` / `checkingSince` / `attempts` 全部还原；复核账本 sha256 与备份清单一致（脚本会校验备份来源目录并强制把目录收紧到 700、敏感文件收紧到 600）。
 
 ## Gotchas

@@ -94,7 +94,7 @@ run 01-doctor.txt bash .agents/skills/verify-music-pilot/bin/doctor.sh --require
 
 **稳定句柄**
 - 平台：`soda|netease|qq`。
-- 曲目：平台真实 ID（网易云数字 ID、QQ 的 mid 如 `003TLWoN0gQnP5`、汽水曲目 ID）。计划条目里目标 ID 读 `item.target.id`（写入引用 `item.ref.id`），**没有 `targetId` 字段**；`report.written` 是**源**曲目 ID。
+- 曲目：平台真实 ID（网易云数字 ID、QQ 的 mid 如 `003TLWoN0gQnP5`、汽水曲目 ID）。计划条目里目标 ID 读 `item.target.id`（写入引用 `item.ref.id`），**没有 `targetId` 字段**；`report.written` 是**源**曲目 ID；watch 的 `directions[].written` 是**条数**不是 ID 列表。
 - 歌单：网易云「喜欢的音乐」= `/user/playlist` 里 `specialType=5` 且 `userId ?? creator.userId` 等于当前 uid 的那一个，**动态发现，不要写死本机 ID**；QQ 喜欢列表固定 `qq-liked:201`。
 - 账本：`state/ledgers/<scope>.json`，`scope` 是 `plan.scope`（`scopeOf` 的 32 位 sha256），**不是** `<源>2<目标>.json`；汽水作源时 `scope` 还包含选单键（`system` / `playlist:<id>`），**换选单就换账本文件**。
 - 汽水选单：源侧前置护栏——`node cli.ts select soda --list` / `GET /api/soda/state` 只读；`--confirm-system`、`--playlist <ID> --confirm [--i-verified]`、`--clear` 与 `POST /api/soda/select` 会写 `state/selections/soda.json`（本地状态写入，需备份与复原）。没有有效选单时汽水作源的方向直接 `Failure` 零写入中止，绝不凭歌单名自动选（详见 `features/preview.md`）。
@@ -121,7 +121,7 @@ run 02-state-backup.txt bash .agents/skills/verify-music-pilot/bin/state-backup.
 - 本地状态备份产物：`state-backup/` + `state-manifest.txt`（只有数据行）+ `state-meta.json`（记录来源状态目录绝对路径）。
 
 **测完（强制）**
-1. 平台侧复原：按 `planned` / `written` 汇总出的目标 ID **逐首**删除（多曲、跨方向也要逐首），每步回读。QQ 用 `POST /api/qq/song/like {…, like:false}` 后 `POST /api/qq/song/like/check {ids:[mid]}` 确认 `liked[<mid>] === false`；网易云用 `POST /playlist/tracks?op=del&pid=$NETEASE_LIKED_PID&tracks=<id>`（`/like?like=false` 实测返回 200 但不删歌，不能用它复原）后分页回读确认不在库；汽水需官方客户端手动取消。
+1. 平台侧复原：先 `node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR"` 生成待删清单（**只取实际 `report.written` 经同一 report 的 `plan.items` 映射出的目标 ID，按 `plan.to` 分流成 `89-restore-qq.txt` / `89-restore-netease.txt`，并排除 `01-baseline-*-ids.txt` 里的基线 ID**；绝不按 `plan.items[].target.id` 全量汇总，那会把用户原有基线一起删掉），再把清单里的 ID **逐首**删除（多曲、跨方向也要逐首），每步回读。QQ 用 `POST /api/qq/song/like {…, like:false}` 后 `POST /api/qq/song/like/check {ids:[mid]}` 确认 `liked[<mid>] === false`；网易云用 `POST /playlist/tracks?op=del&pid=$NETEASE_LIKED_PID&tracks=<id>`（`/like?like=false` 实测返回 200 但不删歌，不能用它复原）后分页回读确认不在库；汽水需官方客户端手动取消。
 2. 本地状态复原：`run 94-state-restore.txt bash .agents/skills/verify-music-pilot/bin/state-restore.sh "$RUN_DIR" --yes`。脚本校验 `state-meta.json` 的 `stateDir` 与当前状态目录一致（防备份 A 覆盖 B）、清单只接受数据行、还原后强制目录 700 / 文件 600（不按备份里的 0644 原样恢复）。
 3. 复核：平台 ID 列表回到基线、目标已无本轮写入的曲目、账本与备份清单一致、无残留进程、证据完好。
 详细步骤与命令见 `features/restore.md`。收尾顺序固定：**驱动与复原证据全部落盘 → `bin/evidence.sh "$RUN_DIR"` 固化清单 → `bin/cleanup.sh "$RUN_DIR"` 清场**。
@@ -154,7 +154,8 @@ run 96-cleanup.txt bash .agents/skills/verify-music-pilot/bin/cleanup.sh "$RUN_D
 | `bin/state-restore.sh` | 从备份还原状态目录（保留 `state-before-restore/`），校验来源目录与清单，并强制收紧权限 | `bash .agents/skills/verify-music-pilot/bin/state-restore.sh "$RUN_DIR" --yes` |
 | `bin/evidence.sh` | 生成证据清单；`--check` 校验证据仍存在、非空、未被改动 | `bash .agents/skills/verify-music-pilot/bin/evidence.sh "$RUN_DIR" [--check]` |
 | `bin/cleanup.sh` | 停本轮进程（pid + cmdline 双校验）+ 校验证据完好 + 报告端口占用 | `bash .agents/skills/verify-music-pilot/bin/cleanup.sh "$RUN_DIR"` |
-五个脚本都只用 `bash` + `node` + `curl`，不安装依赖，不改仓库文件（备份/还原只碰 `$MUSICPILOT_STATE`）。它们一律 **fail-closed**：`find` / `cp` / `sha256sum` / `node` 任一失败立即非零退出并删掉半份产物，绝不生成 0 条清单或用退出码 0 伪装成功。本 skill 的文件不影响仓库自检 `bash verify.sh`。
+| `bin/restore-targets.mjs` | 生成平台侧复原的待删清单：只取实际 `report.written`（源 ID）经同一 report 的 `plan.items` 映射出的目标 ID，按 `plan.to` 分流成 `89-restore-qq.txt` / `89-restore-netease.txt` 并排除 `01-baseline-*-ids.txt`；任何映射不了/串台/基线缺失都非零退出并删掉旧清单 | `node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR" [--input <文件> …] [--dry-run]` |
+五个 shell 脚本都只用 `bash` + `node` + `curl`，`restore-targets.mjs` 只用 `node`（无依赖）；都不安装依赖，不改仓库文件（备份/还原只碰 `$MUSICPILOT_STATE`）。它们一律 **fail-closed**：`find` / `cp` / `sha256sum` / `node` 任一失败立即非零退出并删掉半份产物，绝不生成 0 条清单或用退出码 0 伪装成功。本 skill 的文件不影响仓库自检 `bash verify.sh`。
 
 ## 功能地图
 入口：`features/README.md`（含「易错口径速查」表）。功能文件按用户核心能力拆分，每个文件固定四个小节（`Sub-features` / `How to get to it (user POV)` / `Driving it with …` / `Gotchas`）；`features/pre-check.md` 是前置工具文档（凭证抽取、基线快照、脱敏落盘），不套四节契约。

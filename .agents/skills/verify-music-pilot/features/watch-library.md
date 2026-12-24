@@ -46,7 +46,7 @@ run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 观察点：
 
 - **`--dry-run` 零副作用**：与 dry-run 前相比，`state/ledgers/*.json`、`state/library.json`、`state/watch-cursors.json`、`state/sessions/*.json` 的 sha256 完全一致；基线不存在的 `library.json` 仍不存在；`directions[].status` 写明「若正式执行会怎样」。
-- **正式轮次结构**：`rounds[0].platforms[]`（`logged` / `paused` / `message`）、`rounds[0].directions[]`（`status` / `written` / `message`）、`rounds[0].keepalive[]`、`rounds[0].library`（`tracks` 与 `byStatus`）。注意 `written` 里是**源**曲目 ID，目标平台 ID 从 `plan.items[].target.id` 或喜欢库的 `platforms.<平台>.trackId` 读。
+- **正式轮次结构**：`rounds[0].platforms[]`（`logged` / `paused` / `message`）、`rounds[0].directions[]`（`status` / `written` / `message`）、`rounds[0].keepalive[]`、`rounds[0].library`（`tracks` 与 `byStatus`）。注意方向的 `written` 是**条数**（`watch.ts` 的 `DirectionOutcome`），不是 ID 列表；实际写入的源 ID 在该方向的 `report.written` 里（当前 CLI 的 watch JSON 不带 `report` / `plan`，只有条数），目标平台 ID 要从 `report.plan.items[].target.id` 或喜欢库的 `platforms.<平台>.trackId` 读——所以复原清单必须走 `bin/restore-targets.mjs`，映射不了时它以退出码 4 中止。
 - **幂等**：第二轮 `written` 全空、零尝试，平台条数不变。
 - **单平台隔离**：把某平台会话 Cookie 改坏后跑一轮 → 只有该平台 `paused` 并带原因，其余方向照常，退出码仍 0。
 - **目标不可用**：临时停掉目标桥 → 该方向 `aborted`/跳过且**整方向游标不推进**；恢复后下一轮补齐（不丢歌）。
@@ -58,7 +58,7 @@ run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 
 复原：
 
-- 平台侧：按 `restore.md` 把本轮 `planned` / `written` 汇总出的目标 ID 逐首删回并分页回读确认条数回基线（多曲、跨方向都要逐首）。
+- 平台侧：按 `restore.md` 用 `node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR"` 生成待删清单后逐首删回并分页回读确认条数回基线（多曲、跨方向都要逐首）。清单**只取各方向 report 里实际 `written`（源 ID）经同一 report 的 `plan.items` 映射出的目标 ID，按 `plan.to` 分流成 `89-restore-qq.txt` / `89-restore-netease.txt`，并排除 `01-baseline-qq-ids.txt` / `01-baseline-netease-ids.txt` 里的基线 ID**；`present` / `done` / `uncertain` / `blocked` 绝不进待删名单（按 `plan.items[].target.id` 全量汇总会误删用户原有收藏）。watch 方向只带 `written` 条数、没有 `report` / `plan` 时脚本以退出码 4 中止：要人工核对该方向到底写了什么再手工复原，绝不猜 ID。
 - 本地：`bash .agents/skills/verify-music-pilot/bin/state-restore.sh "$RUN_DIR" --yes`，还原账本、`library.json`、`watch-cursors.json` 与会话保活字段；若基线没有 `library.json`，复原后确认它已消失（脚本会校验备份来源目录并强制收紧权限）。
 
 ## Gotchas

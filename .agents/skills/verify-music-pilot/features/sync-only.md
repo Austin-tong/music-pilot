@@ -65,7 +65,7 @@ run 09-library.json           node cli.ts library --json
 
 复原：
 
-- 平台侧（按 `restore.md`）：把本轮 `planned` / `written` 汇总出的目标 ID **逐首**删除（多曲、跨方向时也要逐首），删除后按分页完整回读确认条数回基线；QQ 喜欢列表固定 ID `qq-liked:201`，用 `song/like {like:false}` 后 `like/check` 响应里 `liked[<mid>]` 为 `false`；网易云用 `/playlist/tracks?op=del&pid=<动态发现的歌单ID>&tracks=<id>` 后用 `/playlist/track/all`（带唯一 `timestamp`、按实际返回条数递增 `offset` 读到空页）回读确认不在库。
+- 平台侧（按 `restore.md`）：先用 `node .agents/skills/verify-music-pilot/bin/restore-targets.mjs --run-dir "$RUN_DIR"` 生成待删清单——**只取实际 `report.written`（源 ID）经同一 report 的 `plan.items` 按 `source.id` 映射出的 `item.target?.id ?? item.ref?.id`，按 `plan.to` 分流成 `89-restore-qq.txt` / `89-restore-netease.txt`，并排除 `01-baseline-qq-ids.txt` / `01-baseline-netease-ids.txt` 里的基线 ID**；`present` / `done` / `uncertain` / `blocked` 一律不进待删名单（它们是用户原有基线，按 `plan.items[].target.id` 全量汇总会误删真实收藏）。清单里的 ID **逐首**删除（多曲、跨方向时也要逐首），删除后按分页完整回读确认条数回基线；QQ 喜欢列表固定 ID `qq-liked:201`，用 `song/like {like:false}` 后 `like/check` 响应里 `liked[<mid>]` 为 `false`；网易云用 `/playlist/tracks?op=del&pid=<动态发现的歌单ID>&tracks=<id>` 后用 `/playlist/track/all`（带唯一 `timestamp`、按实际返回条数递增 `offset` 读到空页）回读确认不在库。
 - 本地：`bash .agents/skills/verify-music-pilot/bin/state-restore.sh "$RUN_DIR" --yes`，还原账本与 `library.json`（脚本会校验备份来源目录并把目录收紧到 700、敏感文件收紧到 600）。
 
 ## Gotchas
