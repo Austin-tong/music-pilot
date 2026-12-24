@@ -36,6 +36,34 @@
 
 ---
 
+## cn.5 后台监听 + 统一喜欢库 + 登录态保活（PR #5）
+
+| # | 能力 | 说明 | 落点 |
+| --- | --- | --- | --- |
+| 1 | 后台常驻多平台自动监听同步 `watch` | 每轮巡检所有已登录平台的「我喜欢」，发现新增即向其余**已登录且支持写入**的平台增量同步；完全复用 `engine.ts`（作用域锁、LLM 选曲、搜索节流、幂等账本、`checking→suppressed`、汽水无签名服务时只作只读源）；`--once` 便于 cron/systemd；SIGINT/SIGTERM 优雅退出；单平台 401/`AuthFailure` 或临时异常**只暂停并告警该平台**，绝不阻塞其余平台 | `watch.ts`（`runWatch` / `watchRound`）、`cli.ts`（`watch` 子命令）、`server.ts`（`/api/watch/status` 轻量状态） |
+| 2 | 统一本地用户喜欢库 `state/library.json` | 以用户为中心的本地音乐档案：规范键（归一化歌名+艺人+时长）、首次发现时间、来源平台、各平台映射记录（`platform`/`trackId`/`title`/`artist`/`album`/`ms`/`status`/`updatedAt`）；权限 0600 + 原子 rename 落盘；每次 `sync` / `watch` 结束后原子更新 | `library.ts`（`loadLibrary` / `updateLibrary` / `summarizeLibrary` / `runLibraryCommand`）、`cli.ts`（`library` 子命令） |
+| 3 | 三平台登录态保活与自动续期 | 网易云每 `MUSICPILOT_KEEPALIVE_INTERVAL_MS`（默认 6 小时）调桥 `/login/refresh`，有新 Cookie 则原子更新 `state/sessions/netease.json` 并记 `lastRefreshedAt`；QQ 无上游续期端点，只做只读探活 `/api/qq/login/status` 并记 `lastVerifiedAt`；汽水只做低频轻量探活；401/失效一律标「已过期需重登」，**绝不把鉴权失效当成空列表** | `keepalive.ts`（`runKeepalive` / `keepaliveDue` / `markExpired`）、`login.ts`（`sessionLastRefreshedAt` 等）、`cli.ts`（`doctor` 展示过期） |
+
+不变式边界：本 PR **未触及核心状态机**（`engine.ts` / `core.ts` / `ledger.ts` / `store.ts` 零改动），`formal/Sync.tla` 无需更新；I1–I5 全部由既有实现承担，`watch` 只做编排。
+
+回归覆盖：`selftest.ts` 由 30 个场景扩到 **34 个场景**（新增 `watch-auto-sync`、`library-ledger`、`netease-keepalive-refresh`、`platform-auth-isolation`），在 cn.5 上 **34/34 通过、1004 项断言**。
+
+### PR #5 独立复核修复（PilotQA 3 个 P1 + 1 个 P2）
+
+| # | 缺陷 | 修复方式 | 落点 |
+| --- | --- | --- | --- |
+| P1-1 | 触发条件只看「源端是否有新增」：`--dry-run` 先记「已见」导致随后正式执行零写入；某目标首轮 503 后次轮恢复时永久漏同步 | 触发改为**按有向对（src → dst）**判断：每个方向用「目标端是否已覆盖」+ 方向游标 `state/watch-cursors.json` 独立决定；方向游标**只在该方向本轮真正同步完成后**才推进；`--dry-run` **绝不推进**「已见」与方向游标（状态与请求全部只读）；本轮任何方向写入前**一次性算好各方向缺口**（避免同轮靠前方向写入让靠后方向误判已覆盖）；目标 503/临时失败只跳过该方向，下轮恢复必须补齐 | `watch.ts`（`watchRound`：游标读写、`gaps` 预计算、`dryRun` 早退）、`library.ts`（`uncoveredForTarget`） |
+| P1-2 | 单接口 401 归属不明：`/cloudsearch` 401 会连坐无关方向，`/like` 401 只报中止，均未标 expired | 平台请求抛出的鉴权失效统一带平台标识（`AuthFailure` + `platform`）；`watch` 精准定位失效平台，**只暂停并标记该平台 expired**（写会话过期状态供 `doctor` / 网页展示），其余健康方向照常完成；被拒写入不重发 | `httpc.ts`（`AuthFailure` 携带 `platform`）、`adapters.ts`、`watch.ts`、`keepalive.ts:markExpired` |
+| P1-3 | 保活先落盘后验号：账号不匹配时原 Cookie 已被覆盖、`lastRefreshedAt` 已被推进 | 严格**先在内存用新 Cookie 验号**（账号 ID 与当前会话一致），**校验通过才原子落盘**新 Cookie 并推进 `lastRefreshedAt`；校验失败/账号不匹配**绝不覆盖原 Cookie、绝不推进 `lastRefreshedAt`**，仅标记会话过期 | `keepalive.ts`（`runKeepalive` 网易云分支） |
+| P2 | 网页手动触发 sync 成功后未更新 `state/library.json`（与 CLI 不一致） | `/api/sync` 成功后与 CLI 一样原子更新 `state/library.json`（0600），响应带库摘要 | `server.ts`（`/api/sync`） |
+
+回归覆盖：`selftest.ts` 由 34 个场景扩到 **40 个场景**（新增 `watch-outage-recovery`、`watch-dry-run-no-pollution`、`watch-search-auth-isolation`、`watch-write-auth-isolation`、`keepalive-account-mismatch`、`web-sync-updates-library`；仿真器新增 `unavailablePaths`（503）与 `neteaseAccountAfterRefresh`（刷到别人账号）故障注入），**40/40 通过、1121 项断言**。
+
+并发与状态收口一轮再新增 6 个场景：`keepalive-concurrent-login-cas`、`watch-dry-run-readonly`、`watch-target-account-switch`、`watch-rejected-no-pending-block`、`library-concurrent-merge`、`auth-platform-attribution`（仿真器新增 `onRequest` 请求钩子）；与 `main` 合并后共 **48/48 通过、1345 项断言**。
+终轮再新增 3 个场景：`cross-source-unknown-no-resend`（同一目标曲目的写后未知跨来源拦截，整轮只发 1 次写入）、`watch-account-switch-no-cursor-drift`（建计划前 / 写前换号均零写入、不推进旧账号游标，切回旧账号后补齐）、`watch-search-limit-cursor`（`--search-limit` 预算截断未搜索的曲目不写入游标，调大上限后补齐）；现共 **51/51 通过、1408 项断言**。
+
+---
+
 ## 1. 一条命令启动
 
 ```bash
@@ -215,6 +243,24 @@ export MUSICPILOT_LLM_MODEL='gpt-4o-mini'
 
 严格边界：LLM 只能从**真实搜到的候选列表**里选一个（`selectedId` 必须命中候选，编造 ID 一律拒绝）；未配置 LLM、LLM 判「无合适匹配」、请求失败 / 超时 / 401 或返回非法 JSON，全部安全降级为 `uncertain` 且**零写入**。
 
+### 6.2 后台常驻监听、统一喜欢库与登录态保活
+
+```bash
+node cli.ts watch                                   # 常驻：每 300 秒巡检一轮
+node cli.ts watch --interval 600 --platforms soda,netease,qq
+node cli.ts watch --once --json                     # 跑一轮巡检后退出（自测 / cron / systemd）
+node cli.ts watch --dry-run                         # 只巡检与出计划，零写入
+node cli.ts library [--json]                        # 查看本地统一喜欢库统计与曲目
+```
+
+`watch` 每轮对**已登录且指定参与**的平台拉「我喜欢」，发现新增即向其余已登录且支持写入的平台跑增量同步（复用 `engine.ts` 全套能力与全部 I1–I5 保护）。任一平台会话失效（`AuthFailure`/401）或单平台临时异常时，**只暂停并告警该平台并提示重登，其余平台继续监听与同步**；退出码仍为 0（看 `report.platforms[].paused` 与 `alerts`）。SIGINT/SIGTERM 优雅收尾。
+
+`state/library.json`（权限 0600，原子 rename 落盘）以用户为中心记录每首曲目的规范键、首次发现时间、来源平台与各平台映射状态（`present`/`synced`/`checking`/`suppressed`/`pending`/`uncertain`），每次 `sync` 与 `watch` 结束后原子更新。
+
+保活：网易云每 `MUSICPILOT_KEEPALIVE_INTERVAL_MS`（默认 6 小时）调桥 `/login/refresh`，有新 Cookie 则原子更新会话并记 `lastRefreshedAt`；QQ 音乐上游桥**没有**续期端点，只做只读探活（`/api/qq/login/status`）并记 `lastVerifiedAt`；汽水只做低频轻量探活（防护照接口限流）。任何平台 401/失效一律标「已过期需重登」，在 `doctor`、`watch` 日志与本地网页状态中展示，**绝不把鉴权失效当成空列表**。
+
+本地网页 `node cli.ts serve --port 8730` 的状态页额外展示本地喜欢库概要与各平台会话存活 / 上次保活时间。
+
 ## 7. 状态机不变量与实现位置（供 TLA+/TLC 建模）
 
 | 不变量 | 落点 |
@@ -232,7 +278,7 @@ bash verify.sh          # 语法闸门 + 类型检查 + 离线回环自测 + 六
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**30/30 场景通过，共 868 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**51/51 场景通过，共 1408 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -264,6 +310,22 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **计划快照过期（等锁期间已恢复 `confirmed`）** | I1/I3；锁内复核后放弃抑制，不累计缺失、零写入，报告不得误报抑制 |
 | **`--only` 显式传入但无有效 ID** | 报错退出、零写入、零账本记录；绝不放宽成全量同步 |
 | **ABA 跨轮 `checkingSince` + 单次原子落盘** | I1/I3；锁内复核必须核对 `checkingSince` 与观察窗口（跨轮或窗口未过一律不累计、不抑制、零写入）；`misses+1` 与转 `suppressed` 合并为单次原子更新 + 单次落盘，磁盘绝不出现 `checking` 且 `misses >= 2` |
+| **`watch --once` 自动多向增量同步与不重复写** | 三个已登录平台一轮内 6 个方向全部同步、第二轮零写入零尝试；第三轮单平台新增只向其余平台各写一次 |
+| **`state/library.json` 原子落盘与跨平台映射** | 权限 0600、无临时文件残留、规范键与来源平台、三平台映射状态正确、重复同步不新增记录 |
+| **网易云 `/login/refresh` 会话刷新持久化** | 每轮刷新一次并写入新 Cookie + `lastRefreshedAt`；间隔未到跳过；QQ/汽水只探活不改 Cookie |
+| **单平台 401 失效不阻塞其他平台** | 网易云整站 401 → 该平台暂停并提示重登、其余平台照常双向同步、失效平台绝不落成空列表（`library` 中该平台映射为 0）、`doctor` 标过期 |
+| **目标平台首轮 503 → 只跳过该方向 → 恢复后补齐** | 503 不得提示重登、不得标 expired；涉及该平台的方向一律 `skipped` 且**不推进方向游标**；恢复后即使源端本轮零新增也必须补齐漏掉的曲目，且不重复写；补齐后零写入零请求 |
+| **`--dry-run` 不污染状态** | 预览轮零写入零请求、不创建 `state/library.json`、不推进「已见」与方向游标、如实列出各方向待同步缺口（`planned`）；随后正式执行必须真的写入；再次预览不改已落盘的库 |
+| **只有 `/cloudsearch` 401 的精准隔离** | 只标记并暂停网易云（会话 `expired` + 原因，`doctor` 可见），汽水 ↔ QQ 照常同步，网易云侧零写入，绝不连坐 |
+| **只有 `/like` 401 的精准隔离** | 同上，且被拒的写入**只发出 1 次**、不重发；其余方向照常完成 |
+| **保活账号不匹配** | 刷新后的新 Cookie 先在内存验号；账号不匹配时**原 Cookie 不变、`lastRefreshedAt` 不推进**，只标过期；其余平台不被连坐 |
+| **网页手动 sync 更新 `state/library.json`** | `POST /api/sync` 成功后原子落盘（0600），平台映射为 `synced` 且带目标曲目 ID，响应带库摘要，CLI `library` 看到同一份库；重复触发不重复记账 |
+| **保活刷新期间并发新登录（会话 CAS）** | 阻塞验号期间会话文件被换成新账号：落盘前在文件锁内重读比对，放弃旧刷新写入——新会话的 Cookie / 账号不被覆盖、`lastRefreshedAt` 不推进、不误标过期 |
+| **`watch --dry-run` 严格 100% 只读** | 不调 `/login/refresh`、不改写任何会话文件、遇到 401 也不落盘 `expired`（只在预览里提示）；随后正式执行才刷新并落盘过期标记 |
+| **换目标账号必须补齐** | `state/library.json` 按（平台 + 账号）维度判断覆盖：换到空账号后自动视为未覆盖，搜索与写入都真的发生，库记录更新为新账号 |
+| **`/like` 401 明确拒写不阻塞重登** | 记 `rejected` 且库里不在目标端留 `pending`；重登后先回读再用同一凭据补写 1 首 |
+| **并发同步合并 `state/library.json`** | 文件锁内重读合并（read-modify-write）+ 0600 原子 rename：两个并发方向各自写入的映射都保留，零丢失、零临时文件残留 |
+| **写前 / 写后验号 401 保留平台归属** | 错误携带平台标识，Watch 精准标记该平台 `expired` 且不连坐；账本语义不变（写前 `rejected` 零写入、写后 `unknown` 不重发） |
 
 ## 9. 校验、CI 与发版
 
@@ -272,11 +334,11 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 51 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（30 场景 / 868 断言 + 六向预览）。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（51 场景 / 1408 断言 + 六向预览）。
   - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
@@ -299,6 +361,9 @@ bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向
 | `llm-config.ts` | 大模型多 Provider 配置持久化、脱敏及环境变量优先级 |
 | `matcher.ts` | LLM 连通性探针及候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
 | `engine.ts` | 计划生成（只读）与单向增量同步 |
+| `watch.ts` | 后台常驻多平台监听：巡检、增量同步编排、单平台隔离、优雅退出 |
+| `library.ts` | 统一本地用户喜欢库 `state/library.json`（原子落盘、跨平台映射、统计） |
+| `keepalive.ts` | 三平台登录态保活：网易云 `/login/refresh` 续期、QQ / 汽水只读探活、过期标记 |
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |

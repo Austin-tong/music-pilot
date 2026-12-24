@@ -44,6 +44,10 @@ export type Faults = {
   unauthorized: boolean
   /** 只有这些路径返回 401。 */
   unauthorizedPaths: string[]
+  /** 只有这些路径返回 503（平台临时不可用：读列表/搜索/写入都拿不到结果，下一轮恢复）。 */
+  unavailablePaths: string[]
+  /** 网易云：/login/refresh 之后，/user/account 返回这个账号 ID（模拟刷新到了别人的 Cookie）；空串表示关闭。 */
+  neteaseAccountAfterRefresh: string
   /** 汽水：声明还有更多但不给游标（分页中断）。 */
   sodaTruncateCursor: boolean
   /** 汽水：永远返回同一个游标（游标异常）。 */
@@ -109,6 +113,8 @@ export type Stats = {
   deletes: number
   missingSignature: number
   stubMismatch: number
+  /** 网易云 /login/refresh 被调用的次数（保活自测用）。 */
+  refreshes: number
   paths: string[]
 }
 
@@ -116,6 +122,8 @@ function emptyFaults(): Faults {
   return {
     unauthorized: false,
     unauthorizedPaths: [],
+    unavailablePaths: [],
+    neteaseAccountAfterRefresh: '',
     sodaTruncateCursor: false,
     sodaRepeatCursor: false,
     sodaMissingHasMore: false,
@@ -148,7 +156,7 @@ function emptyFaults(): Faults {
 }
 
 function emptyStats(): Stats {
-  return { requests: 0, writeAttempts: 0, writes: 0, writeIds: [], unlikes: 0, deletes: 0, missingSignature: 0, stubMismatch: 0, paths: [] }
+  return { requests: 0, writeAttempts: 0, writes: 0, writeIds: [], unlikes: 0, deletes: 0, missingSignature: 0, stubMismatch: 0, refreshes: 0, paths: [] }
 }
 
 function emptyState(): PlatformState {
@@ -180,6 +188,11 @@ export class Emulator {
   readonly faults: Faults = emptyFaults()
   readonly stats: Stats = emptyStats()
   base = ''
+  /**
+   * 测试钩子：每个请求进入时调用（await），可用于在「阻塞验号期间」并发改写会话文件，
+   * 复现「保活刷新覆盖并发新登录」与「并发换号」等时序。仅供自测使用。
+   */
+  onRequest: ((info: { method: string; path: string; platform: PlatformName | null }) => void | Promise<void>) | null = null
   private server: ReturnType<typeof createServer> | null = null
   /** 游标异常注入用：服务端自己往前翻页，但对外永远返回同一个游标字符串。 */
   private sodaRepeatOffset = 0
@@ -225,7 +238,7 @@ export class Emulator {
   private platformOf(path: string): PlatformName | null {
     if (path.startsWith('/luna/')) return 'soda'
     if (path.startsWith('/api/qq/')) return 'qq'
-    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like') {
+    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like' || path === '/login/refresh') {
       return 'netease'
     }
     return null
@@ -259,6 +272,7 @@ export class Emulator {
     }
 
     const platform = this.platformOf(path)
+    if (this.onRequest) await this.onRequest({ method, path, platform })
     if (!platform) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: `未知路径 ${path}` }))
@@ -290,6 +304,12 @@ export class Emulator {
     if (unauthorized) {
       res.writeHead(401, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+    // 平台临时不可用（503）：不算鉴权失效，也不算写入尝试；调用方必须中止并在下轮补齐。
+    if (this.faults.unavailablePaths.includes(path)) {
+      res.writeHead(503, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'service unavailable' }))
       return
     }
 
@@ -517,8 +537,18 @@ export class Emulator {
   }
 
   private readNetease(path: string, url: URL, state: PlatformState): unknown {
+    if (path === '/login/refresh') {
+      // 仿真实桥 module/login_refresh.js：code=200 时把新 Cookie 拼进 body.cookie。
+      this.stats.refreshes += 1
+      const serial = this.stats.refreshes
+      return { code: 200, cookie: `MUSIC_U=emu-refresh-${serial}; __csrf=emu-refresh-${serial}` }
+    }
     if (path === '/user/account') {
-      return { code: 200, account: { id: Number(state.accountId) }, profile: { nickname: state.nickname } }
+      const accountId =
+        this.faults.neteaseAccountAfterRefresh.length > 0 && this.stats.refreshes > 0
+          ? this.faults.neteaseAccountAfterRefresh
+          : state.accountId
+      return { code: 200, account: { id: Number(accountId) }, profile: { nickname: state.nickname } }
     }
     if (path === '/likelist') {
       // 缓存延迟注入：写入已生效但列表暂时查不到该曲目（真实平台的常见现象）。

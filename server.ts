@@ -18,6 +18,8 @@ import {
   selectionLabel,
 } from './soda-select.ts'
 import { preview, previewAll, sync } from './engine.ts'
+import { librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
+import { sessionLiveness } from './keepalive.ts'
 import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './llm-config.ts'
 import { probeLlm } from './matcher.ts'
 
@@ -176,6 +178,15 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   if (method === 'GET' && path === '/api/status') {
     return send(res, 200, { ok: true, rows: await statusRows(url.searchParams.get('probe') === '1') })
   }
+  // 本地喜欢库概要 + 各平台会话存活/上次保活时间：纯本地只读，不联网、不写任何平台。
+  if (method === 'GET' && path === '/api/watch-state') {
+    const library = openLibrary()
+    return send(res, 200, {
+      ok: true,
+      library: librarySummary(library),
+      sessions: PLATFORMS.map((platform) => sessionLiveness(platform)),
+    })
+  }
   if (method === 'GET' && path === '/api/soda/state') {
     return send(res, 200, { ok: true, ...(await sodaState()) })
   }
@@ -244,12 +255,12 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     }
     if (!poll.cookie) throw new Failure('扫码已确认但未拿到会话 Cookie，请重新扫码')
     const platform = entry.handle.platform
-    const saved = saveSession(platform, poll.cookie, {
+    const saved = await saveSession(platform, poll.cookie, {
       ...(entry.handle.qq?.bridgeCookie ? { bridgeCookie: entry.handle.qq.bridgeCookie } : {}),
       ...(poll.nickname ? { nickname: poll.nickname } : {}),
     })
     const account = await adapterFor(platform, { cookie: saved.cookie, bridgeCookie: saved.bridgeCookie }).account()
-    saveSession(platform, saved.cookie, {
+    await saveSession(platform, saved.cookie, {
       ...(saved.bridgeCookie ? { bridgeCookie: saved.bridgeCookie } : {}),
       nickname: poll.nickname ?? account.name,
       accountId: account.id,
@@ -280,7 +291,10 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     const report = await sync(from, to, {
       ...(typeof body.searchLimit === 'number' ? { searchLimit: body.searchLimit } : {}),
     })
-    return send(res, 200, { ok: true, report })
+    // 与 CLI（cli.ts cmdSync）保持一致：每次同步结束都原子更新本地统一喜欢库 state/library.json，
+    // 任一平台新增喜欢 → 同步到其他平台 + 同步到本地记录。
+    const library = await updateLibraryFromReport(report)
+    return send(res, 200, { ok: true, report, library: librarySummary(library) })
   }
   send(res, 404, { ok: false, error: `未知接口：${method} ${path}` })
 }
@@ -351,6 +365,14 @@ const PAGE = `<!doctype html>
   <h2>连接状态</h2>
   <div class="row"><button id="refresh">刷新（联网核对账号）</button><span id="statusNote" class="muted"></span></div>
   <table id="statusTable"><thead><tr><th>平台</th><th>状态</th><th>账号</th><th>说明</th></tr></thead><tbody></tbody></table>
+</section>
+
+<section>
+  <h2>本地喜欢库与登录态保活</h2>
+  <div class="muted">只读展示：统一本地喜欢库（state/library.json）概要与各平台会话存活、上次保活时间。后台自动监听请用 node cli.ts watch。</div>
+  <div class="row" style="margin-top:8px"><button id="watchRefresh">刷新（只读本地状态）</button><span id="watchNote" class="muted"></span></div>
+  <div id="libraryInfo" class="muted"></div>
+  <table id="livenessTable"><thead><tr><th>平台</th><th>会话</th><th>上次保活</th><th>说明</th></tr></thead><tbody></tbody></table>
 </section>
 
 <section>
@@ -433,8 +455,8 @@ const PAGE = `<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const labels = { soda: '汽水音乐', netease: '网易云音乐', qq: 'QQ 音乐' };
-const stateText = { present: '目标已有', done: '已同步过', ready: '可新增', pending: '待确认（上次写入结果不明）', suppressed: '已抑制（不再补写）', uncertain: '存疑（不写入）', unmatched: '目标找不到', unresolved: '未搜索' };
-const stateClass = { present: 'ok', done: 'ok', ready: 'ok', pending: 'warn', suppressed: 'warn', uncertain: 'bad', unmatched: 'bad', unresolved: 'muted' };
+const stateText = { present: '目标已有', done: '已同步过', ready: '可新增', pending: '待确认（上次写入结果不明）', suppressed: '已抑制（不再补写）', uncertain: '存疑（不写入）', unmatched: '目标找不到', unresolved: '未搜索', blocked: '跨源拦截（另一来源写入结果未知）' };
+const stateClass = { present: 'ok', done: 'ok', ready: 'ok', pending: 'warn', suppressed: 'warn', uncertain: 'bad', unmatched: 'bad', unresolved: 'muted', blocked: 'warn' };
 
 async function api(path, options = {}) {
   const res = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
@@ -754,10 +776,33 @@ async function runSync() {
   }
 }
 
+async function refreshWatchState() {
+  $('watchNote').textContent = '读取中…';
+  try {
+    const data = await api('/api/watch-state');
+    const lib = data.library;
+    $('libraryInfo').textContent = '曲目 ' + lib.tracks + ' 首；多平台已铺开 ' + lib.multiPlatform + ' 首；仅单平台 ' + lib.singlePlatform + ' 首；汽水 ' + lib.byPlatform.soda + ' / 网易云 ' + lib.byPlatform.netease + ' / QQ ' + lib.byPlatform.qq + '；最近更新 ' + (lib.updatedAt ? new Date(lib.updatedAt).toLocaleString() : '尚未写入');
+    const body = $('livenessTable').querySelector('tbody');
+    body.innerHTML = '';
+    for (const row of data.sessions) {
+      const tr = document.createElement('tr');
+      const at = row.lastRefreshedAt ?? row.lastVerifiedAt;
+      const state = !row.logged ? '<span class="bad">未登录</span>' : row.expired ? '<span class="bad">已过期需重登</span>' : '<span class="ok">存活</span>';
+      tr.innerHTML = '<td>' + row.label + '</td><td>' + state + '</td><td class="state">' + (at ? new Date(at).toLocaleString() : '尚未保活') + '</td><td>' + row.note + '</td>';
+      body.appendChild(tr);
+    }
+    $('watchNote').textContent = '已读取本地状态（未联网）。';
+  } catch (error) {
+    $('watchNote').innerHTML = '<span class="bad">' + error.message + '</span>';
+  }
+}
+
 fillSelects();
 refreshStatus(false);
+refreshWatchState();
 loadLlm();
 $('refresh').onclick = () => refreshStatus(true);
+$('watchRefresh').onclick = refreshWatchState;
 for (const btn of document.querySelectorAll('[data-login]')) btn.onclick = () => startLogin(btn.dataset.login);
 $('loginDiscard').onclick = () => { $('qr').hidden = true; endLogin('已作废当前二维码，可重新选择平台生成。', false); };
 $('sodaRefresh').onclick = sodaRefresh;

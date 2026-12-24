@@ -6,7 +6,13 @@
 #       别名 pending/suppressed 门禁、丢响应后用户移出不重发、并发同步互斥、
 #       QQ/汽水残缺包络零写入、汽水探测失败不回退、写入途中换号、
 #       写请求已发出后的异常（200 {} / 写后查号 401）判结果未知、活进程锁不得被超时强删、
-#       attempts === 0 首次写入与 attempts >= 1 重发契约。
+#       attempts === 0 首次写入与 attempts >= 1 重发契约、
+#       watch --once 自动多向增量同步、统一本地喜欢库 state/library.json、
+#       网易云 /login/refresh 会话保活、单平台 401 失效不阻塞其余平台、
+#       目标平台 503 临时不可用只跳该方向且恢复后补齐（游标不推进、--dry-run 不污染）、
+#       单接口 401（/cloudsearch 或 /like）精准定位并标 expired 绝不连坐、
+#       保活先验号后落盘（账号不匹配不覆盖原 Cookie、不推进 lastRefreshedAt）、
+#       网页手动触发 sync 同样原子更新 state/library.json。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -67,6 +73,7 @@ COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
 # ── 5. 仓库自检（Git 仓库友好，不依赖任何手工冻结清单） ────────────────────────
 step "5/5 仓库自检"
 for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts llm-config.ts matcher.ts selftest.ts cli.ts \
+            library.ts keepalive.ts watch.ts \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"

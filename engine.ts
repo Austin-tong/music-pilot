@@ -6,7 +6,7 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RateLimitedFailure, RejectedFailure, UncertainFailure } from './httpc.ts'
+import { RateLimitedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
 import { adapterFor, type Account, type Adapter, type Found, type Snapshot, type WriteRef } from './adapters.ts'
 import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
@@ -28,6 +28,7 @@ import {
   canResend,
   confirm,
   countByState,
+  crossLedgerBlockers,
   decideWrite,
   describeRef,
   entryOf,
@@ -38,6 +39,7 @@ import {
   recordAttempt,
   restoreConfirmed,
   saveLedger,
+  type CrossLedgerBlocker,
   type Ledger,
 } from './ledger.ts'
 import { scopeOf, withScopeLock } from './store.ts'
@@ -66,6 +68,11 @@ export type PlanState =
   | 'unmatched'
   /** 超出本次搜索上限，本轮不做任何写入。 */
   | 'unresolved'
+  /**
+   * 另一来源的账本对同一目标曲目存在未结的 pending 记录（写入结果未知）：
+   * 跨来源一律拦截，本轮零写入，绝不重发。
+   */
+  | 'blocked'
 
 export type PlanItem = {
   state: PlanState
@@ -76,6 +83,10 @@ export type PlanItem = {
   ref?: WriteRef
   /** pending 时：持有该 pending 记录的源编号（可能是另一个源编号指向同一目标曲目）。 */
   aliasOf?: string
+  /**
+   * 本轮因搜索预算（--search-limit）截断而未搜索：未完成决策，绝不能记入「已处理」游标。
+   */
+  budgetSkipped?: boolean
   reason: string
 }
 
@@ -105,6 +116,8 @@ export type Plan = {
   /** 搜索被平台限流后退避重试的次数。 */
   searchRetries: number
   truncated: boolean
+  /** 因搜索预算截断而未搜索的源曲目 ID：未完成决策，不得推进游标，下轮继续补齐。 */
+  budgetSkipped: string[]
   /** 计划生成时刻与本轮 checking 观察窗口：锁内复核按同一时钟判断「仍是同一轮且窗口已过」。 */
   now: number
   checkingWindowMs: number
@@ -122,12 +135,25 @@ export type SyncReport = {
   /** 本轮进入或保持在 checking 观察期的条目。 */
   checking: string[]
   pending: string[]
+  /**
+   * 本轮被平台明确拒绝、确认未执行的条目（写请求未发出，或平台明确拒绝且未执行）。
+   * 这些条目虽然仍按既有账本规则记 rejected/pending（回读优先），但上层绝不能把它们在本地喜欢库里
+   * 留成目标端的 pending 覆盖记录——否则重登之后的回读与补同步会被永久阻塞。
+   */
+  rejected: string[]
+  /** 因搜索预算截断而未搜索的源曲目 ID（未完成决策，不推进游标）。 */
+  budgetSkipped: string[]
   skipped: Array<{ sourceId: string; state: PlanState; reason: string }>
   aborted: boolean
   abortReason: string
   /** 中止时还没处理到的条目数。 */
   remaining: number
   ledger: Record<string, number>
+  /**
+   * 本轮遇到鉴权失效（401/403、会话过期、账号漂移）时记录：
+   * platform 为明确失效的平台；无法定位时为 null（调用方只能暂停本方向，绝不能连坐其他平台）。
+   */
+  authFailure?: { platform: Platform | null; message: string }
 }
 
 export type PlanOptions = {
@@ -145,6 +171,13 @@ export type PlanOptions = {
   checkingWindowMs?: number
   /** 当前时间（毫秒），仅供自测注入，默认 Date.now()。 */
   now?: number
+  /**
+   * 调用方（如 Watch）本轮快照看到的源账号 ID：实际登录账号与它不一致即视为「轮内换号」，
+   * 在建计划阶段就中止（零写入、不推进旧游标）。
+   */
+  expectedSourceAccountId?: string
+  /** 调用方本轮快照看到的目标账号 ID：实际登录账号与它不一致即视为「轮内换号」，建计划阶段中止（零写入）。 */
+  expectedTargetAccountId?: string
 }
 
 const DEFAULT_SEARCH_LIMIT = 500
@@ -213,7 +246,20 @@ async function searchWithThrottle(
 }
 
 function emptyCounts(): Record<PlanState, number> {
-  return { present: 0, done: 0, ready: 0, pending: 0, suppressed: 0, checking: 0, uncertain: 0, unmatched: 0, unresolved: 0 }
+  return { present: 0, done: 0, ready: 0, pending: 0, suppressed: 0, checking: 0, uncertain: 0, unmatched: 0, unresolved: 0, blocked: 0 }
+}
+
+/**
+ * 跨来源账本命中的统一文案（计划阶段与锁内写前复核同源）。
+ * 目标维度 = 目标平台 + 目标账号 + 目标曲目 ID。
+ */
+function crossLedgerReason(targetId: string, blockers: CrossLedgerBlocker[]): string {
+  const first = blockers[0]!
+  const outcome =
+    first.outcome === 'none' ? '已登记写入但结果未确认' : first.outcome === 'unknown' ? '写入结果未知' : '被平台明确拒绝但仍未结'
+  const legacy = first.unattributed ? '（该账本缺少目标账号归属，按目标曲目保守匹配）' : ''
+  const others = blockers.length > 1 ? `等 ${blockers.length} 条未结记录` : ''
+  return `另一来源账本（作用域 ${first.scope.slice(0, 8)}…，源曲目 ${first.sourceId}）对同一目标曲目 ${targetId} 存在未结的 pending 记录（${outcome}）${others}${legacy}：结果未知，跨来源一律拦截，本轮零写入、不重发`
 }
 
 function assertSessionAccount(sessionAccountId: string | undefined, account: Account): void {
@@ -272,6 +318,20 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
 
   const sourceAccount = await source.account()
   const targetAccount = await target.account()
+  // 轮内换号：调用方（Watch）绑定的是本轮快照的账号，实际登录账号一旦不同，
+  // 必须在建计划阶段就中止——绝不写入新账号、绝不推进旧账号的游标（零写入）。
+  if (options.expectedSourceAccountId) {
+    check(
+      sourceAccount.id === options.expectedSourceAccountId,
+      `源账号在轮内已切换（本轮快照 ${options.expectedSourceAccountId} → 当前登录 ${sourceAccount.id}）：中止本方向（零写入、不推进旧游标）`,
+    )
+  }
+  if (options.expectedTargetAccountId) {
+    check(
+      targetAccount.id === options.expectedTargetAccountId,
+      `目标账号在轮内已切换（本轮快照 ${options.expectedTargetAccountId} → 当前登录 ${targetAccount.id}）：中止本方向（零写入、不推进旧游标）`,
+    )
+  }
   assertSessionAccount(sourceSession.accountId, sourceAccount)
   assertSessionAccount(targetSession.accountId, targetAccount)
 
@@ -280,7 +340,10 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   check(targetSnapshot.account.id === targetAccount.id, '目标账号在读取期间发生变化，读取中止')
 
   const scope = scopeOf([from, sourceAccount.id, sourceRead.key, to, targetAccount.id, 'system'])
-  const ledger = openLedger(scope)
+  const ledger = openLedger(scope, {
+    source: { platform: from, accountId: sourceAccount.id },
+    target: { platform: to, accountId: targetAccount.id },
+  })
   assertNoDestructiveEntry(ledger)
   const { byId, byTitle } = indexTarget(targetSnapshot)
 
@@ -303,6 +366,8 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   let searches = 0
   let searchRetries = 0
   let truncated = false
+  /** 因搜索预算截断而未搜索的源曲目：未完成决策，绝不能推进游标。 */
+  const budgetSkipped: string[] = []
 
   // --only：只处理指定的源曲目；指定了源「我喜欢」里没有的 ID 直接报错（零写入）。
   const only = options.only && options.only.length > 0 ? new Set(options.only) : null
@@ -406,6 +471,14 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
       })
       return
     }
+    // 跨来源账本门禁：别的来源（另一本账本）对同一目标曲目还有未结的 pending 记录时，
+    // 结果未知——任何来源都不得再发一次写入（否则同一目标曲目会被写两次）。
+    const cross = crossLedgerBlockers({ platform: to, accountId: targetAccount.id, id: found.ref.id }, { excludeScope: scope })
+    if (cross.length > 0) {
+      claimed.add(found.ref.id)
+      items.push({ state: 'blocked', source: track, ref: found.ref, target: found.track, reason: crossLedgerReason(found.ref.id, cross) })
+      return
+    }
     claimed.add(found.ref.id)
     items.push({ state: 'ready', source: track, ref: found.ref, target: found.track, reason })
   }
@@ -475,7 +548,13 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     }
     if (searches >= searchLimit) {
       truncated = true
-      items.push({ state: 'unresolved', source: track, reason: `超出本次搜索上限 ${searchLimit}，本轮不做任何写入` })
+      budgetSkipped.push(track.id)
+      items.push({
+        state: 'unresolved',
+        source: track,
+        budgetSkipped: true,
+        reason: `超出本次搜索上限 ${searchLimit}，本轮不做任何写入（未搜索：不推进游标，下轮继续补齐）`,
+      })
       continue
     }
     searches += 1
@@ -579,6 +658,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     searches,
     searchRetries,
     truncated,
+    budgetSkipped,
     now,
     checkingWindowMs,
   }
@@ -606,7 +686,26 @@ export async function sync(from: Platform, to: Platform, options: PlanOptions = 
   // 拿锁之后必须重新打开账本：计划阶段读到的账本可能已被另一个并发 sync 改写，
   // 绝不允许两个请求同时拿着旧账本并发写入。
   return withScopeLock(plan.scope, async () => {
-    const ledger: Ledger = openLedger(plan.scope)
+    const ledger: Ledger = openLedger(plan.scope, {
+      source: { platform: plan.from, accountId: plan.sourceAccount.id },
+      target: { platform: plan.to, accountId: plan.targetAccount.id },
+    })
+    // 锁内复核会话文件账号：计划生成后若会话被换号（轮内换号），一律零写入中止，
+    // 绝不把新账号的写入记到旧账号的账本与游标上。
+    const lockSource = requireSession(from)
+    const lockTarget = requireSession(to)
+    if (lockSource.accountId) {
+      check(
+        lockSource.accountId === plan.sourceAccount.id,
+        `源会话账号在计划生成后已切换（计划 ${plan.sourceAccount.id} → 当前会话 ${lockSource.accountId}）：拒绝写入（零写入）`,
+      )
+    }
+    if (lockTarget.accountId) {
+      check(
+        lockTarget.accountId === plan.targetAccount.id,
+        `目标会话账号在计划生成后已切换（计划 ${plan.targetAccount.id} → 当前会话 ${lockTarget.accountId}）：拒绝写入（零写入）`,
+      )
+    }
     return runSync(plan, source, target, ledger)
   })
 }
@@ -622,6 +721,8 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     suppressed: [],
     checking: [],
     pending: [],
+    rejected: [],
+    budgetSkipped: [...plan.budgetSkipped],
     skipped: [],
     aborted: false,
     abortReason: '',
@@ -711,6 +812,11 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     report.abortReason = reason
     report.remaining = plan.items.length - index
   }
+  /** 写入/回读途中遇到鉴权失效：把失效平台如实记进报告，供上层精准暂停（绝不连坐）。 */
+  const noteAuth = (error: unknown): void => {
+    if (!isAuthFailure(error)) return
+    report.authFailure = { platform: authPlatformOf(error), message: describe(error) }
+  }
 
   for (let index = 0; index < plan.items.length; index += 1) {
     const item = plan.items[index]!
@@ -744,6 +850,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       try {
         present = await target.has(entry.targetRef, expected)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(entryId)
         markAborted(`回读目标平台失败，${entryId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
         break
@@ -788,9 +895,11 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         confirm(ledger, sourceId, '同凭据重发成功')
         report.written.push(sourceId)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(sourceId)
         if (error instanceof RejectedFailure) {
           // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
+          report.rejected.push(sourceId)
           markRejected(ledger, sourceId, `重发被平台明确拒绝（未落库）：${describe(error)}`)
           markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(error)}`, index + 1)
         } else {
@@ -816,6 +925,16 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
 
     const ref = item.ref
     check(ref, `计划条目 ${sourceId} 缺少写入凭据，拒绝继续`)
+    // 锁内写前复核：等锁期间别的来源可能已对同一目标曲目发过写入且结果未知。
+    // 跨来源一律拦截（零写入、不登记 pending、不重发）。
+    const cross = crossLedgerBlockers(
+      { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
+      { excludeScope: plan.scope },
+    )
+    if (cross.length > 0) {
+      report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(ref.id, cross) })
+      continue
+    }
     const decision = decideWrite(ledger, sourceId, ref)
     if (decision.action === 'skip') {
       report.skipped.push({ sourceId, state: item.state, reason: decision.reason })
@@ -834,6 +953,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       try {
         present = await target.has(alias.targetRef, expected)
       } catch (error) {
+        noteAuth(error)
         report.pending.push(alias.sourceId)
         markAborted(`回读目标平台失败，${alias.sourceId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
         break
@@ -862,10 +982,12 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       confirm(ledger, sourceId, '写入成功')
       report.written.push(sourceId)
     } catch (error) {
+      noteAuth(error)
       report.pending.push(sourceId)
       if (error instanceof RejectedFailure) {
         // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。
         // 只有这一类才允许后续在回读查无后用同一凭据重发一次。
+        report.rejected.push(sourceId)
         markRejected(ledger, sourceId, `平台明确拒绝（未落库）：${describe(error)}`)
         markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(error)}`, index + 1)
       } else {
@@ -894,12 +1016,23 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/**
+ * 本轮「真正完成决策」的源曲目 ID：只有这些才能推进方向游标。
+ * 因搜索预算截断（budgetSkipped / unresolved）与跨来源未结拦截（blocked）的条目绝不能记为已处理，
+ * 否则下轮会被当成「已见」而永久漏同步。
+ */
+export function settledSourceIds(plan: Plan): string[] {
+  return plan.items
+    .filter((item) => item.budgetSkipped !== true && item.state !== 'unresolved' && item.state !== 'blocked')
+    .map((item) => item.source.id)
+}
+
 export function planSummary(plan: Plan): string {
   const counts = plan.counts
   return [
     `${plan.from} → ${plan.to}（源 ${plan.sourceAccount.name || plan.sourceAccount.id} / 目标 ${plan.targetAccount.name || plan.targetAccount.id}）`,
     `源选单：${plan.sourceSelection}；目标选单：${plan.targetSelection}`,
-    `共 ${plan.items.length} 首：可新增 ${counts.ready}，已存在 ${counts.present}，已同步 ${counts.done}，待确认 ${counts.pending}，待复核 ${counts.checking}，已抑制 ${counts.suppressed}，需人工判断 ${counts.uncertain}，目标无此曲 ${counts.unmatched}，未解析 ${counts.unresolved}`,
+    `共 ${plan.items.length} 首：可新增 ${counts.ready}，已存在 ${counts.present}，已同步 ${counts.done}，待确认 ${counts.pending}，待复核 ${counts.checking}，已抑制 ${counts.suppressed}，需人工判断 ${counts.uncertain}，目标无此曲 ${counts.unmatched}，未解析 ${counts.unresolved}，跨源拦截 ${counts.blocked}`,
   ].join('\n')
 }
 
@@ -908,6 +1041,9 @@ export function reportSummary(report: SyncReport): string {
   lines.push(
     `本次新增 ${report.written.length} 首，回读确认 ${report.confirmedByReadback.length} 首，待复核 ${report.checking.length} 首，保持 pending ${report.pending.length} 首，跳过 ${report.skipped.length} 首`,
   )
+  if (report.budgetSkipped.length > 0) {
+    lines.push(`因搜索预算截断未搜索 ${report.budgetSkipped.length} 首（未推进游标，下轮继续补齐）：${report.budgetSkipped.join('、')}`)
+  }
   if (report.aborted) lines.push(`已中止（剩余 ${report.remaining} 首未处理）：${report.abortReason}`)
   return lines.join('\n')
 }
