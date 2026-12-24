@@ -17,6 +17,9 @@
 //   3. 基线护栏：待删 ID 若出现在 01-baseline-<平台>-ids.txt 里，一律排除并打印。
 //   4. fail-closed：任何无法映射、状态矛盾、跨平台串台、基线文件缺失都非零退出，
 //      并且会删掉旧的待删清单，绝不留下半份 / 上一轮的清单给后面的删除循环用。
+//      唯一被显式忽略的是**已知只读状态快照**（如 `08-watch-state.json`：basename 匹配
+//      `*-watch-state.json`、对象含 ok / library / sessions 且不含 rounds / directions / written），
+//      它只是本轮状态的只读副本、不含任何写入记录，忽略它不算放宽 fail-closed。
 //
 // 退出码：
 //   0 成功（两份清单可能都为空）
@@ -38,6 +41,9 @@ const EXIT_CROSS = 5
 const EXIT_ID = 6
 
 const SCAN_PATTERN = /^0.*(sync|watch).*\.json$/i
+const READONLY_SNAPSHOT_PATTERN = /-watch-state\.json$/i
+const READONLY_SNAPSHOT_REQUIRED = ['ok', 'library', 'sessions']
+const READONLY_SNAPSHOT_FORBIDDEN = ['rounds', 'directions', 'written']
 const QQ_BASELINE_NAME = '01-baseline-qq-ids.txt'
 const NETEASE_BASELINE_NAME = '01-baseline-netease-ids.txt'
 const OUT_QQ = '89-restore-qq.txt'
@@ -47,6 +53,7 @@ const OUT_HUMAN = '89-restore-targets.txt'
 const problems = []
 const warnings = []
 const notes = []
+const ignoredSnapshots = []
 
 function problem(code, message) {
   problems.push({ code, message })
@@ -70,6 +77,8 @@ function usage() {
       '--qq-baseline       覆盖 QQ 基线 ID 列表路径。',
       '--netease-baseline  覆盖网易云基线 ID 列表路径。',
       '--skip-unrecognized 遇到无法识别的产物文件只告警不报错（默认 fail-closed 报错）。',
+      '                    已知的只读状态快照（*-watch-state.json，含 ok/library/sessions 且不含',
+      '                    rounds/directions/written）一律识别为「忽略」，不受此开关影响。',
       '--expect-empty      明确声明本轮零写入：允许没有任何产物，输出两份空清单。',
       '--dry-run           只打印待删清单，不写也不删任何文件。',
       '',
@@ -222,6 +231,17 @@ function isReportShaped(value) {
   return isObject(value) && isObject(value.plan) && Array.isArray(value.written)
 }
 
+// 已知的只读状态快照（如 08-watch-state.json）：只是本轮状态的只读副本，不含任何写入记录。
+// 判定必须同时满足：basename 匹配 *-watch-state.json、对象含 ok / library / sessions、
+// 且**不含** rounds / directions / written（只要带其中一个就按未知产物 fail-closed 处理）。
+function isReadOnlyStateSnapshot(doc, file) {
+  if (!isObject(doc)) return false
+  if (!READONLY_SNAPSHOT_PATTERN.test(basename(file))) return false
+  if (!READONLY_SNAPSHOT_REQUIRED.every((key) => key in doc)) return false
+  if (READONLY_SNAPSHOT_FORBIDDEN.some((key) => key in doc)) return false
+  return true
+}
+
 function harvestDirection(direction, file, trail) {
   if (!isObject(direction)) return
   const label = `${file} ${trail}（${direction.from ?? '?'}→${direction.to ?? '?'}）`
@@ -272,6 +292,10 @@ for (const file of uniqueFiles) {
   }
   const recognized = harvest(doc, file, '$', null)
   if (!recognized) {
+    if (isReadOnlyStateSnapshot(doc, file)) {
+      ignoredSnapshots.push(basename(file))
+      continue
+    }
     const looksLikePreview = isObject(doc) && isObject(doc.plan) && !Array.isArray(doc.written)
     const hint = looksLikePreview ? '（看起来是 preview 输出：预览不写平台，不参与复原清单）' : ''
     if (skipUnrecognized) {
@@ -510,6 +534,8 @@ const humanLines = [
   ...sodaWritten.map((info) => `${info.id}\t源 ${info.sourceId}\t${info.file} ${info.trail}`),
   '# 零写入 / 无目标的产物',
   ...notes,
+  `# 已忽略的只读状态快照（${ignoredSnapshots.length} 个，不含写入记录）`,
+  ...ignoredSnapshots.map((name) => `${name}\t只读状态快照，无 rounds/directions/written`),
   '',
 ]
 
@@ -520,6 +546,9 @@ if (!dryRun && runDir) {
 }
 
 for (const warning of warnings) console.error(`! ${warning}`)
+for (const name of ignoredSnapshots) {
+  console.log(`[忽略]    ${name}    只读状态快照（ok/library/sessions，无 rounds/directions/written）`)
+}
 
 console.log('== 待删清单（删除前必须人工核对；只含本轮实际写入的目标 ID）==')
 for (const id of qqIds) {
