@@ -6,6 +6,7 @@ import { Failure, check, type Platform } from './core.ts'
 import {
   SODA_API,
   SODA_PASSPORT_UA,
+  SODA_SESSION_KEYS,
   QQ_BASE,
   NETEASE_BASE,
   assertBridgeTrusted,
@@ -137,7 +138,7 @@ async function pollNetease(handle: QrHandle): Promise<QrPoll> {
 
 // ───────────────────────── 汽水（护照扫码） ─────────────────────────
 
-type PassportResult = { payload: Record<string, unknown>; cookie: string }
+type PassportResult = { payload: Record<string, unknown> }
 
 async function passportDirect(
   session: SodaPassportSession,
@@ -164,7 +165,7 @@ async function passportDirect(
     method === 'GET'
       ? await client.get(path, extra)
       : await client.post(path, extra, form ? { kind: 'form', value: form } : undefined)
-  return { payload: asObject(payload, '汽水护照响应'), cookie: client.cookieHeader() }
+  return { payload: asObject(payload, '汽水护照响应') }
 }
 
 /** 本地桥模式：请求交给跑着官方安全组件的页面代发，Cookie 留在那个上下文里。 */
@@ -220,8 +221,7 @@ async function passportBridge(
   } catch {
     throw new Failure('汽水扫码本地桥返回的不是 JSON')
   }
-  const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
-  return { payload: asObject(payload, '汽水护照响应'), cookie }
+  return { payload: asObject(payload, '汽水护照响应') }
 }
 
 async function sodaPassport(
@@ -230,12 +230,14 @@ async function sodaPassport(
   path: string,
   extra: Record<string, string>,
   form: Record<string, string> | null,
+  attemptJar?: Map<string, string>,
 ): Promise<PassportResult> {
   const soda = handle.soda
   check(soda, '汽水扫码会话缺失')
+  const jar = attemptJar ?? soda.jar
   return soda.bridge
-    ? passportBridge(soda.bridge, soda.session, soda.jar, method, path, extra, form)
-    : passportDirect(soda.session, soda.jar, method, path, extra, form)
+    ? passportBridge(soda.bridge, soda.session, jar, method, path, extra, form)
+    : passportDirect(soda.session, jar, method, path, extra, form)
 }
 
 const SODA_LOGIN_HOSTS = new Set(['api.qishui.com', 'bff-pc.qishui.com', 'auth.zijieapi.com'])
@@ -254,16 +256,15 @@ function sodaLoginUrl(value: string, base?: URL): URL | null {
 /** Follow each approved hop explicitly. The flat passport jar belongs to its original origin only. */
 async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Promise<{ cookie: string } | { reason: string }> {
   const origin = new URL(SODA_API).origin
-  // Stage changes so a rejected redirect chain cannot seed a later poll with a stale session.
-  const pending = new Map(jar)
-  const client = new HttpClient({ base: SODA_API, jar: pending })
+  // The caller supplies the attempt-local jar, never the handle's shared jar.
+  const client = new HttpClient({ base: SODA_API, jar })
   const signal = AbortSignal.timeout(15_000)
   let url = sodaLoginUrl(rawUrl)
   for (let hop = 0; hop < 5; hop += 1) {
     if (!url) return { reason: '已拒绝不在 HTTPS 白名单内的确认跳转' }
     const sameOrigin = url.origin === origin
     const headers: Record<string, string> = { 'User-Agent': SODA_PASSPORT_UA }
-    if (sameOrigin && pending.size > 0) headers.Cookie = client.cookieHeader()
+    if (sameOrigin && jar.size > 0) headers.Cookie = client.cookieHeader()
     let response: Response
     try {
       response = await fetch(url, { headers, redirect: 'manual', signal })
@@ -285,8 +286,6 @@ async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Pro
     if (response.ok) {
       const cookie = client.cookieHeader()
       if (!hasSodaSession(cookie)) return { reason: '确认跳转未返回有效会话 Cookie' }
-      jar.clear()
-      for (const [name, value] of pending) jar.set(name, value)
       return { cookie }
     }
     const location = response.headers.get('location')
@@ -343,6 +342,16 @@ async function startSoda(): Promise<QrHandle> {
   return handle
 }
 
+function sodaFailureSummary(description: unknown): string {
+  // Classify a bounded prefix; never interpolate free-form upstream text or credentials.
+  const text = typeof description === 'string' ? description.slice(0, 160) : ''
+  if (/验证失败|认证失败/.test(text)) return '验证失败'
+  if (/访问太频繁|操作频繁/.test(text)) return '访问过于频繁'
+  if (/参数错误|参数无效/.test(text)) return '请求参数无效'
+  if (/系统繁忙|服务繁忙/.test(text)) return '服务繁忙，请稍后重试'
+  return '上游拒绝扫码请求'
+}
+
 async function pollSoda(handle: QrHandle): Promise<QrPoll> {
   const session = handle.soda?.session
   check(session && session.token, '汽水扫码会话缺少 token，请重新生成二维码')
@@ -359,20 +368,31 @@ async function pollSoda(handle: QrHandle): Promise<QrPoll> {
       cooling: true,
     }
   }
-  const { payload, cookie } = await sodaPassport(handle, 'POST', '/passport/web/check_qrconnect/', {}, {
+  // HTTP/JSON 失败不得污染同一 handle；历史登录 Cookie 不作为当前确认的凭证。
+  const attemptJar = new Map(soda.jar)
+  for (const key of SODA_SESSION_KEYS) attemptJar.delete(key)
+  const { payload } = await sodaPassport(handle, 'POST', '/passport/web/check_qrconnect/', {}, {
     need_logo: 'false',
     need_short_url: 'false',
     is_frontier: 'true',
     token: session.token,
     is_new_login: '1',
     next: SODA_API,
-  })
+  }, attemptJar)
   const data = asObject(payload.data ?? {}, '汽水扫码状态数据')
-  const rawStatus = typeof data.status === 'string' ? data.status : String(data.status ?? '')
+  const rawStatus = typeof data.status === 'string' || typeof data.status === 'number' ? String(data.status) : ''
   const errorCode = Number(data.error_code ?? 0)
-  const description = typeof data.description === 'string' ? data.description : ''
-  // 判定登录成功的唯一标准是会话 Cookie，而不是状态字段。
-  if (hasSodaSession(cookie)) return { status: 'confirmed', message: '登录成功', cookie }
+  // 本地桥返回的是整个浏览器快照：只把本轮新出现或变化的会话 Cookie 当作凭证。
+  if (soda.bridge) {
+    const previous = soda.jar
+    soda.jar = new Map(attemptJar)
+    for (const key of SODA_SESSION_KEYS) {
+      if (attemptJar.get(key) === previous.get(key)) attemptJar.delete(key)
+    }
+  } else {
+    soda.jar = new Map(attemptJar)
+    for (const key of SODA_SESSION_KEYS) soda.jar.delete(key)
+  }
   if (errorCode === 2 || ['expired', 'expire', 'timeout'].includes(rawStatus)) {
     return { status: 'expired', message: '二维码已过期，请重新生成' }
   }
@@ -397,14 +417,20 @@ async function pollSoda(handle: QrHandle): Promise<QrPoll> {
     // Never surface an arbitrary upstream string (it may contain a token or personal data).
     const safeStatus = /^(?:\d{1,3}|confirmed|scanned|waiting|new|success)$/.test(rawStatus) ? rawStatus : rawStatus ? '已脱敏' : '空'
     const failure = (reason: string): QrPoll => ({ status: 'failed', message: `汽水未取得有效会话 Cookie（rawStatus=${safeStatus}）：${reason}` })
-    if (errorCode !== 0) return failure('上游同时报告了异常状态')
-    if (!redirectUrl) return failure('上游未提供确认跳转地址')
-    if (soda.bridge) return failure('本地桥未返回会话 Cookie；不会在桥外重放确认跳转')
-    const result = await finishSodaRedirect(redirectUrl, soda.jar)
-    return 'cookie' in result ? { status: 'confirmed', message: '登录成功', cookie: result.cookie } : failure(result.reason)
+    if (errorCode !== 0 || payload.message !== 'success') return failure('上游同时报告了异常状态')
+    if (rawStatus !== 'confirmed' && rawStatus !== '3') return failure('上游提供了跳转地址，但未确认登录')
+    if (redirectUrl) {
+      if (soda.bridge) return failure('本地桥的确认跳转无法在桥外安全复核')
+      const result = await finishSodaRedirect(redirectUrl, attemptJar)
+      return 'cookie' in result ? { status: 'confirmed', message: '登录成功', cookie: result.cookie } : failure(result.reason)
+    }
+    const cookie = new HttpClient({ base: SODA_API, jar: attemptJar }).cookieHeader()
+    if (hasSodaSession(cookie)) return { status: 'confirmed', message: '登录成功', cookie }
+    return failure('本轮未返回有效会话 Cookie，也未提供确认跳转地址')
   }
-  if (errorCode !== 0 && !description.includes('访问太频繁') && !description.includes('操作频繁')) {
-    return { status: 'failed', message: description || `汽水扫码失败（error_code=${errorCode}）` }
+  if (errorCode !== 0) {
+    const safeCode = Number.isSafeInteger(errorCode) ? errorCode : '无效'
+    return { status: 'failed', message: `汽水扫码失败（error_code=${safeCode}）：${sodaFailureSummary(data.description)}` }
   }
   if (rawStatus === 'scanned' || rawStatus === '2') return { status: 'scanned', message: '已扫码，请在手机上确认' }
   return { status: 'waiting', message: '等待扫码' }

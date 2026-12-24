@@ -1776,6 +1776,8 @@ const sodaQrProtocol: Scenario = {
       let state: Record<string, unknown> = { status: 3, redirect_url: `${api}/finish?ticket=redact-me` }
       let nextHop = '/done'
       let finalCookie = 'sessionid=offline-session; Domain=.qishui.com; Secure'
+      let checkStatus = 200
+      let checkCookie = ''
       const hops: string[] = []
       let unexpected = 0
       globalThis.fetch = async (input, options) => {
@@ -1786,7 +1788,7 @@ const sodaQrProtocol: Scenario = {
         }
         if (url.origin === api && url.pathname === '/passport/web/check_qrconnect/') {
           ctx.eq(header, 'csrf=stub', '轮询复用取码 Cookie')
-          return Response.json({ message: 'success', data: state })
+          return Response.json({ message: 'success', data: state }, { status: checkStatus, headers: checkCookie ? { 'Set-Cookie': checkCookie } : {} })
         }
         if (url.origin === api && url.pathname === '/finish') {
           ctx.eq(options?.redirect, 'manual', '确认跳转不能由 fetch 自动跟随')
@@ -1824,17 +1826,54 @@ const sodaQrProtocol: Scenario = {
       finalCookie = 'not_sessionid=not-a-session'
       ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '跳转后的相似 Cookie 名不能被误判为登录')
       state = { status: 'scanned', redirect_url: `${api}/finish?ticket=redact-me` }
+      const previousHops = hops.length
+      const premature = await pollQr(await startQr('soda'))
+      ctx.eq(premature.status, 'failed', '只有服务端明确确认后才能跟随确认跳转')
+      ctx.check(premature.message.includes('rawStatus=scanned') && hops.length === previousHops, '未确认时需要脱敏提示且不得发送确认跳转')
+      state.status = 'confirmed'
       nextHop = 'https://auth.zijieapi.com/done'
       const crossOrigin = await pollQr(await startQr('soda'))
       ctx.eq(crossOrigin.status, 'failed', '不能把跨源同名 Cookie 误认为汽水登录态')
-      ctx.check(crossOrigin.message.includes('rawStatus=scanned'), '有确认跳转时不能吞成普通已扫码状态')
       nextHop = 'https://api.qishui.com.evil.invalid/?secret=redact-me'
       const rejected = await pollQr(await startQr('soda'))
       ctx.eq(rejected.status, 'failed', '后续非白名单跳转也必须被拒绝')
       ctx.check(rejected.message.includes('白名单') && !rejected.message.includes('redact-me'), '拒绝原因不得展示跳转地址或票据')
       state = { status: '3', redirect_url: 'http://api.qishui.com/finish' }
-      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '官方域名上的明文 HTTP 也不得跟随')
+      checkCookie = 'sessionid=offline-untrusted-redirect'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '已有 Cookie 也不得跳过不安全的确认跳转校验')
+      checkCookie = ''
       ctx.eq(unexpected, 0, '不得向白名单之外发送任何请求')
+
+      const retryHandle = await startQr('soda')
+      state = { status: 'confirmed' }
+      checkStatus = 500
+      checkCookie = 'sessionid=offline-rejected'
+      await pollQr(retryHandle).then(
+        () => ctx.check(false, 'HTTP 500 不得返回轮询状态'),
+        (error: unknown) => ctx.check(error instanceof Error && error.message.includes('HTTP 500'), 'HTTP 500 仍应报错'),
+      )
+      state = { status: 'new' }
+      checkStatus = 200
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'waiting', 'HTTP 500 的 Cookie 不得污染下一次轮询')
+      state = { status: 'scanned' }
+      checkCookie = 'sessionid=offline-unconfirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'scanned', '业务未确认，即使 HTTP 200 带 Cookie 也不得确认')
+      state = { status: 'confirmed' }
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'failed', '真正确认时不得复用此前未确认响应的 Cookie')
+      checkCookie = 'sessionid=offline-confirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'confirmed', '本轮明确确认且直接返回 Cookie 可以成功')
+
+      checkCookie = ''
+      const fixtures = ['sample-a11', 'sample-b22', 'sample-c33', 'sample-d44', 'sample-e55', 'sample-f66', 'sample-g77', 'sample-h88']
+      state = { status: 'new', error_code: 19,
+        description: `账号验证失败 token=${fixtures[0]}; Cookie: sessionid=${fixtures[1]}; ticket: ${fixtures[2]}; key=${fixtures[3]}; secret=${fixtures[4]}; Bearer ${fixtures[5]}; https://example.invalid/?id=${fixtures[6]}&context=${fixtures[7]}` + '很长'.repeat(150),
+      }
+      const sanitized = await pollQr(await startQr('soda'))
+      ctx.eq(sanitized.status, 'failed', 'error_code=19 保持失败')
+      ctx.check(sanitized.message.includes('error_code=19') && sanitized.message.includes('验证失败'), '失败消息应保留错误码和可读摘要')
+      ctx.check(sanitized.message.length <= 160 && fixtures.every((value) => !sanitized.message.includes(value)), '失败消息必须限定长度且不含任何凭据样例')
     } finally {
       globalThis.fetch = originalFetch
       for (const [i, key] of env.entries()) {
