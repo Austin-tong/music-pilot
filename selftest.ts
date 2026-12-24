@@ -10,7 +10,11 @@
 //       checking 过渡态（一次查无不抑制、独立回读或再次见到即恢复、连续两次可靠缺失才抑制）、
 //       --only 精准同步、目标搜索限流退避重试与限流耗尽零写入、
 //       watch --once 自动多向增量同步与不重复写、统一本地喜欢库 state/library.json 原子落盘与跨平台映射、
-//       网易云 /login/refresh 会话刷新持久化、单平台 401 失效不阻塞其余平台监听。
+//       网易云 /login/refresh 会话刷新持久化、单平台 401 失效不阻塞其余平台监听、
+//       保活刷新期间并发新登录（会话 CAS，放弃旧写入）、watch --dry-run 100% 只读（不刷新、不落盘 expired）、
+//       换目标账号按（平台 + 账号）维度补齐、/like 401 明确拒写只记 rejected 且库里不留 pending 阻塞重登、
+//       并发同步在文件锁内重读合并 state/library.json（不丢记录）、
+//       写前 / 写后验号 401 保留平台归属（账本语义不变：rejected / unknown），Watch 精准标记该平台 expired。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
@@ -3144,6 +3148,356 @@ const webSyncUpdatesLibrary: Scenario = {
   },
 }
 
+// ───────────────────────── 场景：保活刷新期间并发新登录（会话 CAS） ─────────────────────────
+const keepaliveConcurrentLoginCas: Scenario = {
+  name: 'keepalive-concurrent-login-cas',
+  title: '网易云保活刷新期间并发新登录：会话更新走文件锁 + 落盘前重读比对（CAS），绝不把旧 Cookie 写回新会话、绝不推进刷新时间',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+    const sessionFile = join(ctx.dir, 'sessions', 'netease.json')
+    const newCookie = 'selftest-netease-newlogin-cookie; __csrf=newlogin'
+    // 阻塞验号（/user/account）期间，用户重新扫码登录了另一个账号 9299：
+    // 会话文件被整体换掉；平台侧账号也在随后的第一次请求起按新账号应答（与新会话保持一致）。
+    let fired = false
+    let switched = false
+    emu.onRequest = (info) => {
+      if (!fired) {
+        if (info.path !== '/user/account') return
+        fired = true
+        writeFileSync(
+          sessionFile,
+          JSON.stringify({
+            platform: 'netease',
+            cookie: newCookie,
+            accountId: '9299',
+            nickname: '网易新号',
+            savedAt: Date.now() + 1_000,
+            source: 'qr',
+          }),
+          { mode: 0o600 },
+        )
+        return
+      }
+      if (!switched) {
+        switched = true
+        emu.state.netease.accountId = '9299'
+      }
+    }
+    try {
+      ctx.resetStats()
+      const run = await ctx.cli(['watch', '--once', '--json'])
+      ctx.eq(run.code, 0, `并发新登录不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
+      ctx.check(fired, '必须真的在验号期间注入了并发新登录')
+      ctx.eq(emu.stats.refreshes, 1, '必须真的尝试过一次刷新')
+      const session = readSessionFile(ctx.dir, 'netease')
+      ctx.eq(session.accountId, '9299', '并发新登录的账号不得被旧刷新覆盖')
+      ctx.eq(session.cookie, newCookie, '并发新登录的 Cookie 不得被旧刷新结果覆盖')
+      ctx.check(
+        session.lastRefreshedAt === undefined || session.lastRefreshedAt === null,
+        `绝不把旧刷新时间写到新会话上（实际 ${JSON.stringify(session.lastRefreshedAt)}）`,
+      )
+      ctx.check(
+        session.lastVerifiedAt === undefined || session.lastVerifiedAt === null,
+        `绝不把旧验号时间写到新会话上（实际 ${JSON.stringify(session.lastVerifiedAt)}）`,
+      )
+      ctx.check(session.expired !== true, '放弃写入不得把新会话标成过期')
+      const keepalive = (run.json?.rounds?.[0]?.keepalive ?? []).find((item: Json) => item.platform === 'netease')
+      ctx.eq(keepalive?.ok, true, '保活本身不得判失败')
+      ctx.eq(keepalive?.persisted, false, '必须如实报告未落盘')
+      ctx.check(
+        typeof keepalive?.message === 'string' && keepalive.message.includes('并发'),
+        `必须说明放弃原因（实际 ${String(keepalive?.message)}）`,
+      )
+      assertNoDestructive(ctx, '并发新登录')
+      ctx.note('保活刷新验号期间并发换号：CAS 比对失败后放弃写入，新会话的 Cookie / 账号 / 刷新时间均未被覆盖')
+    } finally {
+      emu.onRequest = null
+    }
+  },
+}
+
+// ───────────────────────── 场景：watch --dry-run 严格只读 ─────────────────────────
+const watchDryRunReadOnly: Scenario = {
+  name: 'watch-dry-run-readonly',
+  title: 'watch --dry-run 严格 100% 只读：不刷新会话、不改写任何会话文件、遇到 401 也不落盘过期标记；正式执行才落盘',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+    // 网易云只有搜索接口 401：预览必须如实报告，但绝不能把 expired 落盘。
+    emu.faults.unauthorizedPaths = ['/cloudsearch']
+    const files = PLATFORM_LIST.map((platform) => join(ctx.dir, 'sessions', `${platform}.json`))
+    const before = files.map((file) => readFileSync(file, 'utf8'))
+
+    ctx.resetStats()
+    const dry = await ctx.cli(['watch', '--once', '--dry-run', '--json'])
+    ctx.eq(dry.code, 0, `预览轮不得失败（stderr：${dry.stderr.trim()}）`)
+    ctx.eq(emu.stats.refreshes, 0, '预览不得调用网易云 /login/refresh')
+    ctx.check(!hasPath(ctx.now().paths, '/login/refresh'), '预览不得请求刷新端点')
+    for (const [index, file] of files.entries()) {
+      ctx.eq(readFileSync(file, 'utf8'), before[index], `预览不得改写 ${PLATFORM_LIST[index]} 会话文件`)
+    }
+    const round = dry.json?.rounds?.[0]
+    ctx.eq(round?.dryRun, true, '必须标记为预览轮')
+    ctx.eq(directionOf(round, 'soda', 'netease')?.status, 'auth-expired', '预览必须如实报告网易云鉴权失效')
+    ctx.check(
+      (round?.alerts ?? []).some((alert: string) => alert.includes('只读预览')),
+      `预览必须提示未落盘过期标记（alerts：${JSON.stringify(round?.alerts ?? [])}）`,
+    )
+    ctx.check(!existsSync(join(ctx.dir, 'library.json')), '预览不得创建或改写 state/library.json')
+    ctx.eq(ctx.now().writes, 0, '预览不得写入')
+    ctx.eq(ctx.now().writeAttempts, 0, '预览不得发出任何写入请求')
+
+    // 正式执行：才允许刷新会话并落盘过期标记。
+    ctx.resetStats()
+    const real = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(real.code, 0, `正式轮应成功（stderr：${real.stderr.trim()}）`)
+    ctx.eq(emu.stats.refreshes, 1, '正式执行才允许刷新会话')
+    ctx.eq(readSessionFile(ctx.dir, 'netease').expired, true, '正式执行必须落盘过期标记')
+    ctx.check(readSessionFile(ctx.dir, 'soda').expired !== true, '不得连坐汽水')
+    ctx.check(readSessionFile(ctx.dir, 'qq').expired !== true, '不得连坐 QQ')
+    assertNoDestructive(ctx, 'watch --dry-run 只读')
+    ctx.note('--dry-run：零刷新、零会话文件改写、401 不落盘 expired；正式执行才刷新并落盘过期标记')
+  },
+}
+
+// ───────────────────────── 场景：换目标账号必须补齐 ─────────────────────────
+const watchTargetAccountSwitch: Scenario = {
+  name: 'watch-target-account-switch',
+  title: '换目标账号必须补齐：library.json 按（平台 + 账号）维度判断覆盖，旧账号的记录不算新账号已覆盖',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    // 只登录汽水与网易云：把方向收敛成一条，避免其他方向干扰计数。
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'soda', ['A'])
+    setCatalog(emu, 'netease', ['A'])
+    const libraryFile = join(ctx.dir, 'library.json')
+    const neteaseA = idFor('netease', 'A')
+
+    const first = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
+    ctx.eq(directionOf(first.json?.rounds?.[0], 'soda', 'netease')?.status, 'synced', '首轮必须同步到账号 2001')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '首轮必须写入网易云')
+    const lib1 = JSON.parse(readFileSync(libraryFile, 'utf8')) as Json
+    ctx.eq(lib1.tracks?.[0]?.platforms?.netease?.accountId, '2001', '库必须记录目标账号维度')
+
+    // 换目标账号：网易云换成空账号 9299（本地会话同步换号）。
+    seedAccounts(emu, { netease: '9299' })
+    setFavs(emu, 'netease', [])
+    ctx.session('netease', '9299')
+    ctx.resetStats()
+    const second = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(second.code, 0, `换号后巡检应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(
+      directionOf(second.json?.rounds?.[0], 'soda', 'netease')?.status,
+      'synced',
+      '换号后必须补齐（不得因旧账号记录被判已覆盖）',
+    )
+    ctx.check(ctx.now().writes >= 1, `换号后必须真的写入（实际 ${ctx.now().writes}）`)
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '新账号必须被写入')
+    ctx.check(hasPath(ctx.now().paths, '/cloudsearch'), '换号后必须真的搜索（不得零搜索零写入）')
+    const lib2 = JSON.parse(readFileSync(libraryFile, 'utf8')) as Json
+    ctx.eq(lib2.tracks?.[0]?.platforms?.netease?.accountId, '9299', '库必须更新为新账号维度')
+    assertNoDestructive(ctx, '换目标账号')
+    ctx.note('library.json 按（平台 + 账号）判断覆盖：换到空账号 9299 后自动补齐，搜索与写入都真的发生')
+  },
+}
+
+// ───────────────────────── 场景：/like 401 明确拒写不得留 pending 阻塞重登 ─────────────────────────
+const watchRejectedNoPendingBlock: Scenario = {
+  name: 'watch-rejected-no-pending-block',
+  title: '/like 401（明确拒写、未生效）只记 rejected：库里不得留 pending 阻塞，重登后必须先回读再用同一凭据补齐',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'soda', ['A'])
+    setCatalog(emu, 'netease', ['A'])
+    const libraryFile = join(ctx.dir, 'library.json')
+    const sodaA = idFor('soda', 'A')
+    const neteaseA = idFor('netease', 'A')
+    emu.faults.unauthorizedPaths = ['/like']
+
+    ctx.resetStats()
+    const first = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(first.code, 0, `单接口 401 不得让整轮巡检失败退出（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 0, '被拒的写入不得生效')
+    ctx.eq(directionOf(first.json?.rounds?.[0], 'soda', 'netease')?.status, 'auth-expired', '必须判为鉴权失效')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'rejected', '账本必须记「明确被拒（确定未落库）」')
+    ctx.eq(readSessionFile(ctx.dir, 'netease').expired, true, '必须标记网易云过期')
+    const lib1 = JSON.parse(readFileSync(libraryFile, 'utf8')) as Json
+    const track1 = (lib1.tracks as Json[]).find((item) => item.title === SONGS.A.title)
+    ctx.check(track1 !== undefined, '库里必须有这首曲目')
+    ctx.check(
+      track1?.platforms?.netease === undefined,
+      `明确拒绝的条目不得在目标端留 pending 记录（实际 ${JSON.stringify(track1?.platforms?.netease ?? null)}）`,
+    )
+
+    // 重登后：不得被遗留 pending 阻塞，必须先回读再用同一凭据补写。
+    emu.faults.unauthorizedPaths = []
+    ctx.session('netease', '2001')
+    ctx.resetStats()
+    const second = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(second.code, 0, `重登后巡检应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(
+      directionOf(second.json?.rounds?.[0], 'soda', 'netease')?.status,
+      'synced',
+      '重登后必须补齐（不得被遗留 pending 阻塞）',
+    )
+    ctx.eq(ctx.now().writes, 1, '重登后必须写入 1 首')
+    ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '必须真的写入网易云')
+    const readIndex = ctx.now().paths.findIndex((path) => path.includes('GET /likelist'))
+    const likeIndex = ctx.now().paths.findIndex((path) => path.includes('POST /like'))
+    ctx.check(readIndex >= 0 && likeIndex > readIndex, `必须先回读再重发（paths：${ctx.now().paths.join(' | ')}）`)
+    assertNoDestructive(ctx, '明确拒绝不阻塞')
+    ctx.note('/like 401 记 rejected 且库里不留目标端 pending；重登后先回读再用同一凭据补写 1 首')
+  },
+}
+
+// ───────────────────────── 场景：并发同步合并 state/library.json ─────────────────────────
+const libraryConcurrentMerge: Scenario = {
+  name: 'library-concurrent-merge',
+  title: '并发同步更新 state/library.json：文件锁内重读合并（read-modify-write），后写者不得覆盖先写者的记录',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A', 'B'])
+    const libraryFile = join(ctx.dir, 'library.json')
+
+    ctx.resetStats()
+    const [toNetease, toQq] = await Promise.all([
+      ctx.cli(['sync', 'soda', 'netease', '--yes', '--json']),
+      ctx.cli(['sync', 'soda', 'qq', '--yes', '--json']),
+    ])
+    ctx.eq(toNetease.code, 0, `汽水 → 网易云 应成功（stderr：${toNetease.stderr.trim()}）`)
+    ctx.eq(toQq.code, 0, `汽水 → QQ 应成功（stderr：${toQq.stderr.trim()}）`)
+    ctx.check(existsSync(libraryFile), '并发同步后 library.json 必须落盘')
+    const library = JSON.parse(readFileSync(libraryFile, 'utf8')) as Json
+    ctx.eq((library.tracks as Json[]).length, 2, '两首曲目都必须在库里（不得互相覆盖丢失）')
+    for (const key of ['A', 'B'] as const) {
+      const track = (library.tracks as Json[]).find((item) => item.title === SONGS[key].title)
+      ctx.check(track !== undefined, `${SONGS[key].title} 必须在库里`)
+      ctx.eq(track?.platforms?.netease?.status, 'synced', `${SONGS[key].title} 的网易云映射不得被并发写入覆盖丢失`)
+      ctx.eq(track?.platforms?.qq?.status, 'synced', `${SONGS[key].title} 的 QQ 映射不得被并发写入覆盖丢失`)
+    }
+    ctx.eq(ctx.stats().writes, 4, '两个方向各写 2 首，共 4 次写入')
+    const leftovers = readdirSync(ctx.dir).filter((name) => name.startsWith('library.json.'))
+    ctx.eq(leftovers.length, 0, `原子落盘后不得残留临时文件（实际 ${JSON.stringify(leftovers)}）`)
+    ctx.eq(statSync(libraryFile).mode & 0o777, 0o600, 'library.json 权限必须是 0600')
+    assertNoDestructive(ctx, '并发入库')
+    ctx.note('两个并发同步各自在文件锁内重读合并 library.json：2 首曲目的网易云与 QQ 映射都保留，零丢失')
+  },
+}
+
+// ───────────────────────── 场景：写前 / 写后验号 401 保留平台归属 ─────────────────────────
+const authPlatformAttribution: Scenario = {
+  name: 'auth-platform-attribution',
+  title: '写前 / 写后验号 /user/account 返回 401：错误必须保留平台归属（账本语义不变：rejected / unknown），Watch 精准标记该平台 expired',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'soda', ['A'])
+    setCatalog(emu, 'netease', ['A'])
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+
+    // 写前：账本登记了写请求（attempts ≥ 1）之后的第一次 /user/account 就是写入前的最后一次验号。
+    let armed = false
+    emu.onRequest = (info) => {
+      if (armed || info.path !== '/user/account') return
+      if (!allEntries(ctx.dir).some((item) => Number(item.entry.attempts ?? 0) >= 1)) return
+      armed = true
+      emu.faults.unauthorizedPaths = ['/user/account']
+    }
+    let before: Run
+    try {
+      ctx.resetStats()
+      before = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    } finally {
+      emu.onRequest = null
+      emu.faults.unauthorizedPaths = []
+    }
+    ctx.check(armed, '必须真的在写入前验号时注入了 401')
+    ctx.eq(before.code, 3, `写前验号 401 必须中止并返回 3（stderr：${before.stderr.trim()}）`)
+    ctx.eq(ctx.stats().writes, 0, '写前验号失败必须零写入')
+    ctx.eq(before.json?.authFailure?.platform, 'netease', '错误必须保留平台归属（网易云）')
+    ctx.check(
+      (before.json?.rejected ?? []).includes(sodaA),
+      `明确未落库必须记 rejected（实际 ${JSON.stringify(before.json?.rejected)}）`,
+    )
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'rejected', '账本必须记「明确被拒（确定未落库）」')
+    ctx.eq(
+      ctx.now().paths.filter((path) => path === 'POST /like').length,
+      0,
+      `写前验号失败不得发出任何写入请求（paths：${ctx.now().paths.join(' | ')}）`,
+    )
+
+    // 写后：写入已生效，随后账号查询一律 401 → 结果未知（绝不 rejected、绝不重发），但平台归属必须保留。
+    setFavs(emu, 'soda', ['B'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'soda', ['B'])
+    setCatalog(emu, 'netease', ['B'])
+    emu.faults.accountUnauthorizedAfterWrite = true
+    ctx.resetStats()
+    const after = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    emu.faults.accountUnauthorizedAfterWrite = false
+    ctx.eq(after.code, 3, `写后验号 401 必须中止并返回 3（stderr：${after.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, '写入已生效（结果未知，不得当成未落库）')
+    ctx.eq(after.json?.authFailure?.platform, 'netease', '写后验号 401 也必须保留平台归属（网易云）')
+    ctx.eq(ctx.entry(sodaB)?.lastOutcome, 'unknown', '账本语义不变：结果未知，绝不能记成 rejected')
+    ctx.eq(
+      ctx.now().paths.filter((path) => path === 'POST /like').length,
+      1,
+      `结果未知不得重发（paths：${ctx.now().paths.join(' | ')}）`,
+    )
+
+    // Watch：写后验号 401 必须精准标记网易云 expired，且不连坐其他平台。
+    setFavs(emu, 'soda', ['C'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'soda', ['C'])
+    setCatalog(emu, 'netease', ['C'])
+    emu.faults.accountUnauthorizedAfterWrite = true
+    ctx.resetStats()
+    const watch = await ctx.cli(['watch', '--once', '--json'])
+    emu.faults.accountUnauthorizedAfterWrite = false
+    ctx.eq(watch.code, 0, `写后验号 401 不得让整轮巡检失败退出（stderr：${watch.stderr.trim()}）`)
+    ctx.eq(directionOf(watch.json?.rounds?.[0], 'soda', 'netease')?.status, 'auth-expired', '必须判为鉴权失效')
+    ctx.eq(readSessionFile(ctx.dir, 'netease').expired, true, '必须精准标记网易云过期')
+    ctx.check(readSessionFile(ctx.dir, 'soda').expired !== true, '不得连坐汽水')
+    ctx.eq(ctx.entry(idFor('soda', 'C'))?.lastOutcome, 'unknown', '写后验号 401 必须记结果未知')
+    assertNoDestructive(ctx, '验号 401 平台归属')
+    ctx.note('写前验号 401：零写入 + rejected + 平台归属；写后验号 401：unknown 不重发 + 平台归属；Watch 精准标记网易云 expired')
+  },
+}
+
 const SCENARIOS: Scenario[] = [
   sixDirections,
   sodaInterception,
@@ -3185,6 +3539,12 @@ const SCENARIOS: Scenario[] = [
   watchWriteAuthIsolation,
   keepaliveAccountMismatch,
   webSyncUpdatesLibrary,
+  keepaliveConcurrentLoginCas,
+  watchDryRunReadOnly,
+  watchTargetAccountSwitch,
+  watchRejectedNoPendingBlock,
+  libraryConcurrentMerge,
+  authPlatformAttribution,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────
@@ -3193,7 +3553,15 @@ async function main(): Promise<void> {
   const base = await emu.start()
   const results: Array<{ name: string; title: string; ok: boolean; checks: number; failures: string[]; notes: string[]; ms: number }> = []
 
-  for (const scenario of SCENARIOS) {
+  // 可选：MUSICPILOT_SELFTEST_ONLY=name1,name2 只跑指定场景（调试用；未设置时跑全部）。
+  const only = (process.env.MUSICPILOT_SELFTEST_ONLY ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0)
+  const selected = only.length > 0 ? SCENARIOS.filter((scenario) => only.includes(scenario.name)) : SCENARIOS
+  if (only.length > 0 && selected.length === 0) throw new Error(`MUSICPILOT_SELFTEST_ONLY 未匹配到任何场景：${only.join(', ')}`)
+
+  for (const scenario of selected) {
     const dir = mkdtempSync(join(tmpdir(), 'musicpilot-selftest-'))
     emu.reset()
     const failures: string[] = []

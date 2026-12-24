@@ -8,7 +8,7 @@
 // 鉴权失效一律标记为「已过期需重登」，绝不把失效当成空列表。
 import { PLATFORMS, check, platformLabel, text, type Platform } from './core.ts'
 import { AuthFailure } from './httpc.ts'
-import { loadSession, patchSession, type StoredSession } from './login.ts'
+import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } from './login.ts'
 import { adapterFor } from './adapters.ts'
 import { NETEASE_BASE, assertBridgeTrusted, neteaseClient } from './platforms.ts'
 
@@ -36,6 +36,8 @@ export type KeepaliveResult = {
   expired: boolean
   /** 本次是否落盘了新的 Cookie（仅网易云刷新可能为 true）。 */
   changed: boolean
+  /** 本次是否真的改写了会话文件（只读预览、并发换号放弃写入时为 false）。 */
+  persisted: boolean
   message: string
   at: number
   lastRefreshedAt: number | null
@@ -47,6 +49,11 @@ export type KeepaliveOptions = {
   force?: boolean
   now?: number
   intervalMs?: number
+  /**
+   * 严格只读：绝不改写会话文件（不刷新落盘、不落盘过期标记），也绝不调用会改动上游会话的刷新接口；
+   * 只做一次只读账号探活，并把「若正式执行会怎样」写进 message 供预览展示。
+   */
+  readOnly?: boolean
 }
 
 export type SessionLiveness = {
@@ -118,6 +125,7 @@ function result(platform: Platform, at: number, session: StoredSession | null, p
     ok: false,
     expired: session?.expired === true,
     changed: false,
+    persisted: false,
     message: '',
     at,
     lastRefreshedAt: num(session?.lastRefreshedAt),
@@ -126,22 +134,7 @@ function result(platform: Platform, at: number, session: StoredSession | null, p
   }
 }
 
-function markExpired(platform: Platform, at: number, reason: string): void {
-  patchSession(platform, { expired: true, expiredAt: at, expiredReason: reason })
-}
-
-function clearExpired(
-  platform: Platform,
-  at: number,
-  extra: { cookie?: string; lastRefreshedAt?: number; lastVerifiedAt?: number },
-): StoredSession | null {
-  return patchSession(platform, {
-    expired: undefined,
-    expiredAt: undefined,
-    expiredReason: undefined,
-    ...extra,
-  })
-}
+const CLEAR_EXPIRED = { expired: undefined, expiredAt: undefined, expiredReason: undefined } as const
 
 /** 联网复核账号：鉴权失效或账号漂移都必须停手，绝不能在别的账号上继续读写。 */
 async function verifyAccount(platform: Platform, session: StoredSession, cookie: string): Promise<void> {
@@ -183,10 +176,13 @@ async function refreshNeteaseCookie(session: StoredSession): Promise<{ cookie: s
 export async function keepalivePlatform(platform: Platform, options: KeepaliveOptions = {}): Promise<KeepaliveResult> {
   const at = options.now ?? Date.now()
   const intervalMs = options.intervalMs ?? keepaliveIntervalMs()
+  const readOnly = options.readOnly === true
   const session = loadSession(platform)
   if (!session) {
     return result(platform, at, null, { action: 'skip', ok: false, message: '未登录，跳过保活' })
   }
+  // CAS 快照：落盘前必须在锁内重读比对，期间会话被并发更新或换号就放弃本次写入。
+  const identity = sessionIdentity(session)
   const last = session.lastRefreshedAt ?? session.lastVerifiedAt ?? 0
   if (options.force !== true && at - last < intervalMs) {
     const minutes = Math.max(0, Math.round((at - last) / 60_000))
@@ -197,8 +193,9 @@ export async function keepalivePlatform(platform: Platform, options: KeepaliveOp
     })
   }
 
+  const action: KeepaliveAction = platform === 'netease' && !readOnly ? 'refresh' : 'probe'
   try {
-    if (platform === 'netease') {
+    if (action === 'refresh') {
       const { cookie, changed } = await refreshNeteaseCookie(session)
       // 硬规则：先用新 Cookie 在内存里验号，账号 ID 与本地会话一致才允许落盘。
       // 验号失败/账号不匹配时绝不覆盖原 Cookie、绝不推进 lastRefreshedAt（只由下面的 catch 标记过期）。
@@ -207,44 +204,100 @@ export async function keepalivePlatform(platform: Platform, options: KeepaliveOp
         '本地会话缺少账号 ID，无法校验刷新后的身份：拒绝落盘新 Cookie',
       )
       await verifyAccount('netease', session, cookie)
-      // 校验通过后才原子落盘：新 Cookie 与 lastRefreshedAt/已过期清除写在同一次 patchSession 里。
-      const saved = clearExpired('netease', at, {
+      // 校验通过后才原子落盘：新 Cookie 与 lastRefreshedAt/已过期清除写在同一次 CAS 里。
+      const cas = await patchSessionCas('netease', identity, {
+        ...CLEAR_EXPIRED,
         ...(changed ? { cookie } : {}),
         lastRefreshedAt: at,
         lastVerifiedAt: at,
       })
-      return result(platform, at, saved ?? session, {
-        action: 'refresh',
+      if (!cas.ok) {
+        // 阻塞验号期间用户重新扫码登录（或另一个保活已落盘）：绝不覆盖新会话，也不推进刷新时间。
+        return result(platform, at, cas.session ?? session, {
+          action,
+          ok: true,
+          expired: cas.session?.expired === true,
+          changed: false,
+          persisted: false,
+          message: '网易云会话刷新完成，但会话文件已被并发更新或换号：放弃本次写入（不覆盖新会话、不推进刷新时间）',
+        })
+      }
+      return result(platform, at, cas.session, {
+        action,
         ok: true,
         expired: false,
         changed,
+        persisted: true,
         message: changed ? '网易云会话已刷新并落盘新 Cookie（先验号后落盘）' : '网易云会话刷新成功，Cookie 未变化',
       })
     }
-    // QQ 与汽水：只读探活，绝不写任何收藏。
+    // QQ 与汽水（以及 --dry-run 下的所有平台）：只读探活，绝不写任何收藏。
     await verifyAccount(platform, session, session.cookie)
-    const saved = clearExpired(platform, at, { lastVerifiedAt: at })
-    return result(platform, at, saved ?? session, {
-      action: 'probe',
+    if (readOnly) {
+      return result(platform, at, session, {
+        action,
+        ok: true,
+        expired: false,
+        changed: false,
+        persisted: false,
+        message: '只读预览：登录态探活通过（未刷新、未改写任何会话文件）',
+      })
+    }
+    const cas = await patchSessionCas(platform, identity, { ...CLEAR_EXPIRED, lastVerifiedAt: at })
+    if (!cas.ok) {
+      return result(platform, at, cas.session ?? session, {
+        action,
+        ok: true,
+        expired: cas.session?.expired === true,
+        changed: false,
+        persisted: false,
+        message: '登录态探活通过，但会话文件已被并发更新或换号：放弃本次写入（不覆盖新会话）',
+      })
+    }
+    return result(platform, at, cas.session, {
+      action,
       ok: true,
       expired: false,
+      persisted: true,
       message: platform === 'qq' ? 'QQ 登录态探活通过（桥无续期端点，仅只读核查）' : '汽水登录态探活通过',
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (error instanceof AuthFailure) {
-      markExpired(platform, at, message)
-      const saved = loadSession(platform)
-      return result(platform, at, saved ?? session, {
-        action: platform === 'netease' ? 'refresh' : 'probe',
+      if (readOnly) {
+        // 只读预览：只在报告里提示，绝不把 expired 落盘（否则会污染后续正式执行）。
+        return result(platform, at, session, {
+          action,
+          ok: false,
+          expired: true,
+          changed: false,
+          persisted: false,
+          message: `已过期需重登（只读预览，未落盘过期标记）：${message}`,
+        })
+      }
+      const cas = await patchSessionCas(platform, identity, { expired: true, expiredAt: at, expiredReason: message })
+      if (!cas.ok) {
+        // 期间已换号/重新登录：旧 Cookie 的失效结论不能盖到新会话上。
+        return result(platform, at, cas.session ?? session, {
+          action,
+          ok: false,
+          expired: cas.session?.expired === true,
+          changed: false,
+          persisted: false,
+          message: `鉴权失效，但会话文件已被并发更新或换号：放弃过期标记（${message}）`,
+        })
+      }
+      return result(platform, at, cas.session, {
+        action,
         ok: false,
         expired: true,
+        persisted: true,
         message: `已过期需重登：${message}`,
       })
     }
     // 网络抖动、桥未启动、限流等临时异常：只告警，不标记过期，也不阻塞其他平台。
     return result(platform, at, session, {
-      action: platform === 'netease' ? 'refresh' : 'probe',
+      action,
       ok: false,
       expired: session.expired === true,
       message: `保活失败（临时异常，不判定过期）：${message}`,

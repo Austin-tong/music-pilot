@@ -122,6 +122,12 @@ export type SyncReport = {
   /** 本轮进入或保持在 checking 观察期的条目。 */
   checking: string[]
   pending: string[]
+  /**
+   * 本轮被平台明确拒绝、确认未执行的条目（写请求未发出，或平台明确拒绝且未执行）。
+   * 这些条目虽然仍按既有账本规则记 rejected/pending（回读优先），但上层绝不能把它们在本地喜欢库里
+   * 留成目标端的 pending 覆盖记录——否则重登之后的回读与补同步会被永久阻塞。
+   */
+  rejected: string[]
   skipped: Array<{ sourceId: string; state: PlanState; reason: string }>
   aborted: boolean
   abortReason: string
@@ -623,6 +629,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     suppressed: [],
     checking: [],
     pending: [],
+    rejected: [],
     skipped: [],
     aborted: false,
     abortReason: '',
@@ -799,6 +806,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         report.pending.push(sourceId)
         if (error instanceof RejectedFailure) {
           // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
+          report.rejected.push(sourceId)
           markRejected(ledger, sourceId, `重发被平台明确拒绝（未落库）：${describe(error)}`)
           markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(error)}`, index + 1)
         } else {
@@ -876,6 +884,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       if (error instanceof RejectedFailure) {
         // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。
         // 只有这一类才允许后续在回读查无后用同一凭据重发一次。
+        report.rejected.push(sourceId)
         markRejected(ledger, sourceId, `平台明确拒绝（未落库）：${describe(error)}`)
         markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(error)}`, index + 1)
       } else {

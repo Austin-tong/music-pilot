@@ -2,7 +2,7 @@
 // 硬规则：任何残缺响应（partial / 缺字段 / 空对象）、分页中断、鉴权失效都抛 Failure，
 //         调用方据此零写入中止；写入与回读前必须复核「计划阶段认定的账号」，不一致立即抛 AuthFailure。
 import { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure, type HttpClient } from './httpc.ts'
-import { Failure, check, numericId, qqMid, text, type Platform, type Track } from './core.ts'
+import { Failure, check, numericId, platformLabel, qqMid, text, type Platform, type Track } from './core.ts'
 import { jsonBody, neteaseClient, qqClient, sodaClient, sodaSearchClient } from './platforms.ts'
 
 export type Account = { platform: Platform; id: string; name: string }
@@ -21,14 +21,22 @@ export type Snapshot = { account: Account; tracks: Track[] }
 export type ExpectedAccounts = { targetAccountId: string; sourceAccountId?: string }
 
 /** 发请求前复核账号：当前账号与计划阶段不一致时抛 AuthFailure（零写入）。必须带上平台归属。 */
-function assertAccount(platform: string, current: Account, expected: ExpectedAccounts | undefined, action: string): void {
+function assertAccount(platform: Platform, current: Account, expected: ExpectedAccounts | undefined, action: string): void {
   if (!expected) return
   if (current.id !== expected.targetAccountId) {
     throw new AuthFailure(
-      `${platform} 当前账号 ${current.id} 与计划阶段认定的账号 ${expected.targetAccountId} 不一致（${action}前）：拒绝继续，零写入`,
-      platform as Platform,
+      `${platformLabel(platform)} 当前账号 ${current.id} 与计划阶段认定的账号 ${expected.targetAccountId} 不一致（${action}前）：拒绝继续，零写入`,
+      platform,
     )
   }
+}
+
+/** 把底层错误挂到新错误上，保留 cause 链：上层才能沿链定位鉴权失效的平台（authPlatformOf / isAuthFailure）。 */
+function withCause<T extends Failure>(failure: T, cause: unknown): T {
+  if (cause instanceof Error && cause !== failure) {
+    Object.defineProperty(failure, 'cause', { value: cause, enumerable: false, configurable: true, writable: true })
+  }
+  return failure
 }
 
 export interface Adapter {
@@ -51,9 +59,21 @@ function describeError(error: unknown): string {
  * 写请求尚未发出时的失败：零写入，属于「明确未落库」（RejectedFailure）。
  * 之后回读确认目标确实未收藏时，允许用同一凭据重发一次。
  */
-function notSent(platform: string, error: unknown): Failure {
+function notSent(platform: Platform, error: unknown): Failure {
   if (error instanceof RejectedFailure) return error
-  return new RejectedFailure(`${platform} 写请求尚未发出（零写入）：${describeError(error)}`)
+  const label = platformLabel(platform)
+  // 写前验号（/user/account 等）401：仍属「明确未落库」，但必须保留平台归属，
+  // 否则 watch 无法定位是哪一家过期（只报中止、不标 expired）。
+  if (isAuthFailure(error)) {
+    return withCause(
+      new AuthRejectedFailure(
+        `${label} 写请求尚未发出（零写入，鉴权失效）：${describeError(error)}`,
+        authPlatformOf(error) ?? platform,
+      ),
+      error,
+    )
+  }
+  return withCause(new RejectedFailure(`${label} 写请求尚未发出（零写入）：${describeError(error)}`), error)
 }
 
 /**
@@ -62,17 +82,24 @@ function notSent(platform: string, error: unknown): Failure {
  * - 其余一切（200 {} 残缺包络、未确认成功、5xx、超时、丢响应、空响应、非 JSON）→ UncertainFailure。
  * 绝不允许把「已发出但没确认成功」当成明确未落库：那会让用户手动移出的曲目被重新写回去。
  */
-function afterSend(platform: string, error: unknown): Failure {
+function afterSend(platform: Platform, error: unknown): Failure {
   if (error instanceof RejectedFailure) return error
+  const label = platformLabel(platform)
   if (error instanceof AuthFailure) {
     // 写路径的鉴权失效：仍属「明确未落库」，但必须保留平台归属，
     // 让上层只把这一家标为过期，绝不连坐其他平台的方向。
-    return new AuthRejectedFailure(
-      `${platform} 写请求被平台明确拒绝（鉴权失效，请求未被执行）：${describeError(error)}`,
-      error.platform ?? (platform as Platform),
+    return withCause(
+      new AuthRejectedFailure(
+        `${label} 写请求被平台明确拒绝（鉴权失效，请求未被执行）：${describeError(error)}`,
+        error.platform ?? platform,
+      ),
+      error,
     )
   }
-  return new UncertainFailure(`${platform} 写请求已发出，结果未知（不得记为未落库、不得重发）：${describeError(error)}`)
+  return withCause(
+    new UncertainFailure(`${label} 写请求已发出，结果未知（不得记为未落库、不得重发）：${describeError(error)}`),
+    error,
+  )
 }
 
 /**
@@ -99,15 +126,21 @@ function explicitReject(value: unknown, what: string): string | null {
  * 写入后的账号复核：此时写请求已经发出，查号失败（401/AuthFailure、包络残缺、网络错误）
  * 与期间切号一样，都只能判为「结果未知」——保持 pending，绝不记为未落库、绝不重发。
  */
-async function verifyAfterWrite(platform: string, adapter: { account(): Promise<Account> }, expected: ExpectedAccounts | undefined): Promise<void> {
+async function verifyAfterWrite(platform: Platform, adapter: { account(): Promise<Account> }, expected: ExpectedAccounts | undefined): Promise<void> {
+  const label = platformLabel(platform)
   let after: Account
   try {
     after = await adapter.account()
   } catch (error) {
-    throw new UncertainFailure(`${platform} 写入后复核账号失败（写请求已发出）：${describeError(error)}；写入结果未知，需人工核对`)
+    // 写后查号 401：账本语义不变（仍是「结果未知」），但必须保留 cause 链上的平台归属，
+    // 让 engine/watch 能定位并只把这一家标为 expired。
+    throw withCause(
+      new UncertainFailure(`${label} 写入后复核账号失败（写请求已发出）：${describeError(error)}；写入结果未知，需人工核对`),
+      error,
+    )
   }
   if (expected && after.id !== expected.targetAccountId) {
-    throw new UncertainFailure(`${platform} 账号在写入期间切换到 ${after.id}（计划 ${expected.targetAccountId}）：写入结果未知，需人工核对`)
+    throw new UncertainFailure(`${label} 账号在写入期间切换到 ${after.id}（计划 ${expected.targetAccountId}）：写入结果未知，需人工核对`)
   }
 }
 
@@ -334,9 +367,9 @@ class SodaAdapter implements Adapter {
     try {
       id = numericId(ref.id, '汽水曲目 ID')
       // 计划与写入之间换号必须零写入中止。
-      assertAccount('汽水', await this.account(), expected, '写入')
+      assertAccount('soda', await this.account(), expected, '写入')
     } catch (error) {
-      throw notSent('汽水', error)
+      throw notSent('soda', error)
     }
     // 写请求已离手：此后任何失败都可能是「已生效但没确认」，绝不能记为明确未落库。
     try {
@@ -348,14 +381,14 @@ class SodaAdapter implements Adapter {
       if (reject) throw new RejectedFailure(reject)
       sodaEnvelope(value, '汽水写入「我喜欢」')
     } catch (error) {
-      throw afterSend('汽水', error)
+      throw afterSend('soda', error)
     }
     // 写入后再复核：查号失败或期间换号，结果都不可信，按「结果未知」交人工核对，绝不记为成功、绝不重发。
-    await verifyAfterWrite('汽水', this, expected)
+    await verifyAfterWrite('soda', this, expected)
   }
 
   async has(ref: WriteRef, expected?: ExpectedAccounts): Promise<boolean> {
-    if (expected) assertAccount('汽水', await this.account(), expected, '回读')
+    if (expected) assertAccount('soda', await this.account(), expected, '回读')
     const snapshot = await this.favorites()
     return snapshot.tracks.some((track) => track.id === ref.id)
   }
@@ -432,9 +465,9 @@ class NeteaseAdapter implements Adapter {
       id = numericId(ref.id, '网易云曲目 ID')
       csrf = /(?:^|;\s*)__csrf=([^;\s]+)/.exec(this.cookie)?.[1]
       // 计划与写入之间换号必须零写入中止。
-      assertAccount('网易云', await this.account(), expected, '写入')
+      assertAccount('netease', await this.account(), expected, '写入')
     } catch (error) {
-      throw notSent('网易云', error)
+      throw notSent('netease', error)
     }
     // 写请求已离手：此后任何失败都可能是「已生效但没确认」，绝不能记为明确未落库。
     try {
@@ -443,15 +476,15 @@ class NeteaseAdapter implements Adapter {
       if (reject) throw new RejectedFailure(reject)
       neteaseEnvelope(value, '网易云写入「我喜欢」')
     } catch (error) {
-      throw afterSend('网易云', error)
+      throw afterSend('netease', error)
     }
     // 写入后再复核：查号失败或期间换号，结果都不可信，按「结果未知」交人工核对，绝不记为成功、绝不重发。
-    await verifyAfterWrite('网易云', this, expected)
+    await verifyAfterWrite('netease', this, expected)
   }
 
   async has(ref: WriteRef, expected?: ExpectedAccounts): Promise<boolean> {
     const account = await this.account()
-    assertAccount('网易云', account, expected, '回读')
+    assertAccount('netease', account, expected, '回读')
     const list = neteaseEnvelope(await this.client.get('/likelist', { uid: account.id }), '网易云「我喜欢」回读', false, ['ids'])
     return arr(list.ids, '网易云「我喜欢」回读 ID 列表').some((value) => String(value) === ref.id)
   }
@@ -550,16 +583,16 @@ class QqAdapter implements Adapter {
       id = qqMid(ref.id)
       // 计划阶段认定的目标账号必须一路透传。
       const account = await this.account()
-      assertAccount('QQ', account, expected, '写入')
+      assertAccount('qq', account, expected, '写入')
       const session = qqEnvelope(await this.client.get('/api/qq/playback/session'), 'QQ 播放会话', ['accountToken'])
       accountToken = text(session.accountToken)
       check(accountToken.length > 0, 'QQ 桥未提供 accountToken，写入已拒绝')
       // 2) 取到会话票据之后、真正发写请求之前再复核一次：
       //    桥在这两步之间切号时，写入会落到错误账号，必须零写入中止。
       again = await this.account()
-      assertAccount('QQ', again, expected, '写入')
+      assertAccount('qq', again, expected, '写入')
     } catch (error) {
-      throw notSent('QQ', error)
+      throw notSent('qq', error)
     }
     // 3) 写请求已离手：此后任何失败都可能是「已生效但没确认」，绝不能记为明确未落库。
     try {
@@ -579,16 +612,16 @@ class QqAdapter implements Adapter {
       const result = qqEnvelope(value, 'QQ 写入「我喜欢」', ['success', 'liked'])
       check(result.success === true && result.liked === true, 'QQ 桥未确认收藏成功')
     } catch (error) {
-      throw afterSend('QQ', error)
+      throw afterSend('qq', error)
     }
     // 4) 写入后再复核：查号失败（401/AuthFailure、包络残缺）或期间切号，结果都不可信，
     //    按「结果未知」交人工核对，绝不记为成功、绝不重发。
-    await verifyAfterWrite('QQ', this, expected)
+    await verifyAfterWrite('qq', this, expected)
   }
 
   async has(ref: WriteRef, expected?: ExpectedAccounts): Promise<boolean> {
     const id = qqMid(ref.id)
-    if (expected) assertAccount('QQ', await this.account(), expected, '回读')
+    if (expected) assertAccount('qq', await this.account(), expected, '回读')
     const result = qqEnvelope(
       await this.client.post('/api/qq/song/like/check', undefined, jsonBody({ ids: [id] })),
       'QQ 收藏状态回读',

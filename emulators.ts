@@ -188,6 +188,11 @@ export class Emulator {
   readonly faults: Faults = emptyFaults()
   readonly stats: Stats = emptyStats()
   base = ''
+  /**
+   * 测试钩子：每个请求进入时调用（await），可用于在「阻塞验号期间」并发改写会话文件，
+   * 复现「保活刷新覆盖并发新登录」与「并发换号」等时序。仅供自测使用。
+   */
+  onRequest: ((info: { method: string; path: string; platform: PlatformName | null }) => void | Promise<void>) | null = null
   private server: ReturnType<typeof createServer> | null = null
   /** 游标异常注入用：服务端自己往前翻页，但对外永远返回同一个游标字符串。 */
   private sodaRepeatOffset = 0
@@ -267,6 +272,7 @@ export class Emulator {
     }
 
     const platform = this.platformOf(path)
+    if (this.onRequest) await this.onRequest({ method, path, platform })
     if (!platform) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: `未知路径 ${path}` }))

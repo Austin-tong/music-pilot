@@ -225,13 +225,13 @@ async function cmdLogin(positional: string[], flags: Record<string, string | boo
     if (poll.status === 'failed') fail(`扫码失败：${poll.message}`)
     const cookie = poll.cookie
     if (!cookie) fail('扫码已确认但未拿到会话 Cookie，请重新扫码')
-    const saved = saveSession(platform, cookie, {
+    const saved = await saveSession(platform, cookie, {
       ...(handle.qq?.bridgeCookie ? { bridgeCookie: handle.qq.bridgeCookie } : {}),
       ...(poll.nickname ? { nickname: poll.nickname } : {}),
     })
     const adapter = adapterFor(platform, { cookie: saved.cookie, bridgeCookie: saved.bridgeCookie })
     const account = await adapter.account()
-    saveSession(platform, saved.cookie, {
+    await saveSession(platform, saved.cookie, {
       ...(saved.bridgeCookie ? { bridgeCookie: saved.bridgeCookie } : {}),
       nickname: poll.nickname ?? account.name,
       accountId: account.id,
@@ -338,7 +338,7 @@ async function cmdSync(positional: string[], flags: Record<string, string | bool
     ...(only ? { only } : {}),
   })
   // 每次同步结束都原子更新本地统一喜欢库：任一平台新增喜欢 → 同步到其他平台 + 同步到本地记录。
-  const library = updateLibraryFromReport(report)
+  const library = await updateLibraryFromReport(report)
   if (flags.json === true) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
   } else {

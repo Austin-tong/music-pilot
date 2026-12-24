@@ -3,7 +3,7 @@
 // 便于回答「这首我在哪些平台有、哪个平台还没铺开、哪个平台被抑制了」。
 // 这里只做本地记录与合并，绝不向任何平台发请求；写入平台的动作仍只由 engine.ts 负责。
 import { Failure, PLATFORMS, artistKeys, check, norm, type Platform, type Track } from './core.ts'
-import { loadJson, saveJson, statePath } from './store.ts'
+import { loadJson, saveJson, statePath, withScopeLock } from './store.ts'
 import type { Plan, SyncReport } from './engine.ts'
 
 /** 各平台记录的状态：只描述「本地已知的事实」，不代表平台侧一定如此。 */
@@ -26,6 +26,12 @@ export const LIBRARY_STATUSES: readonly LibraryStatus[] = ['present', 'synced', 
 export type LibraryPlatformRecord = {
   platform: Platform
   trackId: string
+  /**
+   * 这条记录属于哪个账号（平台账号 ID）。
+   * 覆盖判断按「平台 + 账号」维度：换账号后旧账号的记录不能算作新账号已覆盖，否则会漏补。
+   * 老版本落盘、无法得知账号的记录为 undefined（按「已覆盖」保守处理，绝不盲目重写）。
+   */
+  accountId?: string
   title: string
   artist: string
   album: string
@@ -92,6 +98,7 @@ function parsePlatformRecord(platform: string, value: unknown): LibraryPlatformR
   return {
     platform: platform as Platform,
     trackId: value.trackId,
+    accountId: typeof value.accountId === 'string' && value.accountId.length > 0 ? value.accountId : undefined,
     title: typeof value.title === 'string' ? value.title : '',
     artist: typeof value.artist === 'string' ? value.artist : '',
     album: typeof value.album === 'string' ? value.album : '',
@@ -146,6 +153,19 @@ export function saveLibrary(library: Library, now = Date.now()): void {
   saveJson(libraryFile(), library, 0o600)
 }
 
+/**
+ * 在文件锁内对本地喜欢库做一次「读—改—写」：锁内重读磁盘最新内容，job 返回后再原子落盘（0600 + rename）。
+ * 并发的 Watch 与 Web 同步必须都走这里，绝不能各自拿旧内存快照整份覆写（否则后写者会丢掉先写者的记录）。
+ */
+export async function mutateLibrary<T>(job: (library: Library) => T, now = Date.now()): Promise<T> {
+  return withScopeLock('library', async () => {
+    const library = openLibrary()
+    const value = job(library)
+    saveLibrary(library, now)
+    return value
+  })
+}
+
 /** 规范键：归一化歌名 + 排序后的艺人键 + 时长秒数（时长缺失时记 na）。 */
 export function canonicalKey(track: Track): string {
   return `${titleArtistKey(track)}|${track.ms > 0 ? String(Math.round(track.ms / 1000)) : 'na'}`
@@ -172,9 +192,14 @@ export function findTrack(library: Library, track: Track): LibraryTrack | undefi
   return library.tracks.find((entry) => isSameEntry(entry, track))
 }
 
-/** 某平台是否已经记录了这首曲目（按平台曲目 ID 精确匹配）。 */
-export function hasPlatformTrack(library: Library, platform: Platform, track: Track): boolean {
-  return library.tracks.some((entry) => entry.platforms[platform]?.trackId === track.id)
+/** 某平台是否已经记录了这首曲目（按平台曲目 ID 精确匹配；给出 accountId 时还要求记录属于同一账号）。 */
+export function hasPlatformTrack(library: Library, platform: Platform, track: Track, accountId?: string): boolean {
+  return library.tracks.some((entry) => {
+    const record = entry.platforms[platform]
+    if (record?.trackId !== track.id) return false
+    if (accountId === undefined || record.accountId === undefined) return true
+    return record.accountId === accountId
+  })
 }
 
 const NEVER_DOWNGRADE: readonly LibraryStatus[] = ['present', 'synced', 'checking', 'suppressed', 'pending']
@@ -183,7 +208,14 @@ const NEVER_DOWNGRADE: readonly LibraryStatus[] = ['present', 'synced', 'checkin
  * 记录一次观测：某个平台上这首曲目处于某个状态。
  * 规则：新的观测覆盖旧的；唯一例外是「不确定」不会把已经明确的状态（已存在/已同步/抑制等）改回去。
  */
-export function observeTrack(library: Library, platform: Platform, track: Track, status: LibraryStatus, now = Date.now()): LibraryTrack {
+export function observeTrack(
+  library: Library,
+  platform: Platform,
+  track: Track,
+  status: LibraryStatus,
+  now = Date.now(),
+  accountId?: string,
+): LibraryTrack {
   let entry = findTrack(library, track)
   if (!entry) {
     entry = {
@@ -206,6 +238,7 @@ export function observeTrack(library: Library, platform: Platform, track: Track,
   entry.platforms[platform] = {
     platform,
     trackId: track.id,
+    accountId: accountId ?? previous?.accountId,
     title: track.title,
     artist: track.artist,
     album: track.album,
@@ -217,11 +250,17 @@ export function observeTrack(library: Library, platform: Platform, track: Track,
 }
 
 /** 把某平台当前「我喜欢」快照整体记为 present，返回本次新见到的曲目数（用于判断是否有新增喜欢）。 */
-export function recordSnapshot(library: Library, platform: Platform, tracks: readonly Track[], now = Date.now()): number {
+export function recordSnapshot(
+  library: Library,
+  platform: Platform,
+  tracks: readonly Track[],
+  now = Date.now(),
+  accountId?: string,
+): number {
   let fresh = 0
   for (const track of tracks) {
-    if (!hasPlatformTrack(library, platform, track)) fresh += 1
-    observeTrack(library, platform, track, 'present', now)
+    if (!hasPlatformTrack(library, platform, track, accountId)) fresh += 1
+    observeTrack(library, platform, track, 'present', now, accountId)
   }
   return fresh
 }
@@ -230,20 +269,26 @@ export function recordSnapshot(library: Library, platform: Platform, tracks: rea
  * 只读地数一数「某平台快照里有几首是本地库还没见过的」——绝不修改库、绝不推进任何「已见」游标。
  * --dry-run 必须用它：预览绝不能污染后续正式执行的增量判断。
  */
-export function countFresh(library: Library, platform: Platform, tracks: readonly Track[]): number {
+export function countFresh(library: Library, platform: Platform, tracks: readonly Track[], accountId?: string): number {
   let fresh = 0
   for (const track of tracks) {
-    if (!hasPlatformTrack(library, platform, track)) fresh += 1
+    if (!hasPlatformTrack(library, platform, track, accountId)) fresh += 1
   }
   return fresh
 }
 /**
- * 某个方向（from → to）里，源端快照中「目标平台还没有任何本地记录」的曲目。
- * 目标端一旦有记录（present/synced/checking/suppressed/pending/uncertain），
- * 就说明这个方向以前已经处理过这一首，本轮不再重复触发（零模型调用、零写入）。
+ * 某个方向（from → to）里，源端快照中「目标平台（的该账号）还没有任何本地记录」的曲目。
+ * 目标端一旦有记录（present/synced/checking/suppressed/pending/uncertain），就说明这个方向以前已经处理过这一首，
+ * 本轮不再重复触发（零模型调用、零写入）。
+ * 给出 toAccountId 时按账号维度判断：换到新账号后，旧账号留下的记录不算覆盖，新账号自动补齐。
  */
-export function uncoveredForTarget(library: Library, to: Platform, tracks: readonly Track[]): Track[] {
-  return tracks.filter((track) => findTrack(library, track)?.platforms[to] === undefined)
+export function uncoveredForTarget(library: Library, to: Platform, tracks: readonly Track[], toAccountId?: string): Track[] {
+  return tracks.filter((track) => {
+    const record = findTrack(library, track)?.platforms[to]
+    if (record === undefined) return true
+    if (toAccountId === undefined || record.accountId === undefined) return false
+    return record.accountId !== toAccountId
+  })
 }
 function targetStatus(state: Plan['items'][number]['state'], written: boolean): LibraryStatus | null {
   if (written) return 'synced'
@@ -270,37 +315,47 @@ function targetStatus(state: Plan['items'][number]['state'], written: boolean): 
 
 /** 把一次只读计划记进库里：源平台记 present，目标平台按计划状态记（ready 不记，因为什么都没发生）。 */
 export function recordPlan(library: Library, plan: Plan, now = Date.now()): void {
+  const sourceAccountId = plan.sourceAccount.id
+  const targetAccountId = plan.targetAccount.id
   for (const item of plan.items) {
-    observeTrack(library, plan.from, item.source, 'present', now)
+    observeTrack(library, plan.from, item.source, 'present', now, sourceAccountId)
     const status = targetStatus(item.state, false)
-    if (status && item.target) observeTrack(library, plan.to, item.target, status, now)
+    if (status && item.target) observeTrack(library, plan.to, item.target, status, now, targetAccountId)
   }
 }
 
-/** 把一次同步结果记进库里：写入/回读确认记 synced，抑制、观察期、待确认、不确定分别落位。 */
+/**
+ * 把一次同步结果记进库里：写入/回读确认记 synced，抑制、观察期、待确认、不确定分别落位。
+ * 明确被拒绝（确认未执行，例如 /like 401）的曲目不在目标端留任何记录：
+ * 留着 pending 会让重登后的回读与补同步被永久阻塞；写后结果未知的仍记 pending（绝不盲重发）。
+ */
 export function recordReport(library: Library, report: SyncReport, now = Date.now()): void {
   const written = new Set([...report.written, ...report.confirmedByReadback])
   const suppressed = new Set(report.suppressed)
   const checking = new Set(report.checking)
   const pending = new Set(report.pending)
+  const rejected = new Set(report.rejected ?? [])
+  const sourceAccountId = report.plan.sourceAccount.id
+  const targetAccountId = report.plan.targetAccount.id
   for (const item of report.plan.items) {
     const sourceId = item.source.id
-    observeTrack(library, report.plan.from, item.source, 'present', now)
+    observeTrack(library, report.plan.from, item.source, 'present', now, sourceAccountId)
+    if (rejected.has(sourceId)) continue
     let status: LibraryStatus | null
     if (suppressed.has(sourceId)) status = 'suppressed'
     else if (checking.has(sourceId)) status = 'checking'
     else if (pending.has(sourceId)) status = 'pending'
     else status = targetStatus(item.state, written.has(sourceId))
-    if (status && item.target) observeTrack(library, report.plan.to, item.target, status, now)
+    if (status && item.target) observeTrack(library, report.plan.to, item.target, status, now, targetAccountId)
   }
 }
 
-/** 一次同步结束后原子更新本地喜欢库；返回更新后的库（便于调用方继续读）。 */
-export function updateLibraryFromReport(report: SyncReport, now = Date.now()): Library {
-  const library = openLibrary()
-  recordReport(library, report, now)
-  saveLibrary(library, now)
-  return library
+/** 一次同步结束后在文件锁内原子更新本地喜欢库；返回更新后的库（便于调用方继续读）。 */
+export async function updateLibraryFromReport(report: SyncReport, now = Date.now()): Promise<Library> {
+  return mutateLibrary((library) => {
+    recordReport(library, report, now)
+    return library
+  }, now)
 }
 
 export function librarySummary(library: Library): LibrarySummary {

@@ -224,12 +224,12 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     }
     if (!poll.cookie) throw new Failure('扫码已确认但未拿到会话 Cookie，请重新扫码')
     const platform = entry.handle.platform
-    const saved = saveSession(platform, poll.cookie, {
+    const saved = await saveSession(platform, poll.cookie, {
       ...(entry.handle.qq?.bridgeCookie ? { bridgeCookie: entry.handle.qq.bridgeCookie } : {}),
       ...(poll.nickname ? { nickname: poll.nickname } : {}),
     })
     const account = await adapterFor(platform, { cookie: saved.cookie, bridgeCookie: saved.bridgeCookie }).account()
-    saveSession(platform, saved.cookie, {
+    await saveSession(platform, saved.cookie, {
       ...(saved.bridgeCookie ? { bridgeCookie: saved.bridgeCookie } : {}),
       nickname: poll.nickname ?? account.name,
       accountId: account.id,
@@ -262,7 +262,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     })
     // 与 CLI（cli.ts cmdSync）保持一致：每次同步结束都原子更新本地统一喜欢库 state/library.json，
     // 任一平台新增喜欢 → 同步到其他平台 + 同步到本地记录。
-    const library = updateLibraryFromReport(report)
+    const library = await updateLibraryFromReport(report)
     return send(res, 200, { ok: true, report, library: librarySummary(library) })
   }
   send(res, 404, { ok: false, error: `未知接口：${method} ${path}` })

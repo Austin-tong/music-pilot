@@ -16,7 +16,7 @@ import {
   type SodaPassportSession,
 } from './platforms.ts'
 import { checkQqQr, createQqQr } from './qqr.ts'
-import { loadJson, saveJson, sessionFile } from './store.ts'
+import { loadJson, saveJson, sessionFile, withScopeLock } from './store.ts'
 
 export type QrStatus = 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'failed'
 
@@ -66,20 +66,45 @@ export type StoredSession = {
   expiredReason?: string
 }
 
+export type SessionPatch = Partial<
+  Pick<StoredSession, 'cookie' | 'lastRefreshedAt' | 'lastVerifiedAt' | 'expired' | 'expiredAt' | 'expiredReason'>
+>
 /**
- * 只更新会话文件里的保活元数据，保留登录时间、账号与 Cookie。
+ * 会话身份快照：CAS 只认「登录身份」（Cookie + 账号 ID + 登录时间），不认保活元数据时间戳。
+ * 保活元数据（lastRefreshedAt 等）允许在锁内基于磁盘最新会话合并，绝不因此判为「已换号」。
+ */
+export type SessionIdentity = { cookie: string; accountId: string | null; savedAt: number }
+export function sessionIdentity(session: StoredSession): SessionIdentity {
+  return { cookie: session.cookie, accountId: session.accountId ?? null, savedAt: session.savedAt }
+}
+export type SessionCas =
+  | { ok: true; session: StoredSession }
+  /** ok=false：磁盘会话已不存在（missing），或已被并发更新/换号（changed）——本次写入必须放弃。 */
+  | { ok: false; session: StoredSession | null; reason: 'missing' | 'changed' }
+function sessionScope(platform: Platform): string {
+  return `session:${platform}`
+}
+/**
+ * 只更新会话文件里的保活元数据（保留登录时间、账号与未提及的字段），并且是「比较并交换」：
+ * 1) 先拿会话作用域文件锁（进程内队列 + 跨进程文件锁），与扫码登录的写入串行；
+ * 2) 锁内重读磁盘最新会话，与调用方手里的身份快照逐项比对；
+ * 3) 只要 Cookie / 账号 ID / 登录时间任意一项变了（期间有人重新扫码登录或换了号），
+ *    就直接放弃本次写入，绝不把旧账号的 Cookie 或旧刷新时间盖到新会话上。
  * 原子落盘（临时文件 + rename），权限 0600。
  */
-export function patchSession(
-  platform: Platform,
-  patch: Partial<Pick<StoredSession, 'cookie' | 'lastRefreshedAt' | 'lastVerifiedAt' | 'expired' | 'expiredAt' | 'expiredReason'>>,
-): StoredSession | null {
-  const session = loadSession(platform)
-  if (!session) return null
-  const next: StoredSession = { ...session, ...patch }
-  check(typeof next.cookie === 'string' && next.cookie.length > 0, '会话 Cookie 为空，拒绝保存')
-  saveJson(sessionFile(platform), next)
-  return next
+export async function patchSessionCas(platform: Platform, expected: SessionIdentity, patch: SessionPatch): Promise<SessionCas> {
+  return withScopeLock(sessionScope(platform), async () => {
+    const current = loadSession(platform)
+    if (!current) return { ok: false, session: null, reason: 'missing' }
+    const identity = sessionIdentity(current)
+    if (identity.cookie !== expected.cookie || identity.accountId !== expected.accountId || identity.savedAt !== expected.savedAt) {
+      return { ok: false, session: current, reason: 'changed' }
+    }
+    const next: StoredSession = { ...current, ...patch }
+    check(typeof next.cookie === 'string' && next.cookie.length > 0, '会话 Cookie 为空，拒绝保存')
+    saveJson(sessionFile(platform), next)
+    return { ok: true, session: next }
+  })
 }
 
 const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const
@@ -410,7 +435,16 @@ export async function pollQr(handle: QrHandle): Promise<QrPoll> {
 
 // ───────────────────────── 会话保存与读取 ─────────────────────────
 
-export function saveSession(platform: Platform, cookie: string, extra: { bridgeCookie?: string; accountId?: string; nickname?: string } = {}): StoredSession {
+/**
+ * 扫码登录成功后整体覆盖会话文件（保活元数据随之清空）。
+ * 与保活的 CAS 写入共用同一把会话作用域锁：正在进行的旧刷新要么先落盘、要么在锁内被发现已换号而放弃，
+ * 绝不会在登录之后把旧账号的 Cookie 写回来。
+ */
+export async function saveSession(
+  platform: Platform,
+  cookie: string,
+  extra: { bridgeCookie?: string; accountId?: string; nickname?: string } = {},
+): Promise<StoredSession> {
   check(cookie.trim().length > 0, '会话 Cookie 为空，拒绝保存')
   const session: StoredSession = {
     platform,
@@ -421,8 +455,10 @@ export function saveSession(platform: Platform, cookie: string, extra: { bridgeC
     savedAt: Date.now(),
     source: 'qr',
   }
-  saveJson(sessionFile(platform), session)
-  return session
+  return withScopeLock(sessionScope(platform), async () => {
+    saveJson(sessionFile(platform), session)
+    return session
+  })
 }
 
 export function loadSession(platform: Platform): StoredSession | null {
