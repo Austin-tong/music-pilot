@@ -6,7 +6,7 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RateLimitedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
+import { RateLimitedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from '../platforms/httpc.ts'
 import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
 import {
   adapterFor,
@@ -16,17 +16,17 @@ import {
   type Found,
   type Snapshot,
   type WriteRef,
-} from './adapters.ts'
+} from '../platforms/adapters.ts'
 import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
-import { requireSession } from './login.ts'
-import { sodaClient } from './platforms.ts'
+import { requireSession } from '../platforms/login.ts'
+import { sodaClient } from '../platforms/platforms.ts'
 import {
   readSodaPlaylistTracks,
   resolveSodaSelection,
   selectionKey,
   selectionLabel,
   type SodaSelection,
-} from './soda-select.ts'
+} from '../platforms/soda-select.ts'
 import {
   CHECKING_MISS_LIMIT,
   MAX_ATTEMPTS,

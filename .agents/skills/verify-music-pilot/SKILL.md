@@ -54,7 +54,7 @@ launch "$LOG_DIR/qq-bridge.log" "server/index.ts" \
   "$HOME/.local/share/music-pilot-bridges/qq-bridge" \
   env PORT=3300 node --import tsx server/index.ts
 # Music Pilot 控制台（仅监听 127.0.0.1）
-launch "$LOG_DIR/music-pilot-serve.log" "cli.ts serve" "$REPO" node cli.ts serve --port 8730
+launch "$LOG_DIR/music-pilot-serve.log" "src/cli.ts serve" "$REPO" node src/cli.ts serve --port 8730
 ```
 **就绪判定（缺一不可）**
 | 服务 | 判定 |
@@ -80,15 +80,15 @@ run 01-doctor.txt bash .agents/skills/verify-music-pilot/bin/doctor.sh --require
 脚本不写任何状态、不带凭证、不联网到平台（只探本机桥与本地会话文件）。它做四件事：
 1. Node 版本 ≥ 22.18（原生 TS 类型擦除的硬要求）。
 2. 三个端口的可达性（`curl --noproxy '*'`）。
-3. `node cli.ts doctor --json`，解析 `platforms[].bridgeReachable`、`trust`、`logged`、`sessions[].expired`、`state.mode`、`blockers`。
+3. `node src/cli.ts doctor --json`，解析 `platforms[].bridgeReachable`、`trust`、`logged`、`sessions[].expired`、`state.mode`、`blockers`。
 4. 给出结论：`可驱动只读` / `可驱动只读+写入` / `不可驱动：<原因>`；前两者退出码 0，后者非零。
 
-**fail-closed**：`node` / `timeout` / `curl` 缺任何一个、`cli.ts doctor --json` 非零退出或输出无法解析、缺 `platforms` 数组——都判「不可驱动」并以非零退出；`--require-write` 下只有「可驱动只读+写入」才返回 0。
+**fail-closed**：`node` / `timeout` / `curl` 缺任何一个、`src/cli.ts doctor --json` 非零退出或输出无法解析、缺 `platforms` 数组——都判「不可驱动」并以非零退出；`--require-write` 下只有「可驱动只读+写入」才返回 0。
 **blockers 的读法**：`汽水写请求缺少签名服务` 只挡汽水写入，预览与另两个平台照测；`本地 qq 桥不可达` 挡 QQ 的一切；`会话已过期` 挡该平台一切，需重新扫码。
 
 ## Drive
 驱动面有三个，验收尽量用 CLI（输出最稳定、可落证据），页面行为用 HTTP 接口或真实浏览器复核：
-- **CLI**：`node cli.ts <子命令>`，子命令 `directions / status / login / select / preview / preview-all / sync / serve / watch / library / doctor`。退出码语义：`0` 成功、`1` 业务失败（`Failure`，含空 `--only`）、`2` 用法错误（`sync` 不带 `--yes` 只预览后退出 2）、`3` 同步被中止、`4` 鉴权失效（`AuthFailure`）。
+- **CLI**：`node src/cli.ts <子命令>`，子命令 `directions / status / login / select / preview / preview-all / sync / serve / watch / library / doctor`。退出码语义：`0` 成功、`1` 业务失败（`Failure`，含空 `--only`）、`2` 用法错误（`sync` 不带 `--yes` 只预览后退出 2）、`3` 同步被中止、`4` 鉴权失效（`AuthFailure`）。
 - **控制台 HTTP**：`http://127.0.0.1:8730/api/...`（`GET|POST /api/llm/config`、`POST /api/llm/test`、`/api/directions`、`/api/status?probe=1`、`/api/watch-state`、`/api/soda/state`、`POST /api/soda/select`、`POST /api/login/start`、`POST /api/login/poll`、`POST /api/preview`、`POST /api/preview-all`、`POST /api/sync`）。`/api/sync` 必须带 `confirm: true`，否则被拒；**它只接受 `confirm`/`from`/`to`/`searchLimit`，不支持 `--only`**——单曲验收只能走 CLI，别用网页同步代替（会变成整向写入）。
 - **浏览器页面**：`http://127.0.0.1:8730/`，登录按钮句柄 `data-login="soda|netease|qq"`。
 
@@ -97,7 +97,7 @@ run 01-doctor.txt bash .agents/skills/verify-music-pilot/bin/doctor.sh --require
 - 曲目：平台真实 ID（网易云数字 ID、QQ 的 mid 如 `003TLWoN0gQnP5`、汽水曲目 ID）。计划条目里目标 ID 读 `item.target.id`（写入引用 `item.ref.id`），**没有 `targetId` 字段**；`report.written` 是**源**曲目 ID；watch 的 `directions[].written` 是**条数**不是 ID 列表。
 - 歌单：网易云「喜欢的音乐」= `/user/playlist` 里 `specialType=5` 且 `userId ?? creator.userId` 等于当前 uid 的那一个，**动态发现，不要写死本机 ID**；QQ 喜欢列表固定 `qq-liked:201`。
 - 账本：`state/ledgers/<scope>.json`，`scope` 是 `plan.scope`（`scopeOf` 的 32 位 sha256），**不是** `<源>2<目标>.json`；汽水作源时 `scope` 还包含选单键（`system` / `playlist:<id>`），**换选单就换账本文件**。
-- 汽水选单：源侧前置护栏——`node cli.ts select soda --list` / `GET /api/soda/state` 只读；`--confirm-system`、`--playlist <ID> --confirm [--i-verified]`、`--clear` 与 `POST /api/soda/select` 会写 `state/selections/soda.json`（本地状态写入，需备份与复原）。没有有效选单时汽水作源的方向直接 `Failure` 零写入中止，绝不凭歌单名自动选（详见 `features/preview.md`）。
+- 汽水选单：源侧前置护栏——`node src/cli.ts select soda --list` / `GET /api/soda/state` 只读；`--confirm-system`、`--playlist <ID> --confirm [--i-verified]`、`--clear` 与 `POST /api/soda/select` 会写 `state/selections/soda.json`（本地状态写入，需备份与复原）。没有有效选单时汽水作源的方向直接 `Failure` 零写入中止，绝不凭歌单名自动选（详见 `features/preview.md`）。
 - 其它状态：喜欢库 `state/library.json`（`tracks[].platforms.<平台>.trackId`）、游标 `state/watch-cursors.json`、会话 `state/sessions/<平台>.json`、汽水选单 `state/selections/soda.json`、锁 `state/locks/`、二维码 `state/qr/<平台>.png`。
 
 **只读 vs 写入**

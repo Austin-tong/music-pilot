@@ -4,19 +4,19 @@
 
 ## 流程
 
-1. **开分支**：从 `main` 切特性分支，命名用 `feat/`、`fix/`、`chore/`、`docs/` 前缀。
+1. **开分支**：从 `main` 切特性分支，命名用 `feat/`、`fix/`、`chore/`、`docs/`、`refactor/` 等前缀。
    ```bash
    git checkout main && git pull
    git checkout -b fix/pending-resend
    ```
-2. **本地开发**：零运行时依赖；`node_modules/` 只用于类型检查（`npm ci` 可重建）。
+2. **本地开发**：Node.js ≥ 22.18，`npm ci` 安装构建和类型检查依赖。`npm run dev` 直接运行源码；`npm run build` 生成无 npm 运行时依赖的 `dist/`，供 `npm start` 和 `npm run cli -- ...` 使用。
 3. **本地自测必须全绿**：
    ```bash
    npm ci
-   npx tsc --noEmit
-   bash verify.sh      # 语法闸门 + 类型检查 + 22 场景 / 557 断言 + 六向入口 + 仓库自检
+   npm run typecheck
+   npm run verify      # 语法闸门 + 类型检查与构建 + 离线自测 + 编译产物冒烟 + 仓库自检
    ```
-   改了 `formal/*.tla` 或核心状态机（`engine.ts` / `ledger.ts` / `store.ts` / `adapters.ts` / `soda-select.ts` / `httpc.ts`）时，另外用 `tla2tools.jar` 1.7.4 在 `formal/` 复跑 CI 的三条核心配置：
+   改了 `formal/*.tla` 或核心状态机（`src/core/engine.ts` / `src/core/ledger.ts` / `src/core/store.ts` / `src/platforms/adapters.ts` / `src/platforms/soda-select.ts` / `src/platforms/httpc.ts`）时，另外用 `tla2tools.jar` 1.7.4 在 `formal/` 复跑 CI 的三条核心配置：
    ```bash
    java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config Sync-ci.cfg Sync.tla
    java -cp /path/to/tla2tools.jar tlc2.TLC -workers 1 -config Race-ci-web.cfg Race.tla
@@ -31,7 +31,7 @@
 ## 硬性约束
 
 - 离线自测只连 `127.0.0.1` 仿真器；**禁止**在任何测试、脚本、日志中触碰真实音乐账号或真实收藏。
-- 禁止提交真实 Cookie / 会话 / 账号 / 歌单私密数据（见 `SECURITY.md`）；`state/`、`selftest-report.json`、`*.jar` 已被 `.gitignore` 排除。
+- 禁止提交真实 Cookie / 会话 / 账号 / 歌单私密数据（见 `SECURITY.md`）；`dist/`、`state/`、`selftest-report.json`、`*.jar` 已被 `.gitignore` 排除。
 - 只增不删：同步方向永远只有 `target.add`，不得引入删除/取消收藏的调用路径。
 - 判据不成立一律零写入并说明原因；「结果未知」绝不当作「未执行」。
-- `verify.sh` 第 1 步要求所有 `*.ts` 能被 Node 直接擦除类型运行：禁止 `enum`、参数属性等不被擦除支持的语法。
+- `verify.sh` 第 1 步要求 `src/` 和 `tests/` 下的 TypeScript 能被 Node 直接擦除类型运行：禁止 `enum`、参数属性等不被擦除支持的语法。

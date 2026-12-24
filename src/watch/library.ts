@@ -2,9 +2,9 @@
 // 以「用户」为中心而不是以「平台」为中心：同一首录音在三个平台上的记录归到同一条曲目下，
 // 便于回答「这首我在哪些平台有、哪个平台还没铺开、哪个平台被抑制了」。
 // 这里只做本地记录与合并，绝不向任何平台发请求；写入平台的动作仍只由 engine.ts 负责。
-import { Failure, PLATFORMS, artistKeys, check, norm, type Platform, type Track } from './core.ts'
-import { loadJson, saveJson, statePath, withScopeLock } from './store.ts'
-import type { Plan, SyncReport } from './engine.ts'
+import { Failure, PLATFORMS, artistKeys, check, norm, type Platform, type Track } from '../core/core.ts'
+import { loadJson, saveJson, statePath, withScopeLock } from '../core/store.ts'
+import type { Plan, SyncReport } from '../core/engine.ts'
 
 /** 各平台记录的状态：只描述「本地已知的事实」，不代表平台侧一定如此。 */
 export type LibraryStatus =

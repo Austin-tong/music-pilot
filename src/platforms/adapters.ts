@@ -2,7 +2,7 @@
 // 硬规则：任何残缺响应（partial / 缺字段 / 空对象）、分页中断、鉴权失效都抛 Failure，
 //         调用方据此零写入中止；写入与回读前必须复核「计划阶段认定的账号」，不一致立即抛 AuthFailure。
 import { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure, type HttpClient, type Query } from './httpc.ts'
-import { Failure, check, numericId, platformLabel, qqMid, text, type Platform, type Track } from './core.ts'
+import { Failure, check, numericId, platformLabel, qqMid, text, type Platform, type Track } from '../core/core.ts'
 import { jsonBody, neteaseClient, qqClient, sodaClient, sodaSearchClient } from './platforms.ts'
 
 export type Account = { platform: Platform; id: string; name: string }
@@ -664,7 +664,7 @@ class QqAdapter implements Adapter {
       if (expectedId !== undefined) check(String(status.userId) === expectedId, 'QQ 桥当前账号与本地会话账号不一致，拒绝继续')
       return
     }
-    check(this.musicCookie.trim().length > 0, 'QQ 尚未登录，请先执行：node cli.ts login qq')
+    check(this.musicCookie.trim().length > 0, 'QQ 尚未登录，请先执行：npm run cli -- login qq')
     const result = qqEnvelope(
       await this.client.post('/api/qq/login/cookie', undefined, jsonBody({ cookie: this.musicCookie })),
       'QQ 桥写入登录票据',

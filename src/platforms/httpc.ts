@@ -1,7 +1,7 @@
 // 唯一出口的 HTTP 客户端：Cookie 罐、零信任失败处理、可选应用级签名。
 // 规则：网络错误、401/403、非 2xx、空响应体、非 JSON 一律抛 Failure，绝不返回空结果。
 import { createHash } from 'node:crypto'
-import { Failure, check, type Platform } from './core.ts'
+import { Failure, check, type Platform } from '../core/core.ts'
 
 /**
  * 鉴权失效（401/403、会话过期、账号漂移）。

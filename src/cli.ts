@@ -3,11 +3,11 @@
 import { spawn } from 'node:child_process'
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { DIRECTIONS, Failure, isPlatform, platformLabel, type Platform } from './core.ts'
-import { encode, toSvg, type Qr } from './qrcode.ts'
-import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
-import { adapterFor } from './adapters.ts'
-import { NETEASE_BASE, QQ_BASE, SODA_API, SODA_SEARCH_API, assertBridgeTrusted, sodaClient } from './platforms.ts'
+import { DIRECTIONS, Failure, isPlatform, platformLabel, type Platform } from './core/core.ts'
+import { encode, toSvg, type Qr } from './platforms/qrcode.ts'
+import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './platforms/login.ts'
+import { adapterFor } from './platforms/adapters.ts'
+import { NETEASE_BASE, QQ_BASE, SODA_API, SODA_SEARCH_API, assertBridgeTrusted, sodaClient } from './platforms/platforms.ts'
 import {
   clearSodaSelection,
   confirmSodaPlaylist,
@@ -15,38 +15,38 @@ import {
   probeSodaSystemFavorites,
   saveSodaSelection,
   selectionLabel,
-} from './soda-select.ts'
-import { buildPlan, planSummary, previewAll, reportSummary, sync } from './engine.ts'
-import { STATE, fileMode, statePath } from './store.ts'
-import { AuthFailure } from './httpc.ts'
-import { libraryFile, libraryLines, librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
-import { sessionLiveness } from './keepalive.ts'
-import { DEFAULT_WATCH_INTERVAL_MS, watch } from './watch.ts'
+} from './platforms/soda-select.ts'
+import { buildPlan, planSummary, previewAll, reportSummary, sync } from './core/engine.ts'
+import { ROOT, STATE, fileMode, statePath } from './core/store.ts'
+import { AuthFailure } from './platforms/httpc.ts'
+import { libraryFile, libraryLines, librarySummary, openLibrary, updateLibraryFromReport } from './watch/library.ts'
+import { sessionLiveness } from './platforms/keepalive.ts'
+import { DEFAULT_WATCH_INTERVAL_MS, watch } from './watch/watch.ts'
 
 const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
 
 用法：
-  node cli.ts directions                      列出六个方向
-  node cli.ts status [平台] [--json]          查看本地会话与账号
-  node cli.ts login <平台>                    扫码登录（终端二维码 + 轮询）
-  node cli.ts select soda [--list]            查看汽水「我喜欢」来源判定
-  node cli.ts select soda --confirm-system    确认使用系统「我喜欢」
-  node cli.ts select soda --playlist <ID> --confirm [--i-verified]
+  npm run cli -- directions                      列出六个方向
+  npm run cli -- status [平台] [--json]          查看本地会话与账号
+  npm run cli -- login <平台>                    扫码登录（终端二维码 + 轮询）
+  npm run cli -- select soda [--list]            查看汽水「我喜欢」来源判定
+  npm run cli -- select soda --confirm-system    确认使用系统「我喜欢」
+  npm run cli -- select soda --playlist <ID> --confirm [--i-verified]
                                               人工核对后确认某个本人歌单
-  node cli.ts select soda --clear             清除已确认的选单
-  node cli.ts preview <源> <目标> [--json] [--only <源曲目ID[,ID...]>]
+  npm run cli -- select soda --clear             清除已确认的选单
+  npm run cli -- preview <源> <目标> [--json] [--only <源曲目ID[,ID...]>]
                                               只读差异预览（不写任何平台）
-  node cli.ts preview-all [--json] [--only <源曲目ID[,ID...]>]
+  npm run cli -- preview-all [--json] [--only <源曲目ID[,ID...]>]
                                               六个方向一次性只读预览
-  node cli.ts sync <源> <目标> --yes [--json] [--only <源曲目ID[,ID...]>]
+  npm run cli -- sync <源> <目标> --yes [--json] [--only <源曲目ID[,ID...]>]
                                               单向增量同步（只新增，不删除）
-  node cli.ts serve [--port 8730]             本地网页：二维码、连接状态、六向预览与同步
-  node cli.ts watch [--interval <秒>] [--platforms soda,netease,qq] [--once] [--dry-run] [--json]
+  npm run cli -- serve [--port 8730]             本地网页：二维码、连接状态、六向预览与同步
+  npm run cli -- watch [--interval <秒>] [--platforms soda,netease,qq] [--once] [--dry-run] [--json]
                                               后台常驻多平台自动监听同步（默认每 300 秒一轮）
-  node cli.ts library [--json]                查看本地统一喜欢库（state/library.json）
-  node cli.ts doctor [--json]                 扫码前置条件自检（本地桥、签名服务、会话）
-  node cli.ts selftest                        离线回环自测（不碰真实账号）
-  node cli.ts help
+  npm run cli -- library [--json]                查看本地统一喜欢库（state/library.json）
+  npm run cli -- doctor [--json]                 扫码前置条件自检（本地桥、签名服务、会话）
+  npm run cli -- selftest                        离线回环自测（不碰真实账号）
+  npm run cli -- help
 
 平台：soda（汽水音乐） netease（网易云音乐） qq（QQ 音乐）
 选项：
@@ -246,7 +246,7 @@ async function cmdSelect(positional: string[], flags: Record<string, string | bo
   const platform = requirePlatform(positional[0], '平台')
   if (platform !== 'soda') fail('只有汽水需要显式确认「我喜欢」来源；网易云与 QQ 固定使用系统「我喜欢」')
   const session = loadSession('soda')
-  if (!session) fail('汽水尚未登录，请先执行：node cli.ts login soda')
+  if (!session) fail('汽水尚未登录，请先执行：npm run cli -- login soda')
   const client = sodaClient(session.cookie)
   const adapter = adapterFor('soda', { cookie: session.cookie })
   const account = await adapter.account()
@@ -440,7 +440,7 @@ async function cmdServe(flags: Record<string, string | boolean>): Promise<void> 
 }
 
 async function cmdSelftest(): Promise<void> {
-  const child = spawn(process.execPath, [join(import.meta.dirname, 'selftest.ts')], { stdio: 'inherit' })
+  const child = spawn(process.execPath, [join(ROOT, 'tests/selftest.ts')], { stdio: 'inherit' })
   const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
   process.exit(code)
 }
@@ -497,10 +497,10 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     if (row.needsBridge === true && row.bridgeReachable === false) {
       blockers.push(`${String(row.label)} 的本地桥未启动：${String(row.base)}（${String(row.bridge)}）`)
     }
-    if (row.logged !== true) blockers.push(`${String(row.label)} 未登录：node cli.ts login ${String(row.platform)}`)
+    if (row.logged !== true) blockers.push(`${String(row.label)} 未登录：npm run cli -- login ${String(row.platform)}`)
   }
   for (const item of liveness) {
-    if (item.expired) blockers.push(`${item.label} 会话已过期需重登：${item.expiredReason ?? '上游判定失效'}（node cli.ts login ${item.platform}）`)
+    if (item.expired) blockers.push(`${item.label} 会话已过期需重登：${item.expiredReason ?? '上游判定失效'}（npm run cli -- login ${item.platform}）`)
   }
   if (!signer) blockers.push('汽水写请求缺少签名服务：未设置 QISHUI_SIGNER_URL，sync 写入会被拒绝（只读预览不受影响）')
   if (mode !== null && (mode & 0o077) !== 0) blockers.push(`状态目录权限过宽：${STATE}（${mode.toString(8)}）`)
@@ -568,6 +568,9 @@ async function main(): Promise<void> {
       return cmdDoctor(flags)
     case 'selftest':
       return cmdSelftest()
+    case '--help':
+      process.stdout.write(USAGE)
+      return
     case 'help':
     case undefined:
       return usage()

@@ -29,7 +29,7 @@
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Failure, check } from './core.ts'
-import type { NotSentRejected, WriteRef } from './adapters.ts'
+import type { NotSentRejected, WriteRef } from '../platforms/adapters.ts'
 import { ledgerFile, loadJson, saveJson, statePath } from './store.ts'
 
 export type EntryState = 'pending' | 'confirmed' | 'checking' | 'suppressed'

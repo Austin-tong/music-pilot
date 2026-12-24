@@ -4,17 +4,17 @@
 
 ## Sub-features
 
-- **授权写入**：`node cli.ts sync <源> <目标> --yes [--json] [--only <源ID>…]`（`--yes` 必须显式给）。不带 `--yes` 时只预览并以退出码 2 结束。源码：`cli.ts:cmdSync`、`engine.ts:sync`。
-- **网页同步没有单曲限定**：`POST /api/sync` 只接受 `confirm` / `from` / `to` / `searchLimit`，**没有 `only`**（`server.ts:286-297`），`confirm` 不为 true 直接拒绝。源码：`server.ts`。
-- **`--only` 精确限定**：只处理指定的源曲目 ID；未知 ID 直接报错且零写入；显式传 `--only ""` 或 `" , "` 解析不出有效 ID 时以退出码 1 报错，**绝不放宽成全量**。源码：`cli.ts:onlyOf`（`cli.ts:112-113`）。
-- **落盘时机**：`sync` 在发出第一条写入前把 `suppressions` / `checkings` / `restores` 统一落盘（预览只在内存里算）。源码：`engine.ts:sync`、`ledger.ts:saveLedger`。
-- **写入适配**：网易云 `POST /like {id, like:'true', timestamp, csrf_token}`；QQ `POST /api/qq/song/like {accountId, accountToken, like:true, track:{source:'qq', id}}`；汽水需 `QISHUI_SIGNER_URL`，缺失则拒绝写入。源码：`adapters.ts`。
-- **幂等**：再次执行同一 `--only`，条目 `state: "done"`、`report.written` 为空、零尝试。源码：`engine.ts`（已写入判定）、`ledger.ts:decideWrite` / `canResend`。
-- **报告口径**：`report.written` 是**成功写入的源曲目 ID**（`engine.ts:896`/`983` 推入 `sourceId`），目标平台 ID 要从计划条目里读 `item.target.id`（写入引用是 `item.ref.id`，QQ 另有 `ref.qqId` / `ref.songType`）；`report.aborted` 为 true 时退出码 3。源码：`engine.ts:reportSummary` / `planSummary`。
+- **授权写入**：`node src/cli.ts sync <源> <目标> --yes [--json] [--only <源ID>…]`（`--yes` 必须显式给）。不带 `--yes` 时只预览并以退出码 2 结束。源码：`src/cli.ts:cmdSync`、`src/core/engine.ts:sync`。
+- **网页同步没有单曲限定**：`POST /api/sync` 只接受 `confirm` / `from` / `to` / `searchLimit`，**没有 `only`**（`src/server.ts:286-297`），`confirm` 不为 true 直接拒绝。源码：`src/server.ts`。
+- **`--only` 精确限定**：只处理指定的源曲目 ID；未知 ID 直接报错且零写入；显式传 `--only ""` 或 `" , "` 解析不出有效 ID 时以退出码 1 报错，**绝不放宽成全量**。源码：`src/cli.ts:onlyOf`（`src/cli.ts:112-113`）。
+- **落盘时机**：`sync` 在发出第一条写入前把 `suppressions` / `checkings` / `restores` 统一落盘（预览只在内存里算）。源码：`src/core/engine.ts:sync`、`src/core/ledger.ts:saveLedger`。
+- **写入适配**：网易云 `POST /like {id, like:'true', timestamp, csrf_token}`；QQ `POST /api/qq/song/like {accountId, accountToken, like:true, track:{source:'qq', id}}`；汽水需 `QISHUI_SIGNER_URL`，缺失则拒绝写入。源码：`src/platforms/adapters.ts`。
+- **幂等**：再次执行同一 `--only`，条目 `state: "done"`、`report.written` 为空、零尝试。源码：`src/core/engine.ts`（已写入判定）、`src/core/ledger.ts:decideWrite` / `canResend`。
+- **报告口径**：`report.written` 是**成功写入的源曲目 ID**（`src/core/engine.ts:896`/`983` 推入 `sourceId`），目标平台 ID 要从计划条目里读 `item.target.id`（写入引用是 `item.ref.id`，QQ 另有 `ref.qqId` / `ref.songType`）；`report.aborted` 为 true 时退出码 3。源码：`src/core/engine.ts:reportSummary` / `planSummary`。
 
 ## How to get to it (user POV)
 
-- 终端：`node cli.ts sync netease qq --only 436514312 --yes`，看到「写入 1 首：成都 / 赵雷 → 003TLWoN0gQnP5」；再跑一次看到「无需写入」。
+- 终端：`node src/cli.ts sync netease qq --only 436514312 --yes`，看到「写入 1 首：成都 / 赵雷 → 003TLWoN0gQnP5」；再跑一次看到「无需写入」。
 - 页面：选方向、点「同步」并在确认框确认；不确认时接口直接拒绝。页面同步是**整向**的，单曲验收不要用它。
 - 写错 ID：终端报错点名该 ID，退出码非 0，什么都没写。
 
@@ -31,23 +31,23 @@ Preconditions:
 
 ```bash
 # pre-check.md 里的 run / redact / save_json 已在当前 shell 生效
-run 02-preview-only.json      node cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
-run 03-sync-run1.json         node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+run 02-preview-only.json      node src/cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
+run 03-sync-run1.json         node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 # 平台回读（QQ 示例；汽水无写入，网易云见 restore.md）
 save_json 04-likecheck-after-run1.json curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/api/qq/song/like/check \
   -H 'content-type: application/json' -d '{"ids":["'"$TARGET_ID"'"]}'
 # 幂等复测
-run 05-sync-run2.json         node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+run 05-sync-run2.json         node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 # 边界：未知 ID / 空 --only / 不带 --yes
-run 06-sync-unknown-only.txt  node cli.ts sync netease qq --only 999999999 --yes --json
-run 07-sync-empty-only.txt    node cli.ts sync netease qq --only '' --yes
-run 08-sync-no-yes.txt        node cli.ts sync netease qq --only "$SRC_ID"
+run 06-sync-unknown-only.txt  node src/cli.ts sync netease qq --only 999999999 --yes --json
+run 07-sync-empty-only.txt    node src/cli.ts sync netease qq --only '' --yes
+run 08-sync-no-yes.txt        node src/cli.ts sync netease qq --only "$SRC_ID"
 # 账本与喜欢库指纹（账本文件名是 plan.scope 的 32 位 sha256，不是 <源>2<目标>.json）
 SCOPE="$(node -e 'const j=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(j.plan?.scope??"")' "$RUN_DIR/03-sync-run1.json")"
 [ -n "$SCOPE" ] || { echo "plan.scope 缺失：不能按方向名猜账本文件" >&2; exit 1; }
 run 10-ledger-scope.txt echo "scope=$SCOPE"
 run 10-state-hashes.txt sha256sum "state/ledgers/$SCOPE.json" state/library.json
-run 09-library.json           node cli.ts library --json
+run 09-library.json           node src/cli.ts library --json
 ```
 
 观察点：
@@ -76,4 +76,4 @@ run 09-library.json           node cli.ts library --json
 - 汽水写入需要签名服务，本机没有：`sync` 拒绝写入，预览仍可用——这是预期，不是缺陷。
 - 写入幂等不等于可以无脑重放：中途 401 或账号漂移会中止（`report.aborted`，退出码 3），先看账本再决定是否重跑。
 - `--only` 只能收窄、不能放大；要全量就显式不带 `--only`。网页 `POST /api/sync` 连收窄都做不到。
-- 账本文件名不是方向名：`state/ledgers/<scope>.json` 的 `scope` 是 `store.ts:scopeOf` 算出的 32 位 sha256，从 `--json` 输出的 `plan.scope` 取。
+- 账本文件名不是方向名：`state/ledgers/<scope>.json` 的 `scope` 是 `src/core/store.ts:scopeOf` 算出的 32 位 sha256，从 `--json` 输出的 `plan.scope` 取。

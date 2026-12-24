@@ -6,7 +6,7 @@
 //     因此这里只做只读探活并记录 lastVerifiedAt，绝不编造不存在的上游接口。
 //   · 汽水：只做低频轻量探活（一次 /luna/pc/me），绝不高频刷护照接口防限流。
 // 鉴权失效一律标记为「已过期需重登」，绝不把失效当成空列表。
-import { PLATFORMS, check, platformLabel, text, type Platform } from './core.ts'
+import { PLATFORMS, check, platformLabel, text, type Platform } from '../core/core.ts'
 import { AuthFailure } from './httpc.ts'
 import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } from './login.ts'
 import { adapterFor } from './adapters.ts'

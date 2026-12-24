@@ -4,22 +4,22 @@
 
 ## Sub-features
 
-- **增量监听**：`node cli.ts watch [--interval 秒] [--platforms …] [--once] [--dry-run] [--json] [--search-limit N]`，默认间隔 `DEFAULT_WATCH_INTERVAL_MS = 300000`。源码：`cli.ts:cmdWatch`、`watch.ts:watch` / `runWatchRound` / `DEFAULT_WATCH_INTERVAL_MS`。
-- **只读演练**：`--dry-run` 严格只读——不刷新会话、不落盘 `expired`、不推进游标、不创建 `state/library.json`。源码：`watch.ts`（readOnly 传参）、`keepalive.ts`（`readOnly`）。
-- **可写目标过滤**：`writableTarget(platform)`——汽水缺签名服务时相关方向被跳过并给出原因。源码：`watch.ts:writableTarget`。
-- **游标推进口径**（`watch.ts:307-357`）：每方向游标存 `state/watch-cursors.json`。
+- **增量监听**：`node src/cli.ts watch [--interval 秒] [--platforms …] [--once] [--dry-run] [--json] [--search-limit N]`，默认间隔 `DEFAULT_WATCH_INTERVAL_MS = 300000`。源码：`src/cli.ts:cmdWatch`、`src/watch/watch.ts:watch` / `runWatchRound` / `DEFAULT_WATCH_INTERVAL_MS`。
+- **只读演练**：`--dry-run` 严格只读——不刷新会话、不落盘 `expired`、不推进游标、不创建 `state/library.json`。源码：`src/watch/watch.ts`（readOnly 传参）、`src/platforms/keepalive.ts`（`readOnly`）。
+- **可写目标过滤**：`writableTarget(platform)`——汽水缺签名服务时相关方向被跳过并给出原因。源码：`src/watch/watch.ts:writableTarget`。
+- **游标推进口径**（`src/watch/watch.ts:307-357`）：每方向游标存 `state/watch-cursors.json`。
   - `report.aborted`（401 / 账号漂移等）→ 该方向**整方向不推进**；
   - 报告账号与游标键账号不一致 → **不推进**；
-  - 否则按**已决项**推进：`settled = settledSourceIds(report.plan)`（`engine.ts:1024-1028` 排除 `budgetSkipped === true`、`state === 'unresolved'`、`state === 'blocked'`），`deferred` 只发告警，**仍然 `advanceCursor(cursors, key, settled)`**——`unmatched` / `uncertain` 也算已决、会被记入；
+  - 否则按**已决项**推进：`settled = settledSourceIds(report.plan)`（`src/core/engine.ts:1024-1028` 排除 `budgetSkipped === true`、`state === 'unresolved'`、`state === 'blocked'`），`deferred` 只发告警，**仍然 `advanceCursor(cursors, key, settled)`**——`unmatched` / `uncertain` 也算已决、会被记入；
   - 目标已全覆盖时 `status: 'skipped'` 直接 `continue`，不动游标。
-- **故障隔离**：某平台 401 只暂停该平台（`platforms[].paused` + `message`），其余平台照常，退出码仍 0；目标不可用只跳该方向。源码：`watch.ts`。
-- **保活**：每轮调 `keepaliveAll`（详见 `login-session.md`）。源码：`watch.ts`、`keepalive.ts:keepaliveAll`。
-- **统一喜欢库**：`state/library.json`（0600 + 原子 rename），规范键 `canonicalKey`（归一化歌名 + 艺人 + 时长），状态集合 `LIBRARY_STATUSES = ['present','synced','checking','suppressed','pending','uncertain']`；条目形状是 `tracks[].platforms[<平台>] = { platform, trackId, accountId?, title, artist, album, ms, status, updatedAt }`（`library.ts:26-55`，**没有 `targetId` 字段**，目标平台 ID 读 `platforms.<平台>.trackId`）；`updateLibraryFromReport` 并入本轮结果，`librarySummary` / `libraryLines` 供展示，`uncoveredForTarget` 找目标未覆盖的曲目。源码：`library.ts`、`cli.ts:cmdLibrary`、`server.ts`（`GET /api/watch-state`、`POST /api/sync` 回 `library`）。
+- **故障隔离**：某平台 401 只暂停该平台（`platforms[].paused` + `message`），其余平台照常，退出码仍 0；目标不可用只跳该方向。源码：`src/watch/watch.ts`。
+- **保活**：每轮调 `keepaliveAll`（详见 `login-session.md`）。源码：`src/watch/watch.ts`、`src/platforms/keepalive.ts:keepaliveAll`。
+- **统一喜欢库**：`state/library.json`（0600 + 原子 rename），规范键 `canonicalKey`（归一化歌名 + 艺人 + 时长），状态集合 `LIBRARY_STATUSES = ['present','synced','checking','suppressed','pending','uncertain']`；条目形状是 `tracks[].platforms[<平台>] = { platform, trackId, accountId?, title, artist, album, ms, status, updatedAt }`（`src/watch/library.ts:26-55`，**没有 `targetId` 字段**，目标平台 ID 读 `platforms.<平台>.trackId`）；`updateLibraryFromReport` 并入本轮结果，`librarySummary` / `libraryLines` 供展示，`uncoveredForTarget` 找目标未覆盖的曲目。源码：`src/watch/library.ts`、`src/cli.ts:cmdLibrary`、`src/server.ts`（`GET /api/watch-state`、`POST /api/sync` 回 `library`）。
 
 ## How to get to it (user POV)
 
-- 终端：`node cli.ts watch --interval 300` 常驻；`node cli.ts watch --once` 跑一轮；加 `--dry-run` 先看会做什么。
-- 统一喜欢库：`node cli.ts library`（或 `--json`）看每首歌在三个平台的状态与目标 ID。
+- 终端：`node src/cli.ts watch --interval 300` 常驻；`node src/cli.ts watch --once` 跑一轮；加 `--dry-run` 先看会做什么。
+- 统一喜欢库：`node src/cli.ts library`（或 `--json`）看每首歌在三个平台的状态与目标 ID。
 - 页面：`http://127.0.0.1:8730/` 的 watch 面板显示同样的摘要（`/api/watch-state`）。
 
 ## Driving it with Music Pilot CLI 与本地控制台接口
@@ -33,12 +33,12 @@ Preconditions:
 驱动命令（`tee` 会吞退出码，统一用 `run`；响应先脱敏再落盘）：
 
 ```bash
-run 02-preview-all.json     node cli.ts preview-all --json
-run 03-watch-dryrun.json    node cli.ts watch --once --dry-run --json
+run 02-preview-all.json     node src/cli.ts preview-all --json
+run 03-watch-dryrun.json    node src/cli.ts watch --once --dry-run --json
 run 04-hashes-after-dryrun.txt sha256sum state/ledgers/*.json state/library.json state/watch-cursors.json state/sessions/*.json
-run 05-watch-round1.json    node cli.ts watch --once --json
-run 06-watch-round2.json    node cli.ts watch --once --json
-run 07-library.json         node cli.ts library --json
+run 05-watch-round1.json    node src/cli.ts watch --once --json
+run 06-watch-round2.json    node src/cli.ts watch --once --json
+run 07-library.json         node src/cli.ts library --json
 save_json 08-watch-state.json curl -sS --noproxy '*' http://127.0.0.1:8730/api/watch-state
 run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 ```
@@ -46,11 +46,11 @@ run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 观察点：
 
 - **`--dry-run` 零副作用**：与 dry-run 前相比，`state/ledgers/*.json`、`state/library.json`、`state/watch-cursors.json`、`state/sessions/*.json` 的 sha256 完全一致；基线不存在的 `library.json` 仍不存在；`directions[].status` 写明「若正式执行会怎样」。
-- **正式轮次结构**：`rounds[0].platforms[]`（`logged` / `paused` / `message`）、`rounds[0].directions[]`（`status` / `written` / `message`）、`rounds[0].keepalive[]`、`rounds[0].library`（`tracks` 与 `byStatus`）。注意方向的 `written` 是**条数**（`watch.ts` 的 `DirectionOutcome`），不是 ID 列表；实际写入的源 ID 在该方向的 `report.written` 里（当前 CLI 的 watch JSON 不带 `report` / `plan`，只有条数），目标平台 ID 要从 `report.plan.items[].target.id` 或喜欢库的 `platforms.<平台>.trackId` 读——所以复原清单必须走 `bin/restore-targets.mjs`，映射不了时它以退出码 4 中止。
+- **正式轮次结构**：`rounds[0].platforms[]`（`logged` / `paused` / `message`）、`rounds[0].directions[]`（`status` / `written` / `message`）、`rounds[0].keepalive[]`、`rounds[0].library`（`tracks` 与 `byStatus`）。注意方向的 `written` 是**条数**（`src/watch/watch.ts` 的 `DirectionOutcome`），不是 ID 列表；实际写入的源 ID 在该方向的 `report.written` 里（当前 CLI 的 watch JSON 不带 `report` / `plan`，只有条数），目标平台 ID 要从 `report.plan.items[].target.id` 或喜欢库的 `platforms.<平台>.trackId` 读——所以复原清单必须走 `bin/restore-targets.mjs`，映射不了时它以退出码 4 中止。
 - **幂等**：第二轮 `written` 全空、零尝试，平台条数不变。
 - **单平台隔离**：把某平台会话 Cookie 改坏后跑一轮 → 只有该平台 `paused` 并带原因，其余方向照常，退出码仍 0。
 - **目标不可用**：临时停掉目标桥 → 该方向 `aborted`/跳过且**整方向游标不推进**；恢复后下一轮补齐（不丢歌）。
-- **预算截断**：`--search-limit 1` 时被跳过的条目为 `unresolved`/`budgetSkipped`；**本轮已决项的游标照样推进**，只有这些未搜项不记入游标，下轮补齐（`watch.ts:351-357`）。
+- **预算截断**：`--search-limit 1` 时被跳过的条目为 `unresolved`/`budgetSkipped`；**本轮已决项的游标照样推进**，只有这些未搜项不记入游标，下轮补齐（`src/watch/watch.ts:351-357`）。
 - **喜欢库**：`library --json` 的 `byStatus` 分布与 `tracks` 映射（读 `platforms.<平台>.trackId` 与 `status`）；`state/library.json` 为 `-rw-------`；`/api/watch-state` 与 CLI 摘要一致。
 - **不可写方向**：汽水缺签名服务时相关方向被跳过并给出原因，不是静默失败。
 
@@ -70,4 +70,4 @@ run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 - `state/library.json` 是跨平台规范键的统一喜欢库，不是某个平台的原始列表；同一首歌在三个平台会合并成一条，字段是 `platforms.<平台>.trackId`，不是 `targetId`。
 - 汽水无签名服务导致方向不可写，这不是 watch 故障。
 - 汽水作源的方向还受选单约束：没有有效选单（系统判据不可用且无有效人工确认记录）时该方向读取直接 `Failure` 中止、零写入，表现为方向级失败而不是「汽水没有喜欢」。选单确认/清除写 `state/selections/soda.json`，见 `preview.md` 的「汽水选单」；换选单会换 `plan.scope`（游标键与账本都按新 scope 走）。
-- 网页 `POST /api/sync` 不支持 `--only`（`server.ts:286-297`）：watch 面板触发的同步是整向的，不能用来做单曲验证。
+- 网页 `POST /api/sync` 不支持 `--only`（`src/server.ts:286-297`）：watch 面板触发的同步是整向的，不能用来做单曲验证。

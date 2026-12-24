@@ -5,7 +5,7 @@
 #
 # fail-closed：
 #   - node / timeout / curl 缺任何一个，立即以非零退出；
-#   - 仓库 `cli.ts doctor --json` 非零退出、没有任何输出、输出无法解析、
+#   - 仓库 `src/cli.ts doctor --json` 非零退出、没有任何输出、输出无法解析、
 #     缺少 platforms 数组——任何一项都判「不可驱动」并以非零退出，
 #     绝不把「没读到」当成「通过」；
 #   - --require-write 下只有「可驱动只读+写入」才返回 0。
@@ -33,7 +33,7 @@ NETEASE_BASE="${MUSICPILOT_NETEASE_BASE:-http://127.0.0.1:3000}"
 QQ_BASE="${MUSICPILOT_QQ_BASE:-http://127.0.0.1:3300}"
 CONSOLE_BASE="${MUSICPILOT_CONSOLE_BASE:-http://127.0.0.1:8730}"
 
-[ -f "$REPO/cli.ts" ] || { echo "不可驱动：$REPO 下找不到 cli.ts（脚本定位到的仓库根不对）" >&2; exit 1; }
+[ -f "$REPO/src/cli.ts" ] || { echo "不可驱动：$REPO 下找不到 src/cli.ts（脚本定位到的仓库根不对）" >&2; exit 1; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -71,7 +71,7 @@ fi
 DOCTOR_EXIT=0
 ( cd "$REPO" && MUSICPILOT_NETEASE_BASE="$NETEASE_BASE" MUSICPILOT_QQ_BASE="$QQ_BASE" \
     MUSICPILOT_TRUST_BRIDGE="${MUSICPILOT_TRUST_BRIDGE:-enforce}" \
-    timeout 90 node cli.ts doctor --json ) > "$TMP/doctor.txt" 2> "$TMP/doctor.err" || DOCTOR_EXIT=$?
+    timeout 90 node src/cli.ts doctor --json ) > "$TMP/doctor.txt" 2> "$TMP/doctor.err" || DOCTOR_EXIT=$?
 
 cat > "$TMP/analyze.mjs" <<'NODE'
 import { readFileSync } from 'node:fs'

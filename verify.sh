@@ -49,38 +49,39 @@ if (!ok) { console.error("需要 Node.js >= 22.18（原生 TypeScript 类型擦�
 
 # ── 1. 语法闸门：必须能被 Node 直接擦除类型运行 ────────────────────────────────
 step "1/5 语法闸门（Node 类型擦除可直接运行）"
-for file in *.ts; do
+for file in src/*.ts src/*/*.ts tests/*.ts tests/*.mjs; do
   node --check "$file" >/dev/null 2>&1 || fail "$file 无法被 Node 直接解析（禁止使用 enum / 参数属性等不被擦除支持的语法）"
   printf 'ok   %s\n' "$file"
 done
 
-# ── 2. 类型检查（有 TypeScript 才跑，缺失只提示） ──────────────────────────────
-step "2/5 类型检查"
-if [ -f node_modules/typescript/bin/tsc ]; then
-  node node_modules/typescript/bin/tsc --noEmit || fail "类型检查未通过"
-  printf 'ok   tsc --noEmit\n'
-elif npx --no-install tsc --version >/dev/null 2>&1; then
-  npx --no-install tsc --noEmit || fail "类型检查未通过"
-  printf 'ok   tsc --noEmit（npx）\n'
-else
-  printf '跳过：未安装 TypeScript（可执行 npm ci 后重跑；离线自测本身不依赖它）\n'
+# ── 2. 类型检查与构建 ────────────────────────────────────────────────────────
+step "2/5 类型检查与构建"
+[ -x node_modules/.bin/tsc ] || fail "未安装 TypeScript，请先运行 npm ci"
+npm run typecheck || fail "类型检查未通过"
+# Release CI packages the source tree after verify; leave no new dist/ in a clean checkout.
+if [ ! -e dist ] && [ ! -L dist ]; then
+  trap 'rm -rf -- dist' EXIT
 fi
+npm run build || fail "构建未通过"
 
 # ── 3. 离线回环自测 ───────────────────────────────────────────────────────────
 step "3/5 离线回环自测（只连 127.0.0.1 仿真器）"
-node selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
+node tests/selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
 
-# ── 4. 六向入口自检 ───────────────────────────────────────────────────────────
-step "4/5 六向入口自检"
-DIRECTIONS="$(node cli.ts directions)"
+# ── 4. 编译产物冒烟与六向入口自检 ──────────────────────────────────────────────
+step "4/5 编译产物冒烟与六向入口自检"
+HELP="$(node dist/cli.js --help)" || fail "编译产物无法运行 --help"
+[[ "$HELP" == *"用法："* ]] || fail "编译产物未输出帮助"
+DIRECTIONS="$(node dist/cli.js directions)" || fail "编译产物无法运行 directions"
 printf '%s\n' "$DIRECTIONS"
 COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
 [ "$COUNT" = "6" ] || fail "方向数量应为 6，实际 $COUNT"
 
 # ── 5. 仓库自检（Git 仓库友好，不依赖任何手工冻结清单） ────────────────────────
 step "5/5 仓库自检"
-for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts llm-config.ts matcher.ts selftest.ts cli.ts \
-            library.ts keepalive.ts watch.ts \
+for file in src/cli.ts src/server.ts src/core/{core,engine,ledger,store,matcher,llm-config}.ts \
+            src/platforms/{adapters,login,keepalive,platforms,httpc,soda-select,qqr,qrcode}.ts \
+            src/watch/{watch,library,watch-cursor}.ts tests/{selftest,emulators}.ts tests/selftest-barrier.mjs \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"
@@ -88,12 +89,12 @@ done
 printf 'ok   必需源码与 TLA+ 模型/配置齐全\n'
 
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  TRACKED="$(git ls-files -- state selftest-report.json .env '*.jar' || true)"
+  TRACKED="$(git ls-files -- dist state selftest-report.json .env '*.jar' || true)"
   [ -z "$TRACKED" ] || fail "以下本机状态/凭据产物不应被 Git 跟踪：$TRACKED"
   printf 'ok   未跟踪任何本机状态/凭据产物\n'
 else
   printf '跳过：不在 Git 仓库内，跳过跟踪文件自检\n'
 fi
 
-printf '\n✓ 全部通过：语法闸门、类型检查、离线回环自测、六向入口、仓库自检\n'
+printf '\n✓ 全部通过：语法闸门、类型检查与构建、离线回环自测、编译产物冒烟与六向入口、仓库自检\n'
 printf '自测报告：%s\n' "$REPORT"
