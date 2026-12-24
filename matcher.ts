@@ -10,6 +10,9 @@
 //   4. 未配置、请求失败、超时、鉴权失败、模型判「无合适匹配」——全部安全降级为不写入。
 // 本模块永不抛异常、永不写入任何平台：最坏情况返回 unavailable，由调用方记为 uncertain（零写入）。
 import { norm, type Track } from './core.ts'
+import { resolveLlmConfig, type MatcherConfig } from './llm-config.ts'
+
+export type { MatcherConfig } from './llm-config.ts'
 
 export type MatchCandidate = {
   id: string
@@ -29,40 +32,16 @@ export type MatchVerdict =
   /** 未配置、鉴权失败、超时、响应非法等：不可用。 */
   | { kind: 'unavailable'; reason: string }
 
-export type MatcherConfig = {
-  baseUrl: string
-  apiKey: string
-  model: string
-  timeoutMs: number
-  maxRetries: number
-}
-
-const DEFAULT_TIMEOUT_MS = 20_000
-const DEFAULT_MAX_RETRIES = 1
 /** 最多把多少个候选交给模型（按搜索返回顺序截断）。 */
 export const MAX_CANDIDATES = 10
 
-/** 读环境变量；任何一项缺失都返回 null（调用方据此不调用模型）。 */
+/** 每次重新读配置；磁盘配置损坏时安全降级，不中断预览和同步。 */
 export function matcherConfig(env: NodeJS.ProcessEnv = process.env): MatcherConfig | null {
-  const baseUrl = (env.MUSICPILOT_LLM_BASE_URL ?? '').trim().replace(/\/+$/, '')
-  const apiKey = (env.MUSICPILOT_LLM_API_KEY ?? '').trim()
-  const model = (env.MUSICPILOT_LLM_MODEL ?? '').trim()
-  if (!baseUrl || !apiKey || !model) return null
-  const timeoutMs = positiveInt(env.MUSICPILOT_LLM_TIMEOUT_MS) ?? DEFAULT_TIMEOUT_MS
-  const maxRetries = nonNegativeInt(env.MUSICPILOT_LLM_MAX_RETRIES) ?? DEFAULT_MAX_RETRIES
-  return { baseUrl, apiKey, model, timeoutMs, maxRetries }
-}
-
-function positiveInt(raw: string | undefined): number | null {
-  if (raw === undefined || raw.trim() === '') return null
-  const value = Number(raw)
-  return Number.isSafeInteger(value) && value > 0 ? value : null
-}
-
-function nonNegativeInt(raw: string | undefined): number | null {
-  if (raw === undefined || raw.trim() === '') return null
-  const value = Number(raw)
-  return Number.isSafeInteger(value) && value >= 0 ? value : null
+  try {
+    return resolveLlmConfig(env)
+  } catch {
+    return null
+  }
 }
 
 function endpointOf(baseUrl: string): string {
@@ -85,6 +64,52 @@ type ChatResponse = {
   choices?: Array<{ message?: { content?: unknown } }>
 }
 
+function postChat(config: MatcherConfig, payload: object, fetchImpl: typeof fetch): Promise<Response> {
+  return fetchImpl(endpointOf(config.baseUrl), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+    },
+    body: JSON.stringify(payload),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(config.timeoutMs),
+  })
+}
+
+function statusReason(status: number): string {
+  if (status === 401 || status === 403) return `模型鉴权失败（HTTP ${status}），请检查 API Key 与模型权限`
+  if (status >= 300 && status < 400) return `接口返回重定向（HTTP ${status}），请填写最终 Base URL`
+  if (status === 404) return '模型或接口未找到（HTTP 404），请检查 Base URL 与 Model ID'
+  if (status === 429) return '模型接口限流或额度不足（HTTP 429）'
+  return `模型返回 HTTP ${status}`
+}
+
+/** One synthetic probe, no track metadata, no upstream response body or errors returned to the caller. */
+export async function probeLlm(config: MatcherConfig, fetchImpl: typeof fetch = fetch): Promise<{ ok: boolean; message: string }> {
+  try {
+    const response = await postChat(config, {
+      model: config.model,
+      messages: [{ role: 'user', content: 'Reply with OK only.' }],
+    }, fetchImpl)
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      return { ok: false, message: statusReason(response.status) }
+    }
+    const result = await response.json() as ChatResponse | null
+    return typeof result?.choices?.[0]?.message?.content === 'string' && result.choices[0].message.content.trim()
+      ? { ok: true, message: '连通性与鉴权测试通过：模型返回了 Chat Completions 响应' }
+      : { ok: false, message: '接口已响应，但缺少有效的 Chat Completions 消息' }
+  } catch (error) {
+    const message = error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)
+      ? '模型请求超时，请检查服务状态或调整请求超时'
+      : error instanceof SyntaxError
+        ? '接口已响应，但不是合法 JSON，请检查 Base URL'
+        : '无法连接模型接口，请检查 Base URL、网络和服务状态'
+    return { ok: false, message }
+  }
+}
+
 /**
  * 严格解析模型输出：整段必须是**一个** JSON 对象。
  * 只允许两种宽松：首尾空白；整段恰好被单个 ```json 代码块围栏包住。
@@ -103,11 +128,6 @@ function extractJson(text: string): Record<string, unknown> | null {
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
   return parsed as Record<string, unknown>
-}
-
-function brief(value: unknown, max = 200): string {
-  const text = typeof value === 'string' ? value : JSON.stringify(value ?? '')
-  return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
 function sleep(ms: number): Promise<void> {
@@ -150,25 +170,17 @@ export async function chooseCandidate(
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(facts) },
     ],
-    response_format: { type: 'json_object' },
-    temperature: 0,
+    // MiniMax M2 uses a provider extension to keep reasoning out of the strictly parsed JSON content.
+    ...(/^https:\/\/(?:api\.minimaxi\.com|api\.minimax\.io)(?=\/|$)/.test(config.baseUrl) ? { reasoning_split: true } : {}),
   }
 
   let lastReason = '未知原因'
   for (let attempt = 0; attempt <= config.maxRetries; attempt += 1) {
     let response: Response
     try {
-      response = await fetchImpl(endpointOf(config.baseUrl), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(config.timeoutMs),
-      })
-    } catch (error) {
-      lastReason = `请求失败或超时：${error instanceof Error ? error.message : String(error)}`
+      response = await postChat(config, payload, fetchImpl)
+    } catch {
+      lastReason = '模型请求失败或超时'
       if (attempt < config.maxRetries) {
         await sleep(300 * 2 ** attempt)
         continue
@@ -176,11 +188,12 @@ export async function chooseCandidate(
       return { kind: 'unavailable', reason: lastReason }
     }
 
-    if (response.status === 401 || response.status === 403) {
-      return { kind: 'unavailable', reason: `模型鉴权失败（HTTP ${response.status}）` }
-    }
     if (!response.ok) {
-      lastReason = `模型返回 HTTP ${response.status}`
+      void response.body?.cancel().catch(() => {})
+      lastReason = statusReason(response.status)
+      if (response.status === 401 || response.status === 403 || (response.status >= 300 && response.status < 400)) {
+        return { kind: 'unavailable', reason: lastReason }
+      }
       if (attempt < config.maxRetries) {
         await sleep(300 * 2 ** attempt)
         continue
@@ -191,8 +204,8 @@ export async function chooseCandidate(
     let raw: string
     try {
       raw = await response.text()
-    } catch (error) {
-      return { kind: 'unavailable', reason: `读取模型响应失败：${error instanceof Error ? error.message : String(error)}` }
+    } catch {
+      return { kind: 'unavailable', reason: '读取模型响应失败或超时' }
     }
 
     let content: unknown
@@ -206,24 +219,25 @@ export async function chooseCandidate(
       return { kind: 'unavailable', reason: '模型响应缺少 choices[0].message.content' }
     }
 
-    const verdict = parseVerdict(content, ids)
+    const verdict = parseVerdict(content, ids, config.apiKey)
     if (verdict) return verdict
-    return { kind: 'unavailable', reason: `模型输出无法解析为约定的 JSON：${brief(content)}` }
+    return { kind: 'unavailable', reason: '模型输出无法解析为约定的 JSON' }
   }
   return { kind: 'unavailable', reason: lastReason }
 }
 
-function parseVerdict(content: string, ids: Set<string>): MatchVerdict | null {
+function parseVerdict(content: string, ids: Set<string>, apiKey: string): MatchVerdict | null {
   const record = extractJson(content)
   if (record === null) return null
-  const reason = typeof record.reason === 'string' && record.reason.trim() ? record.reason.trim().slice(0, 300) : '模型未给出理由'
+  const outputReason = typeof record.reason === 'string' ? record.reason.trim() : ''
+  const reason = apiKey && outputReason.includes(apiKey) ? '模型理由包含敏感信息，已隐藏' : outputReason.slice(0, 300) || '模型未给出理由'
   const selected = record.selectedId
   if (selected === null || selected === undefined || selected === '') {
     return { kind: 'none', reason }
   }
   if (typeof selected !== 'string') return null
   if (!ids.has(selected)) {
-    return { kind: 'hallucinated', reason: `模型返回了候选列表中不存在的 ID（${brief(selected, 80)}），已拒绝` }
+    return { kind: 'hallucinated', reason: '模型返回了候选列表中不存在的 ID，已拒绝' }
   }
   return { kind: 'selected', id: selected, reason }
 }

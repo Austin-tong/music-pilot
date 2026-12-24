@@ -298,6 +298,8 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   const searchRetryLimit = options.searchRetryLimit ?? envInt('MUSICPILOT_SEARCH_RETRY_LIMIT', DEFAULT_SEARCH_RETRY_LIMIT)
   const checkingWindowMs = options.checkingWindowMs ?? envInt('MUSICPILOT_CHECKING_WINDOW_MS', DEFAULT_CHECKING_WINDOW_MS)
   const now = options.now ?? Date.now()
+  // Resolve once per plan, on first actual LLM use; new plans see the latest saved configuration.
+  let llmConfig: ReturnType<typeof matcherConfig> | undefined
   let searches = 0
   let searchRetries = 0
   let truncated = false
@@ -508,7 +510,8 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
       })
       continue
     }
-    const config = matcherConfig()
+    if (llmConfig === undefined) llmConfig = matcherConfig()
+    const config = llmConfig
     if (!config) {
       items.push({
         state: 'uncertain',
@@ -518,7 +521,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
           (verified.length > 1
             ? '目标平台存在多个同名同艺人且时长相近的候选'
             : '目标平台存在同名但艺人或时长不同的曲目') +
-          '，且未配置 LLM 选曲（MUSICPILOT_LLM_BASE_URL / MUSICPILOT_LLM_API_KEY / MUSICPILOT_LLM_MODEL）：需要人工确认',
+          '，且 LLM 选曲未启用或配置不可用（请检查本地控制台或 MUSICPILOT_LLM_*）：需要人工确认',
       })
       continue
     }
