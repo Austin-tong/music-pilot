@@ -29,7 +29,7 @@
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Failure, check } from './core.ts'
-import type { WriteRef } from './adapters.ts'
+import type { NotSentRejected, WriteRef } from './adapters.ts'
 import { ledgerFile, loadJson, saveJson, statePath } from './store.ts'
 
 export type EntryState = 'pending' | 'confirmed' | 'checking' | 'suppressed'
@@ -378,13 +378,16 @@ export function canResend(entry: LedgerEntry): boolean {
  * 明确未落库后调用：只有这种结局才允许后续在回读查无后用同一凭据重发一次。
  * 只能用于「写请求尚未发出」与「平台明确拒绝且未执行」两类；
  * 写请求已发出后的任何异常（200 {} 残缺包络、写后查号 401/AuthFailure 等）绝不允许调用它。
+ *
+ * 入参类型只接受判别联合里的 not_sent_rejected（adapters.ts 的 NotSentRejected）：
+ * 把 sent_unknown 传进来是编译错误——写后未知从此在类型层就进不了「明确未落库」这条账本迁移。
  */
-export function markRejected(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+export function markRejected(ledger: Ledger, sourceId: string, outcome: NotSentRejected): LedgerEntry {
   const entry = ledger.entries[sourceId]
   check(entry, `账本缺少曲目 ${sourceId} 的记录`)
   check(entry.state === 'pending', `曲目 ${sourceId} 不处于 pending，拒绝标记结局`)
   entry.lastOutcome = 'rejected'
-  entry.reason = reason
+  entry.reason = outcome.reason
   entry.updatedAt = Date.now()
   saveLedger(ledger)
   return entry

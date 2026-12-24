@@ -6,9 +6,17 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RateLimitedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
+import { RateLimitedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
-import { adapterFor, type Account, type Adapter, type Found, type Snapshot, type WriteRef } from './adapters.ts'
+import {
+  adapterFor,
+  writeToTarget,
+  type Account,
+  type Adapter,
+  type Found,
+  type Snapshot,
+  type WriteRef,
+} from './adapters.ts'
 import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
 import { requireSession } from './login.ts'
 import { sodaClient } from './platforms.ts'
@@ -889,27 +897,47 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         })
         continue
       }
+      // 跨来源门禁同样约束重发：别的来源对同一目标曲目还有未结的 pending（结果未知）时，
+      // 本来源即使自己那一次是明确未落库，也绝不能再发第二次写——否则另一来源那次未知写入可能已经生效，
+      // 盲目补写会把用户已手动移出的曲目重新写回（对齐 formal/Sync.tla 的 I6）。
+      const crossResend = crossLedgerBlockers(
+        { platform: plan.to, accountId: plan.targetAccount.id, id: entry.targetRef.id },
+        { excludeScope: plan.scope },
+      )
+      if (crossResend.length > 0) {
+        report.pending.push(sourceId)
+        report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(entry.targetRef.id, crossResend) })
+        continue
+      }
       recordAttempt(ledger, sourceId, `回读确认目标未收藏，使用同一目标凭据 ${describeRef(entry.targetRef)} 重发一次`)
-      try {
-        await target.add(entry.targetRef, expected)
+      const resendOutcome = await writeToTarget(target, entry.targetRef, expected)
+      if (resendOutcome.kind === 'confirmed') {
         confirm(ledger, sourceId, '同凭据重发成功')
         report.written.push(sourceId)
-      } catch (error) {
-        noteAuth(error)
-        report.pending.push(sourceId)
-        if (error instanceof RejectedFailure) {
+        continue
+      }
+      noteAuth(resendOutcome.error)
+      report.pending.push(sourceId)
+      switch (resendOutcome.kind) {
+        case 'not_sent_rejected':
           // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
           report.rejected.push(sourceId)
-          markRejected(ledger, sourceId, `重发被平台明确拒绝（未落库）：${describe(error)}`)
-          markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(error)}`, index + 1)
-        } else {
+          markRejected(ledger, sourceId, {
+            ...resendOutcome,
+            reason: `重发被平台明确拒绝（未落库）：${describe(resendOutcome.error)}`,
+          })
+          markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(resendOutcome.error)}`, index + 1)
+          break
+        case 'sent_unknown':
           // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
-          // 一律冻结 pending、绝不调 markRejected、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
-          markAborted(`重发写入结果未知（结果不明），${sourceId} 保持 pending 且不再重发，需人工核对：${describe(error)}`, index + 1)
-        }
-        break
+          // 一律冻结 pending、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
+          // 类型层已经不允许把 sent_unknown 传给 markRejected（它只接受 not_sent_rejected）。
+          markAborted(`重发写入结果未知（结果不明），${sourceId} 保持 pending 且不再重发，需人工核对：${describe(resendOutcome.error)}`, index + 1)
+          break
+        default:
+          assertNever(resendOutcome)
       }
-      continue
+      break
     }
 
     if (item.state === 'suppressed' && notSuppressed.has(sourceId)) {
@@ -977,27 +1005,34 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       continue
     }
     recordAttempt(ledger, sourceId, '首次写入请求已登记')
-    try {
-      await target.add(ref, expected)
+    const writeOutcome = await writeToTarget(target, ref, expected)
+    if (writeOutcome.kind === 'confirmed') {
       confirm(ledger, sourceId, '写入成功')
       report.written.push(sourceId)
-    } catch (error) {
-      noteAuth(error)
-      report.pending.push(sourceId)
-      if (error instanceof RejectedFailure) {
+      continue
+    }
+    noteAuth(writeOutcome.error)
+    report.pending.push(sourceId)
+    switch (writeOutcome.kind) {
+      case 'not_sent_rejected':
         // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。
         // 只有这一类才允许后续在回读查无后用同一凭据重发一次。
         report.rejected.push(sourceId)
-        markRejected(ledger, sourceId, `平台明确拒绝（未落库）：${describe(error)}`)
-        markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(error)}`, index + 1)
-      } else {
+        markRejected(ledger, sourceId, { ...writeOutcome, reason: `平台明确拒绝（未落库）：${describe(writeOutcome.error)}` })
+        markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(writeOutcome.error)}`, index + 1)
+        break
+      case 'sent_unknown': {
         // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
-        // 一律冻结 pending、绝不调 markRejected、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
-        const kind = error instanceof UncertainFailure ? '写入结果未知（结果不明）' : '写入未获确认（结果不明）'
-        markAborted(`${kind}，${sourceId} 保持 pending 且不再重发，需人工核对：${describe(error)}`, index + 1)
+        // 一律冻结 pending、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
+        // 类型层已经不允许把 sent_unknown 传给 markRejected（它只接受 not_sent_rejected）。
+        const kind = writeOutcome.error instanceof UncertainFailure ? '写入结果未知（结果不明）' : '写入未获确认（结果不明）'
+        markAborted(`${kind}，${sourceId} 保持 pending 且不再重发，需人工核对：${describe(writeOutcome.error)}`, index + 1)
+        break
       }
-      break
+      default:
+        assertNever(writeOutcome)
     }
+    break
   }
 
   for (const sourceId of report.skipped.filter((entry) => entry.state === 'suppressed').map((entry) => entry.sourceId)) {
@@ -1014,6 +1049,11 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
 function describe(error: unknown): string {
   if (error instanceof Failure) return error.message
   return error instanceof Error ? error.message : String(error)
+}
+
+/** 穷尽判别联合的编译期闸门：新增写入结局而漏改分支时，这里会直接变成编译错误。 */
+function assertNever(value: never): never {
+  throw new Failure(`未处理的写入结局：${JSON.stringify(value)}`)
 }
 
 /**

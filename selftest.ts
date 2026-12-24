@@ -4475,6 +4475,72 @@ const crossSourceUnknownNoResend: Scenario = {
     ctx.note('汽水→网易云写入已生效但回 200 {}（结果未知）后，同轮 QQ→网易云对同一目标曲目被跨来源拦截：整轮只有 1 次写入请求')
   },
 }
+// ───────────────────────── 场景：跨来源未结 pending 时，本来源的「明确未落库」重发也必须被拦截 ─────────────────────────
+const crossSourceResendBlocked: Scenario = {
+  name: 'cross-source-resend-blocked',
+  title: '另一来源对同一目标曲目还有未结 pending（结果未知）时，本来源即使自己那次是「明确未落库」也不得重发',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'qq', [])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A'])
+    const sodaA = idFor('soda', 'A')
+    const qqA = idFor('qq', 'A')
+    const neteaseA = idFor('netease', 'A')
+
+    // 第一轮：本来源的写入被平台明确拒绝（确定未落库）→ 账本 pending + rejected，下一轮本来源本有权重发一次。
+    emu.faults.writeEnvelopeError = true
+    const first = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(first.code, 3, `明确拒绝时应中止并返回 3（stderr：${first.stderr.trim()}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '账本必须保持 pending')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'rejected', '首轮结局必须记为「明确被拒（确定未落库）」')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '首轮必须登记 1 次尝试')
+
+    // 另一来源（QQ→网易云）对同一目标曲目的写入结果未知：按真实账本形状落盘一本 QQ 作用域的账本。
+    // QQ 那一次可能已经生效、只是没人知道——这正是绝不能再发第二次写的原因。
+    const sodaLedger = ctx.ledgers().find((item) => ((item.ledger.entries ?? {}) as Record<string, Json>)[sodaA] !== undefined)
+    ctx.check(sodaLedger !== undefined, '必须已有汽水→网易云账本')
+    const seeded = JSON.parse(JSON.stringify(sodaLedger!.ledger)) as Json
+    const entries = seeded.entries as Record<string, Json>
+    const template = entries[sodaA]!
+    delete entries[sodaA]
+    entries[qqA] = {
+      ...template,
+      sourceId: qqA,
+      state: 'pending',
+      attempts: 1,
+      lastOutcome: 'unknown',
+      reason: '另一来源的写入已发出但结果未知（测试种子）',
+    }
+    seeded.scope = 'qq:3001->netease:2001'
+    seeded.source = { platform: 'qq', accountId: '3001' }
+    writeFileSync(join(ctx.dir, 'ledgers', 'qq:3001->netease:2001.json'), `${JSON.stringify(seeded, null, 2)}\n`, { mode: 0o600 })
+
+    // 第二轮：本来源走「回读 → 同凭据重发」路径，跨来源门禁必须先把它拦下：零写入。
+    ctx.resetStats()
+    emu.faults.writeEnvelopeError = false
+    const second = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(second.code, 0, `被跨来源拦截时不得中止（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writeAttempts, 0, `跨来源未结 pending 时，重发路径不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+    ctx.eq(ctx.now().writes, 0, '零写入')
+    ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseA), '目标确实未被写入')
+    ctx.check(hasPath(ctx.now().paths, 'GET /likelist'), '必须先回读目标平台')
+    ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `不得发出写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+    ctx.eq(ctx.entry(sodaA)?.state, 'pending', '本来源账本必须保持 pending')
+    ctx.eq(ctx.entry(sodaA)?.attempts, 1, '不得登记新的尝试')
+    ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'rejected', '既有结局不得被改写')
+    const skipped = (second.json?.skipped ?? []) as Json[]
+    ctx.check(
+      skipped.some((item) => item.sourceId === sodaA && String(item.reason).includes('跨来源一律拦截')),
+      `必须说明被跨来源拦截（实际 ${JSON.stringify(skipped)}）`,
+    )
+    assertNoDestructive(ctx, '跨来源重发拦截')
+    ctx.note('另一来源对同一目标曲目还有未结 pending 时，本来源的「明确未落库」重发同样零写入（对齐 formal/Sync.tla 的 I6）')
+  },
+}
 // ───────────────────────── 场景：网易云防缓存读（timestamp + 强制回源） ─────────────────────────
 const neteaseFreshReadCacheBust: Scenario = {
   name: 'netease-fresh-read-cache-bust',
@@ -4987,6 +5053,7 @@ const SCENARIOS: Scenario[] = [
   libraryConcurrentMerge,
   authPlatformAttribution,
   crossSourceUnknownNoResend,
+  crossSourceResendBlocked,
   neteaseFreshReadCacheBust,
   neteaseLikelistStaleCrosscheck,
   neteasePlaylistFailClosed,
