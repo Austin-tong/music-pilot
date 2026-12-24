@@ -358,11 +358,11 @@ export function bumpCheckingMiss(
   return entry
 }
 
-/** checking → confirmed：目标列表（或独立回读）再次见到该曲目，立即恢复确认，绝不补写。 */
+/** checking / suppressed → confirmed：再次见到目标曲目时，原子恢复确认，绝不补写。 */
 export function restoreConfirmed(ledger: Ledger, sourceId: string, reason: string, now: number = Date.now()): LedgerEntry {
   const entry = ledger.entries[sourceId]
   check(entry, `账本缺少曲目 ${sourceId} 的记录`)
-  check(entry.state === 'checking', `曲目 ${sourceId} 不处于 checking，拒绝恢复确认`)
+  check(entry.state === 'checking' || entry.state === 'suppressed', `曲目 ${sourceId} 不处于 checking 或 suppressed，拒绝恢复确认`)
   entry.state = 'confirmed'
   entry.misses = undefined
   entry.checkingSince = undefined

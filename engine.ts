@@ -99,8 +99,8 @@ export type Plan = {
   suppressions: Array<{ sourceId: string; reason: string; expectedCheckingSince: number }>
   /** 本轮应从 confirmed 转为 checking 的账本条目（目标列表首次查无）。 */
   checkings: Array<{ sourceId: string; reason: string }>
-  /** 本轮应从 checking 恢复为 confirmed 的账本条目（目标列表或独立回读再次见到）。 */
-  restores: Array<{ sourceId: string; reason: string }>
+  /** 目标列表再次见到（checking 也可由独立回读确认）；锁内仅恢复同一条账本记录。 */
+  restores: Array<{ sourceId: string; reason: string; expectedState: 'checking' | 'suppressed'; expectedUpdatedAt: number }>
   searches: number
   /** 搜索被平台限流后退避重试的次数。 */
   searchRetries: number
@@ -289,7 +289,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   const seenSource = new Set<string>()
   const suppressions: Array<{ sourceId: string; reason: string; expectedCheckingSince: number }> = []
   const checkings: Array<{ sourceId: string; reason: string }> = []
-  const restores: Array<{ sourceId: string; reason: string }> = []
+  const restores: Plan['restores'] = []
   /** 本轮对已写入条目的判定：checking / suppressed / done（恢复确认）。 */
   const entryNotes = new Map<string, { state: PlanState; reason: string }>()
   const resolve = options.resolve !== false
@@ -313,19 +313,20 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   // I3 + 平台缓存延迟：已写入的目标曲目不在目标「我喜欢」里时，
   //   confirmed → checking（首次查无：观察期，不补写也不抑制）；
   //   checking  → 观察期过后再次查无，再按 ID 独立回读确认：仍在库则恢复 confirmed，确实不在库才转 suppressed；
-  //   目标列表或回读再次见到 → 立即恢复 confirmed。
+  //   checking / suppressed → 目标列表再次见到即恢复 confirmed，不补写。
   // 预览阶段只记录「应迁移」，不落盘；由 sync 在发出第一条写入前统一落盘。
   for (const entry of Object.values(ledger.entries)) {
     if (only && !only.has(entry.sourceId)) continue
-    if (entry.state !== 'confirmed' && entry.state !== 'checking') continue
+    if (entry.state !== 'confirmed' && entry.state !== 'checking' && entry.state !== 'suppressed') continue
     if (byId.has(entry.targetRef.id)) {
-      if (entry.state === 'checking') {
-        const reason = '目标「我喜欢」再次见到该曲目：checking 恢复为 confirmed（不补写）'
-        restores.push({ sourceId: entry.sourceId, reason })
+      if (entry.state !== 'confirmed') {
+        const reason = `目标「我喜欢」再次见到该曲目：${entry.state} 恢复为 confirmed（不补写）`
+        restores.push({ sourceId: entry.sourceId, reason, expectedState: entry.state, expectedUpdatedAt: entry.updatedAt })
         entryNotes.set(entry.sourceId, { state: 'done', reason })
       }
       continue
     }
+    if (entry.state === 'suppressed') continue
     if (entry.state === 'confirmed') {
       const reason = '目标「我喜欢」暂时查不到该曲目（可能是平台缓存延迟）：进入 checking 观察期，不补写也不抑制'
       checkings.push({ sourceId: entry.sourceId, reason })
@@ -350,7 +351,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     }
     if (present) {
       const reason = '按 ID 独立回读确认目标平台仍收藏该曲目（目标列表为缓存延迟）：checking 恢复为 confirmed（不补写）'
-      restores.push({ sourceId: entry.sourceId, reason })
+      restores.push({ sourceId: entry.sourceId, reason, expectedState: entry.state, expectedUpdatedAt: entry.updatedAt })
       entryNotes.set(entry.sourceId, { state: 'done', reason })
       continue
     }
@@ -635,7 +636,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
   // 账号或会话在途中被切换时立即抛 AuthFailure / UncertainFailure 中止，绝不串写到别的账号。
   const expected = { targetAccountId: plan.targetAccount.id, sourceAccountId: plan.sourceAccount.id }
 
-  // 先落盘状态迁移（confirmed → checking、checking → confirmed），再落盘抑制，最后才开始任何写入。
+  // 先落盘状态迁移（confirmed → checking、checking / suppressed → confirmed），再落盘抑制，最后才开始任何写入。
   // 顺序不能颠倒：抑制只允许从「曾经写入成功」的记录出发。
   for (const item of plan.checkings) {
     const entry = entryOf(ledger, item.sourceId)
@@ -645,7 +646,7 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
   }
   for (const item of plan.restores) {
     const entry = entryOf(ledger, item.sourceId)
-    if (!entry || entry.state !== 'checking') continue
+    if (!entry || entry.state !== item.expectedState || entry.updatedAt !== item.expectedUpdatedAt) continue
     restoreConfirmed(ledger, item.sourceId, item.reason)
     report.confirmedByReadback.push(item.sourceId)
   }
