@@ -101,9 +101,12 @@ function parseConfig(value: unknown, previous?: LlmConfig): LlmConfig {
   const providers = input.providers.map((provider) => parseProvider(provider, previous))
   const ids = new Set(providers.map((provider) => provider.id))
   if (ids.size !== providers.length) throw new Failure('Provider ID 不可重复')
-  const activeId = input.activeId
-  if (activeId !== null && (typeof activeId !== 'string' || !ids.has(activeId))) throw new Failure('生效 Provider 不存在')
-  if (input.enabled && activeId === null) throw new Failure('启用大模型选曲时必须选择生效 Provider')
+  const activeId = typeof input.activeId === 'string' && ids.has(input.activeId) ? input.activeId : null
+  // Reject invalid selections on save; a stale selection already on disk has no active Provider.
+  if (previous) {
+    if (input.activeId !== null && activeId === null) throw new Failure('生效 Provider 不存在')
+    if (input.enabled && activeId === null) throw new Failure('启用大模型选曲时必须选择生效 Provider')
+  }
   return { version: 1, enabled: input.enabled, activeId, providers }
 }
 
@@ -145,31 +148,31 @@ export function llmProbeProvider(input: unknown): LlmProvider {
   return parseProvider(input, loadLlmConfig())
 }
 
-/** Treat endpoint, key and model as an all-or-nothing override; never send a disk key to an env endpoint. */
-export function hasLlmEnvProvider(env: NodeJS.ProcessEnv = process.env): boolean {
-  return [env.MUSICPILOT_LLM_BASE_URL, env.MUSICPILOT_LLM_API_KEY, env.MUSICPILOT_LLM_MODEL].some((value) => value !== undefined)
-}
-
+/** Prefer an enabled local Provider. Treat the environment as a separate, all-or-nothing fallback. */
 export function resolveLlmConfig(env: NodeJS.ProcessEnv = process.env): MatcherConfig | null {
+  let local: LlmConfig | undefined
+  try {
+    local = loadLlmConfig()
+  } catch (error) {
+    if (!(error instanceof Failure)) throw error
+    // No usable local Provider; the config API still reports the file error.
+  }
+  const active = local?.enabled ? local.providers.find(({ id }) => id === local.activeId) : undefined
+  if (active) {
+    return { baseUrl: active.baseUrl, apiKey: active.apiKey, model: active.model, timeoutMs: active.timeoutMs, maxRetries: active.maxRetries }
+  }
+
+  const baseUrl = env.MUSICPILOT_LLM_BASE_URL?.trim()
+  const apiKey = env.MUSICPILOT_LLM_API_KEY?.trim()
+  const model = env.MUSICPILOT_LLM_MODEL?.trim()
+  if (!baseUrl || !apiKey || !model) return null
   const timeoutMs = Number(env.MUSICPILOT_LLM_TIMEOUT_MS || 0)
   const maxRetries = env.MUSICPILOT_LLM_MAX_RETRIES?.trim() ? Number(env.MUSICPILOT_LLM_MAX_RETRIES) : -1
-  let provider: MatcherConfig | undefined
-  if (hasLlmEnvProvider(env)) {
-    const baseUrl = env.MUSICPILOT_LLM_BASE_URL?.trim()
-    const apiKey = env.MUSICPILOT_LLM_API_KEY?.trim()
-    const model = env.MUSICPILOT_LLM_MODEL?.trim()
-    if (!baseUrl || !apiKey || !model) return null
-    provider = { baseUrl: normalizeLlmBaseUrl(baseUrl), apiKey, model, ...LLM_DEFAULTS }
-  } else {
-    const local = loadLlmConfig()
-    if (local.enabled) provider = local.providers.find(({ id }) => id === local.activeId)
-  }
-  if (!provider) return null
   return {
-    baseUrl: provider.baseUrl,
-    apiKey: provider.apiKey,
-    model: provider.model,
-    timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : provider.timeoutMs,
-    maxRetries: Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : provider.maxRetries,
+    baseUrl: normalizeLlmBaseUrl(baseUrl),
+    apiKey,
+    model,
+    timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : LLM_DEFAULTS.timeoutMs,
+    maxRetries: Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : LLM_DEFAULTS.maxRetries,
   }
 }

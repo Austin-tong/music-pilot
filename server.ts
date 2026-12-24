@@ -18,7 +18,7 @@ import {
   selectionLabel,
 } from './soda-select.ts'
 import { preview, previewAll, sync } from './engine.ts'
-import { LLM_DEFAULTS, LLM_PRESETS, hasLlmEnvProvider, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './llm-config.ts'
+import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './llm-config.ts'
 import { probeLlm } from './matcher.ts'
 
 const MAX_BODY = 64 * 1024
@@ -79,7 +79,7 @@ function requireJson(req: IncomingMessage): void {
 }
 
 function llmConfigView(config: ReturnType<typeof loadLlmConfig>) {
-  return { ok: true, config: publicLlmConfig(config), presets: LLM_PRESETS, defaults: LLM_DEFAULTS, envOverride: hasLlmEnvProvider() }
+  return { ok: true, config: publicLlmConfig(config), presets: LLM_PRESETS, defaults: LLM_DEFAULTS }
 }
 
 function platformOf(value: unknown, what = '平台'): Platform {
@@ -376,8 +376,8 @@ const PAGE = `<!doctype html>
 
 <section id="llmConfig" aria-labelledby="llmHeading">
   <h2 id="llmHeading">大模型选曲配置</h2>
-  <p>仅在确定性规则无法区分候选时，把曲目信息和候选列表发给生效的 Provider。不开启时，存疑曲目不会写入。</p>
-  <p id="llmOverride" hidden>环境变量已覆盖控制台的 Provider。下方仍可保存和测试本地配置。</p>
+  <p>仅在确定性规则无法区分候选时，把曲目信息和候选列表发给生效的 Provider。</p>
+  <p>已启用的本地 Provider 优先。未启用或未选生效项时，使用完整的环境变量配置；两者都不可用时，存疑曲目不会写入。</p>
   <form id="llmForm" autocomplete="off">
     <fieldset id="llmControls" disabled>
       <div class="row">
@@ -483,7 +483,6 @@ function applyLlmView(data) {
   llmConfig.providers = data.config.providers.map(p => ({ ...p, keyMask: p.apiKey, apiKey: '' }));
   llmDefaults = data.defaults;
   llmPresets = data.presets;
-  $('llmOverride').hidden = !data.envOverride;
   if (!editingProvider()) editingId = llmConfig.activeId || llmConfig.providers[0]?.id || '';
   renderLlm();
 }

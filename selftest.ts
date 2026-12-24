@@ -1861,34 +1861,45 @@ function llmTrack(id: string, title: string, album: string, ms = 215_000): EmuTr
   return { id, title, artist: 'Labrinth', ms, album }
 }
 
+function startTestConsole(ctx: Ctx, env: Record<string, string>) {
+  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', '0'], {
+    cwd: ROOT,
+    env: cliEnv(ctx.dir, ctx.base, env),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const exited = once(child, 'exit')
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += String(chunk) })
+  const listening = new Promise<number>((resolve) => {
+    let text = ''
+    child.stdout.on('data', (chunk) => {
+      text += String(chunk)
+      const address = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(text)
+      if (address) resolve(Number(address[1]))
+    })
+  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const port = Promise.race([listening, exited.then(() => 0), new Promise<number>((resolve) => { timer = setTimeout(() => resolve(0), 8_000) })])
+    .then((value) => {
+      ctx.check(value > 0, `控制台应启动并可使用回环随机端口（stderr：${stderr.trim()}）`)
+      return value
+    }).finally(() => clearTimeout(timer))
+  return { port, close: async () => { child.kill('SIGTERM'); await exited } }
+}
+
 // ───────────────────────── 场景：本地控制台配置与 CLI 共享 ─────────────────────────
 const llmConsoleConfig: Scenario = {
   name: 'llm-console-config',
-  title: '大模型控制台：多 Provider 持久化与脱敏、连通性探针、CLI 实时共享与环境变量优先',
+  title: '大模型控制台：多 Provider 持久化与脱敏、连通性探针、CLI 实时共享与本地配置优先',
   async run(ctx) {
     const llm = await startFakeLlm()
-    const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', '0'], {
-      cwd: ROOT,
-      env: cliEnv(ctx.dir, ctx.base),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const exited = once(child, 'exit')
-    let stderr = ''
-    child.stderr.on('data', (chunk) => { stderr += String(chunk) })
-    const listening = new Promise<number>((resolve) => {
-      let text = ''
-      child.stdout.on('data', (chunk) => {
-        text += String(chunk)
-        const address = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(text)
-        if (address) resolve(Number(address[1]))
-      })
-    })
-    let timer: ReturnType<typeof setTimeout> | undefined
+    const fullEnv = llmEnv(llm.base, { MUSICPILOT_LLM_MODEL: 'env-model' })
+    const partialEnv = { MUSICPILOT_LLM_BASE_URL: llm.base }
+    const completeWeb = startTestConsole(ctx, fullEnv)
+    const partialWeb = startTestConsole(ctx, partialEnv)
     try {
-      const port = await Promise.race([listening, exited.then(() => 0), new Promise<number>((resolve) => { timer = setTimeout(() => resolve(0), 8_000) })])
-      if (timer) clearTimeout(timer)
-      ctx.check(port > 0, `控制台应启动并可使用回环随机端口（stderr：${stderr.trim()}）`)
-      if (!port) return
+      const [port, partialPort] = await Promise.all([completeWeb.port, partialWeb.port])
+      if (!port || !partialPort) return
       const get = (path: string) => httpJson(port, { path })
       const post = (path: string, body: unknown, headers?: Record<string, string>) => httpJson(port, { path, method: 'POST', body, ...(headers ? { headers } : {}) })
       const configPath = '/api/llm/config'
@@ -1962,31 +1973,45 @@ const llmConsoleConfig: Scenario = {
       ctx.check(!cli.stdout.includes(key), '选曲输出不回显模型复述的 API Key')
       ctx.eq(llm.calls.at(-1)?.model, 'first-model', 'CLI 命中首个生效 Provider')
       ctx.eq((await post(configPath, { ...input, activeId: b.id, providers: [{ ...a, apiKey: '' }, b] })).status, 200, '在同一控制台进程中切换生效项')
-      const web = await post('/api/preview', { from: 'soda', to: 'netease' })
-      ctx.eq(web.json?.plan?.counts?.ready, 1, '运行中的控制台无需重启就使用新配置')
-      ctx.eq(llm.calls.at(-1)?.model, 'second-model', '网页预览命中新 Provider')
-      ctx.eq(llm.requests.at(-1)?.authorization, undefined, '无密钥 Provider 不发送 Authorization')
-      ctx.eq((await ctx.cli(args)).json?.counts?.ready, 1, 'CLI 也使用切换后的配置')
-      ctx.eq(llm.calls.at(-1)?.model, 'second-model', 'CLI 命中新 Provider')
-      ctx.eq((await ctx.cli(args, llmEnv(llm.base, { MUSICPILOT_LLM_MODEL: 'env-model' }))).json?.counts?.ready, 1, '环境变量优先于保存在磁盘的 Provider')
-      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '环境变量指定模型')
-      const count = llm.calls.length
-      ctx.eq((await ctx.cli(args, { MUSICPILOT_LLM_BASE_URL: llm.base })).json?.counts?.uncertain, 1, '环境变量连接组不完整时降级，不混用配置')
-      ctx.eq(llm.calls.length, count, '不把已存配置混发到不完整的环境变量连接组')
-      ctx.eq((await post(configPath, { ...input, enabled: false, activeId: null, providers: [b] })).status, 200, '删除 Provider 并停用')
+      const webPreview = (webPort: number) => httpJson(webPort, { path: '/api/preview', method: 'POST', body: { from: 'soda', to: 'netease' } })
+      for (const [mode, env, webPort] of [['完整', fullEnv, port], ['部分', partialEnv, partialPort]] as const) {
+        ctx.eq((await webPreview(webPort)).json?.plan?.counts?.ready, 1, `常驻 Web 有${mode}环境变量时无需重启就使用新本地配置`)
+        ctx.eq(llm.calls.at(-1)?.model, 'second-model', '网页预览命中新本地 Provider')
+        ctx.eq(llm.requests.at(-1)?.authorization, undefined, '无密钥本地 Provider 不发送 Authorization')
+        ctx.eq((await ctx.cli(args, env)).json?.counts?.ready, 1, `CLI 有${mode}环境变量时仍使用本地配置`)
+        ctx.eq(llm.calls.at(-1)?.model, 'second-model', 'CLI 命中新本地 Provider')
+        ctx.eq(llm.requests.at(-1)?.authorization, undefined, 'CLI 不混用环境变量密钥')
+      }
+      const disk = readFileSync(file, 'utf8')
+      for (const activeId of [null, 'missing']) {
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(disk), activeId }))
+        ctx.eq((await webPreview(port)).json?.plan?.counts?.ready, 1, '本地无有效生效项时 Web 回退环境变量')
+        ctx.eq(llm.calls.at(-1)?.model, 'env-model', '无有效本地生效项时命中环境变量模型')
+      }
+      rmSync(file)
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '没有配置文件时 CLI 回退环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '没有本地配置文件时命中环境变量模型')
+      writeFileSync(file, disk)
+      ctx.eq((await post(configPath, { ...input, enabled: false, activeId: b.id, providers: [b] })).status, 200, '保留生效项但删除另一个 Provider 并停用')
       ctx.eq((await get(configPath)).json?.config?.providers?.map((p: Json) => p.id).join(','), b.id, '删除后只剩第二套 Provider')
-      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '停用后 CLI 自动回到存疑')
-      ctx.eq(llm.calls.length, count, '停用后不调用模型')
+      ctx.eq((await webPreview(port)).json?.plan?.counts?.ready, 1, '停用后常驻 Web 回退完整环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '停用后网页预览命中环境变量模型')
+      ctx.eq(llm.requests.at(-1)?.authorization, 'Bearer selftest-key', '回退时使用环境变量密钥')
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '停用后 CLI 回退完整环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '停用后 CLI 命中环境变量模型')
+      const count = llm.calls.length
+      ctx.eq((await webPreview(partialPort)).json?.plan?.counts?.uncertain, 1, '停用后常驻 Web 只有部分环境变量时保持存疑')
+      ctx.eq((await ctx.cli(args, partialEnv)).json?.counts?.uncertain, 1, '停用后 CLI 只有部分环境变量时保持存疑')
+      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '停用后 CLI 无环境变量时保持存疑')
+      ctx.eq(llm.calls.length, count, '无完整配置时不调用模型')
       ctx.eq(ctx.stats().writes, 0, '所有配置、探针和预览均不写收藏')
       writeFileSync(file, `{broken ${key}`)
       const corrupt = await get(configPath)
       ctx.check(corrupt.status === 400 && !corrupt.text.includes(key), '损坏配置报告错误但不回显文件内容')
       ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '损坏配置不会中断 CLI 预览')
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '本地配置损坏时回退完整环境变量')
     } finally {
-      if (timer) clearTimeout(timer)
-      child.kill('SIGTERM')
-      await exited
-      await llm.close()
+      await Promise.all([completeWeb.close(), partialWeb.close(), llm.close()])
     }
   },
 }
