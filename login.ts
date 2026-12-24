@@ -55,6 +55,31 @@ export type StoredSession = {
   nickname?: string
   savedAt: number
   source: 'qr'
+  /** 保活元数据（由 keepalive.ts 维护；重新扫码登录时会被整体清空）。 */
+  /** 网易云：最近一次 /login/refresh 成功并落盘新 Cookie 的时间。 */
+  lastRefreshedAt?: number
+  /** 最近一次联网探活（QQ / 汽水，或网易云刷新后的账号复核）成功的时间。 */
+  lastVerifiedAt?: number
+  /** 会话已被上游判定失效，必须重新扫码；watch/doctor/网页据此暂停该平台。 */
+  expired?: boolean
+  expiredAt?: number
+  expiredReason?: string
+}
+
+/**
+ * 只更新会话文件里的保活元数据，保留登录时间、账号与 Cookie。
+ * 原子落盘（临时文件 + rename），权限 0600。
+ */
+export function patchSession(
+  platform: Platform,
+  patch: Partial<Pick<StoredSession, 'cookie' | 'lastRefreshedAt' | 'lastVerifiedAt' | 'expired' | 'expiredAt' | 'expiredReason'>>,
+): StoredSession | null {
+  const session = loadSession(platform)
+  if (!session) return null
+  const next: StoredSession = { ...session, ...patch }
+  check(typeof next.cookie === 'string' && next.cookie.length > 0, '会话 Cookie 为空，拒绝保存')
+  saveJson(sessionFile(platform), next)
+  return next
 }
 
 const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const

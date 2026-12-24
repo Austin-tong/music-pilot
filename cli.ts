@@ -19,6 +19,9 @@ import {
 import { buildPlan, planSummary, previewAll, reportSummary, sync } from './engine.ts'
 import { STATE, fileMode, statePath } from './store.ts'
 import { AuthFailure } from './httpc.ts'
+import { libraryFile, libraryLines, librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
+import { sessionLiveness } from './keepalive.ts'
+import { DEFAULT_WATCH_INTERVAL_MS, watch } from './watch.ts'
 
 const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
 
@@ -38,6 +41,9 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   node cli.ts sync <源> <目标> --yes [--json] [--only <源曲目ID[,ID...]>]
                                               单向增量同步（只新增，不删除）
   node cli.ts serve [--port 8730]             本地网页：二维码、连接状态、六向预览与同步
+  node cli.ts watch [--interval <秒>] [--platforms soda,netease,qq] [--once] [--dry-run] [--json]
+                                              后台常驻多平台自动监听同步（默认每 300 秒一轮）
+  node cli.ts library [--json]                查看本地统一喜欢库（state/library.json）
   node cli.ts doctor [--json]                 扫码前置条件自检（本地桥、签名服务、会话）
   node cli.ts selftest                        离线回环自测（不碰真实账号）
   node cli.ts help
@@ -47,6 +53,10 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   --only <源曲目ID[,ID...]>   只处理指定的源曲目；可逗号分隔，也可重复传参。
                               指定了源「我喜欢」里没有的 ID 直接报错（零写入）。
   --search-limit <N>          本次最多搜索多少首（默认 500）。
+  --interval <秒>             watch 每轮巡检间隔（默认 300）。
+  --platforms <列表>          watch 参与监听的平台（默认三平台全部）。
+  --once                      watch 只跑一轮后退出（自测与 cron/systemd 托管用）。
+  --dry-run                   watch 只做只读预览与本地入库，不向任何平台写入。
 环境变量：MUSICPILOT_STATE、MUSICPILOT_SODA_BASE、MUSICPILOT_SODA_SEARCH_BASE、
           MUSICPILOT_NETEASE_BASE、MUSICPILOT_QQ_BASE、MUSICPILOT_TRUST_BRIDGE、
           QISHUI_SIGNER_URL（汽水写请求签名服务，缺失则拒绝写入）
@@ -56,6 +66,7 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
           MUSICPILOT_SEARCH_DELAY_MS（两次目标搜索间隔，默认 700，离线自测可设 0）
           MUSICPILOT_SEARCH_RETRY_LIMIT（搜索被限流 405/429 时最多退避重试几次，默认 3）
           MUSICPILOT_CHECKING_WINDOW_MS（写入后缓存观察窗口，默认 120000）
+          MUSICPILOT_KEEPALIVE_INTERVAL_MS（三平台登录态保活间隔，默认 21600000 即 6 小时）
 `
 
 function fail(message: string): never {
@@ -326,12 +337,98 @@ async function cmdSync(positional: string[], flags: Record<string, string | bool
     ...(typeof flags['search-limit'] === 'string' ? { searchLimit: Number(flags['search-limit']) } : {}),
     ...(only ? { only } : {}),
   })
+  // 每次同步结束都原子更新本地统一喜欢库：任一平台新增喜欢 → 同步到其他平台 + 同步到本地记录。
+  const library = updateLibraryFromReport(report)
   if (flags.json === true) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
   } else {
     process.stdout.write(`${reportSummary(report)}\n`)
+    process.stdout.write(`本地统一喜欢库已更新：${librarySummary(library).tracks} 首（${libraryFile()}）\n`)
   }
   if (report.aborted) process.exit(3)
+}
+
+async function cmdLibrary(flags: Record<string, string | boolean>): Promise<void> {
+  const library = openLibrary()
+  const summary = librarySummary(library)
+  if (flags.json === true) {
+    process.stdout.write(`${JSON.stringify({ ok: true, summary, tracks: library.tracks }, null, 2)}\n`)
+    return
+  }
+  process.stdout.write(`本地统一喜欢库：${summary.file}\n`)
+  process.stdout.write(`曲目 ${summary.tracks} 首；多平台已铺开 ${summary.multiPlatform} 首；仅单平台 ${summary.singlePlatform} 首\n`)
+  for (const platform of ['soda', 'netease', 'qq'] as const) {
+    process.stdout.write(`  ${platformLabel(platform)}：${summary.byPlatform[platform]} 首\n`)
+  }
+  const statuses = Object.entries(summary.byStatus)
+    .filter(([, count]) => count > 0)
+    .map(([status, count]) => `${status}=${count}`)
+    .join(' ')
+  process.stdout.write(`状态分布：${statuses || '空'}\n`)
+  for (const line of libraryLines(library)) process.stdout.write(`${line}\n`)
+}
+
+async function cmdWatch(flags: Record<string, string | boolean>): Promise<void> {
+  let intervalMs = DEFAULT_WATCH_INTERVAL_MS
+  if (flags.interval !== undefined) {
+    const seconds = typeof flags.interval === 'string' ? Number(flags.interval) : Number.NaN
+    if (!Number.isFinite(seconds) || seconds <= 0) fail('--interval 需要正数秒，例如 --interval 300')
+    intervalMs = Math.round(seconds * 1000)
+  }
+  let platforms: Platform[] | undefined
+  if (flags.platforms !== undefined) {
+    if (typeof flags.platforms !== 'string') fail('--platforms 需要平台列表，例如 --platforms soda,netease,qq')
+    const list = flags.platforms
+      .split(',')
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0)
+    if (list.length === 0) fail('--platforms 解析后没有任何平台')
+    platforms = [...new Set(list.map((value) => requirePlatform(value, '--platforms 的平台')))]
+  }
+  let searchLimit: number | undefined
+  if (flags['search-limit'] !== undefined) {
+    const value = typeof flags['search-limit'] === 'string' ? Number(flags['search-limit']) : Number.NaN
+    if (!Number.isFinite(value) || value < 0) fail('--search-limit 需要非负数字')
+    searchLimit = value
+  }
+  const json = flags.json === true
+  const controller = new AbortController()
+  const onSignal = (name: string) => () => {
+    process.stderr.write(`收到 ${name}：本轮结束后优雅退出。\n`)
+    controller.abort()
+  }
+  const onSigint = onSignal('SIGINT')
+  const onSigterm = onSignal('SIGTERM')
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
+  const log = (line: string) => process[json ? 'stderr' : 'stdout'].write(`${line}\n`)
+  try {
+    const rounds = await watch({
+      ...(platforms ? { platforms } : {}),
+      once: flags.once === true,
+      dryRun: flags['dry-run'] === true,
+      intervalMs,
+      signal: controller.signal,
+      log,
+      ...(searchLimit !== undefined ? { searchLimit } : {}),
+    })
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: true, rounds }, null, 2)}\n`)
+      return
+    }
+    for (const round of rounds) {
+      process.stdout.write(`本轮完成：本地喜欢库 ${round.library.tracks} 首；写入 ${round.directions.reduce((sum, item) => sum + item.written, 0)} 首\n`)
+      for (const item of round.platforms) {
+        process.stdout.write(`  平台 ${item.label}：${item.paused ? '已暂停' : item.logged ? '监听中' : '未登录'}；${item.message}\n`)
+      }
+      for (const item of round.directions) {
+        process.stdout.write(`  方向 ${platformLabel(item.from)} → ${platformLabel(item.to)}：${item.status}；${item.message}\n`)
+      }
+    }
+  } finally {
+    process.off('SIGINT', onSigint)
+    process.off('SIGTERM', onSigterm)
+  }
 }
 
 async function cmdServe(flags: Record<string, string | boolean>): Promise<void> {
@@ -394,12 +491,16 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   }
   const mode = fileMode(STATE)
   const signer = Boolean(process.env.QISHUI_SIGNER_URL)
+  const liveness = (['soda', 'netease', 'qq'] as const).map((platform) => sessionLiveness(platform))
   const blockers: string[] = []
   for (const row of rows) {
     if (row.needsBridge === true && row.bridgeReachable === false) {
       blockers.push(`${String(row.label)} 的本地桥未启动：${String(row.base)}（${String(row.bridge)}）`)
     }
     if (row.logged !== true) blockers.push(`${String(row.label)} 未登录：node cli.ts login ${String(row.platform)}`)
+  }
+  for (const item of liveness) {
+    if (item.expired) blockers.push(`${item.label} 会话已过期需重登：${item.expiredReason ?? '上游判定失效'}（node cli.ts login ${item.platform}）`)
   }
   if (!signer) blockers.push('汽水写请求缺少签名服务：未设置 QISHUI_SIGNER_URL，sync 写入会被拒绝（只读预览不受影响）')
   if (mode !== null && (mode & 0o077) !== 0) blockers.push(`状态目录权限过宽：${STATE}（${mode.toString(8)}）`)
@@ -409,6 +510,7 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     sodaSearchBase: SODA_SEARCH_API,
     sodaSigner: signer ? '已配置' : '未配置',
     platforms: rows,
+    sessions: liveness,
     blockers,
   }
   if (flags.json === true) {
@@ -423,6 +525,11 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     process.stdout.write(`${String(row.label)}：${String(row.base)}；${bridgeText}；${row.logged === true ? `已保存会话（账号 ${String(row.accountId ?? '未记录')}）` : '未登录'}\n`)
   }
   process.stdout.write(`汽水写请求签名服务：${signer ? '已配置' : '未配置（写入会被拒绝）'}\n`)
+  for (const item of liveness) {
+    const at = item.lastRefreshedAt ?? item.lastVerifiedAt
+    const when = at === null ? '尚未保活' : `上次保活 ${new Date(at).toISOString()}`
+    process.stdout.write(`${item.label} 会话：${item.logged ? item.note : '未登录'}；${when}\n`)
+  }
   if (blockers.length === 0) {
     process.stdout.write('结论：前置条件齐备，可直接扫码登录与同步。\n')
     return
@@ -453,6 +560,10 @@ async function main(): Promise<void> {
       return cmdSync(positional, flags, multi)
     case 'serve':
       return cmdServe(flags)
+    case 'watch':
+      return cmdWatch(flags)
+    case 'library':
+      return cmdLibrary(flags)
     case 'doctor':
       return cmdDoctor(flags)
     case 'selftest':

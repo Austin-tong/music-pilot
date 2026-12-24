@@ -6,7 +6,9 @@
 #       别名 pending/suppressed 门禁、丢响应后用户移出不重发、并发同步互斥、
 #       QQ/汽水残缺包络零写入、汽水探测失败不回退、写入途中换号、
 #       写请求已发出后的异常（200 {} / 写后查号 401）判结果未知、活进程锁不得被超时强删、
-#       attempts === 0 首次写入与 attempts >= 1 重发契约。
+#       attempts === 0 首次写入与 attempts >= 1 重发契约、
+#       watch --once 自动多向增量同步、统一本地喜欢库 state/library.json、
+#       网易云 /login/refresh 会话保活、单平台 401 失效不阻塞其余平台。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -54,7 +56,7 @@ else
 fi
 
 # ── 3. 离线回环自测 ───────────────────────────────────────────────────────────
-step "3/5 离线回环自测（30 个场景，只连 127.0.0.1 仿真器）"
+step "3/5 离线回环自测（34 个场景，只连 127.0.0.1 仿真器）"
 node selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
 
 # ── 4. 六向入口自检 ───────────────────────────────────────────────────────────
@@ -67,6 +69,7 @@ COUNT="$(printf '%s\n' "$DIRECTIONS" | grep -c '→' || true)"
 # ── 5. 仓库自检（Git 仓库友好，不依赖任何手工冻结清单） ────────────────────────
 step "5/5 仓库自检"
 for file in core.ts engine.ts ledger.ts store.ts adapters.ts httpc.ts matcher.ts selftest.ts cli.ts \
+            library.ts keepalive.ts watch.ts \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"

@@ -18,6 +18,8 @@ import {
   selectionLabel,
 } from './soda-select.ts'
 import { preview, previewAll, sync } from './engine.ts'
+import { librarySummary, openLibrary } from './library.ts'
+import { sessionLiveness } from './keepalive.ts'
 
 const MAX_BODY = 64 * 1024
 const handles = new Map<string, { handle: QrHandle; startedAt: number }>()
@@ -144,6 +146,15 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   }
   if (method === 'GET' && path === '/api/status') {
     return send(res, 200, { ok: true, rows: await statusRows(url.searchParams.get('probe') === '1') })
+  }
+  // 本地喜欢库概要 + 各平台会话存活/上次保活时间：纯本地只读，不联网、不写任何平台。
+  if (method === 'GET' && path === '/api/watch-state') {
+    const library = openLibrary()
+    return send(res, 200, {
+      ok: true,
+      library: librarySummary(library),
+      sessions: PLATFORMS.map((platform) => sessionLiveness(platform)),
+    })
   }
   if (method === 'GET' && path === '/api/soda/state') {
     return send(res, 200, { ok: true, ...(await sodaState()) })
@@ -310,6 +321,14 @@ const PAGE = `<!doctype html>
   <h2>连接状态</h2>
   <div class="row"><button id="refresh">刷新（联网核对账号）</button><span id="statusNote" class="muted"></span></div>
   <table id="statusTable"><thead><tr><th>平台</th><th>状态</th><th>账号</th><th>说明</th></tr></thead><tbody></tbody></table>
+</section>
+
+<section>
+  <h2>本地喜欢库与登录态保活</h2>
+  <div class="muted">只读展示：统一本地喜欢库（state/library.json）概要与各平台会话存活、上次保活时间。后台自动监听请用 node cli.ts watch。</div>
+  <div class="row" style="margin-top:8px"><button id="watchRefresh">刷新（只读本地状态）</button><span id="watchNote" class="muted"></span></div>
+  <div id="libraryInfo" class="muted"></div>
+  <table id="livenessTable"><thead><tr><th>平台</th><th>会话</th><th>上次保活</th><th>说明</th></tr></thead><tbody></tbody></table>
 </section>
 
 <section>
@@ -567,9 +586,32 @@ async function runSync() {
   }
 }
 
+async function refreshWatchState() {
+  $('watchNote').textContent = '读取中…';
+  try {
+    const data = await api('/api/watch-state');
+    const lib = data.library;
+    $('libraryInfo').textContent = '曲目 ' + lib.tracks + ' 首；多平台已铺开 ' + lib.multiPlatform + ' 首；仅单平台 ' + lib.singlePlatform + ' 首；汽水 ' + lib.byPlatform.soda + ' / 网易云 ' + lib.byPlatform.netease + ' / QQ ' + lib.byPlatform.qq + '；最近更新 ' + (lib.updatedAt ? new Date(lib.updatedAt).toLocaleString() : '尚未写入');
+    const body = $('livenessTable').querySelector('tbody');
+    body.innerHTML = '';
+    for (const row of data.sessions) {
+      const tr = document.createElement('tr');
+      const at = row.lastRefreshedAt ?? row.lastVerifiedAt;
+      const state = !row.logged ? '<span class="bad">未登录</span>' : row.expired ? '<span class="bad">已过期需重登</span>' : '<span class="ok">存活</span>';
+      tr.innerHTML = '<td>' + row.label + '</td><td>' + state + '</td><td class="state">' + (at ? new Date(at).toLocaleString() : '尚未保活') + '</td><td>' + row.note + '</td>';
+      body.appendChild(tr);
+    }
+    $('watchNote').textContent = '已读取本地状态（未联网）。';
+  } catch (error) {
+    $('watchNote').innerHTML = '<span class="bad">' + error.message + '</span>';
+  }
+}
+
 fillSelects();
 refreshStatus(false);
+refreshWatchState();
 $('refresh').onclick = () => refreshStatus(true);
+$('watchRefresh').onclick = refreshWatchState;
 for (const btn of document.querySelectorAll('[data-login]')) btn.onclick = () => startLogin(btn.dataset.login);
 $('loginDiscard').onclick = () => { $('qr').hidden = true; endLogin('已作废当前二维码，可重新选择平台生成。', false); };
 $('sodaRefresh').onclick = sodaRefresh;

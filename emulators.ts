@@ -109,6 +109,8 @@ export type Stats = {
   deletes: number
   missingSignature: number
   stubMismatch: number
+  /** 网易云 /login/refresh 被调用的次数（保活自测用）。 */
+  refreshes: number
   paths: string[]
 }
 
@@ -148,7 +150,7 @@ function emptyFaults(): Faults {
 }
 
 function emptyStats(): Stats {
-  return { requests: 0, writeAttempts: 0, writes: 0, writeIds: [], unlikes: 0, deletes: 0, missingSignature: 0, stubMismatch: 0, paths: [] }
+  return { requests: 0, writeAttempts: 0, writes: 0, writeIds: [], unlikes: 0, deletes: 0, missingSignature: 0, stubMismatch: 0, refreshes: 0, paths: [] }
 }
 
 function emptyState(): PlatformState {
@@ -225,7 +227,7 @@ export class Emulator {
   private platformOf(path: string): PlatformName | null {
     if (path.startsWith('/luna/')) return 'soda'
     if (path.startsWith('/api/qq/')) return 'qq'
-    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like') {
+    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like' || path === '/login/refresh') {
       return 'netease'
     }
     return null
@@ -517,6 +519,12 @@ export class Emulator {
   }
 
   private readNetease(path: string, url: URL, state: PlatformState): unknown {
+    if (path === '/login/refresh') {
+      // 仿真实桥 module/login_refresh.js：code=200 时把新 Cookie 拼进 body.cookie。
+      this.stats.refreshes += 1
+      const serial = this.stats.refreshes
+      return { code: 200, cookie: `MUSIC_U=emu-refresh-${serial}; __csrf=emu-refresh-${serial}` }
+    }
     if (path === '/user/account') {
       return { code: 200, account: { id: Number(state.accountId) }, profile: { nickname: state.nickname } }
     }
