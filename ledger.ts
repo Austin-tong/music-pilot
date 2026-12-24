@@ -1,10 +1,15 @@
 // 写入账本：把「同一曲目在目标平台至多成功写入一次」变成可核对的状态机。
-// 状态只有三种，迁移全部显式落盘（原子写），崩溃后重启看到的就是磁盘上的状态。
+// 状态只有四种，迁移全部显式落盘（原子写），崩溃后重启看到的就是磁盘上的状态。
 //
 //   （无记录） --beginWrite--> pending --confirm--> confirmed
-//                                  |
+//                                  |                    |
+//                                  |                    +--miss--> checking --miss--> suppressed
+//                                  |                                      |
+//                                  |                                      +--seen--> confirmed
 //                                  +--suppress--> suppressed
 //
+// checking 是「目标列表暂时查不到」的过渡态：目标平台写入后有缓存延迟，
+// 一次查无绝不能直接判死刑；只有连续两次可靠缺失（且第二次经过按 ID 的独立回读确认）才转 suppressed。
 // 不变量落点：
 //   I1 永不重复写：confirmed / suppressed 的记录再次请求写入时，decideWrite 一律返回 skip；
 //                  同一目标曲目在一次计划里只会被认领一次。
@@ -19,12 +24,13 @@
 //     （明确未落库：写请求尚未发出，或平台明确拒绝且未执行）才允许用同一凭据重发一次；
 //     任何结果未知（丢响应 / 超时 / 5xx / 200 {} 残缺包络 / 写后查号失败）一律冻结 pending，绝不重发。
 //   I3 只增不删 & 取消抑制：账本没有任何删除目标收藏的动作；
-//                  confirmed 的目标曲目被用户移出后转 suppressed，不再补写。
+//                  confirmed 的目标曲目被用户移出后先转 checking（不补写），
+//                  连续两次可靠缺失才转 suppressed，不再补写。
 import { Failure, check } from './core.ts'
 import type { WriteRef } from './adapters.ts'
 import { ledgerFile, loadJson, saveJson } from './store.ts'
 
-export type EntryState = 'pending' | 'confirmed' | 'suppressed'
+export type EntryState = 'pending' | 'confirmed' | 'checking' | 'suppressed'
 
 /** 最近一次已发出写入请求的结局。 */
 export type AttemptOutcome =
@@ -41,6 +47,10 @@ export type LedgerEntry = {
   state: EntryState
   /** 已经发出过多少次写入请求（含首次）。 */
   attempts: number
+  /** 进入 checking 后，目标列表连续查无的次数（每次可靠的同步/预览轮 +1）。 */
+  misses?: number
+  /** 最近一次进入 checking 的时间戳（毫秒）。 */
+  checkingSince?: number
   /**
    * 最近一次已发出请求的结局。缺省时按 unknown 保守处理（旧账本一律视为结果未知）。
    * 只有 rejected 才允许在回读查无后重发。
@@ -60,6 +70,12 @@ export type Ledger = {
 /** 首次写入 + 最多一次同凭据重发。超过后保持 pending 等待人工核对，绝不再发。 */
 export const MAX_ATTEMPTS = 2
 
+/**
+ * checking → suppressed 需要的「连续可靠缺失」次数。
+ * 首次缺失记 checking（misses = 1），再经一次可靠缺失（misses = 2）才转 suppressed。
+ */
+export const CHECKING_MISS_LIMIT = 2
+
 export function openLedger(scope: string): Ledger {
   const stored = loadJson<Ledger>(ledgerFile(scope))
   if (!stored) return { version: 1, scope, entries: {} }
@@ -69,7 +85,18 @@ export function openLedger(scope: string): Ledger {
   for (const [key, entry] of Object.entries(stored.entries)) {
     check(entry && typeof entry === 'object', `账本条目损坏：${key}`)
     check(entry.sourceId === key, `账本条目标识不一致：${key}`)
-    check(entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'suppressed', `账本条目状态非法：${key}`)
+    check(
+      entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'checking' || entry.state === 'suppressed',
+      `账本条目状态非法：${key}`,
+    )
+    check(
+      entry.misses === undefined || (Number.isSafeInteger(entry.misses) && entry.misses >= 0),
+      `账本条目缺失计数非法：${key}`,
+    )
+    check(
+      entry.checkingSince === undefined || (Number.isSafeInteger(entry.checkingSince) && entry.checkingSince >= 0),
+      `账本条目 checking 起始时间非法：${key}`,
+    )
     check(entry.targetRef && typeof entry.targetRef.id === 'string' && entry.targetRef.id.length > 0, `账本条目缺少目标凭据：${key}`)
     check(Number.isSafeInteger(entry.attempts) && entry.attempts >= 0, `账本条目写入次数非法：${key}`)
     check(
@@ -80,7 +107,11 @@ export function openLedger(scope: string): Ledger {
   return stored
 }
 
+/** 落盘计数：每次 saveLedger 的原子 rename 计 1 次（自测用它断言「单次原子落盘」）。 */
+export const ledgerSaveStats = { saves: 0 }
+
 export function saveLedger(ledger: Ledger): void {
+  ledgerSaveStats.saves += 1
   saveJson(ledgerFile(ledger.scope), ledger)
 }
 
@@ -89,7 +120,7 @@ export function entryOf(ledger: Ledger, sourceId: string): LedgerEntry | undefin
 }
 
 export function countByState(ledger: Ledger): Record<EntryState, number> {
-  const counts: Record<EntryState, number> = { pending: 0, confirmed: 0, suppressed: 0 }
+  const counts: Record<EntryState, number> = { pending: 0, confirmed: 0, checking: 0, suppressed: 0 }
   for (const entry of Object.values(ledger.entries)) counts[entry.state] += 1
   return counts
 }
@@ -113,9 +144,10 @@ export function entriesByTarget(ledger: Ledger, targetId: string): LedgerEntry[]
 
 /**
  * 另一个源编号对同一目标曲目的记录（别名门禁）。
- * 优先级 pending > suppressed > confirmed：
+ * 优先级 pending > suppressed > checking > confirmed：
  *   pending    → 必须走该目标的恢复/人工确认门禁（回读），绝不绕过直接写；
  *   suppressed → 用户已把目标曲目移出，任何源编号都不得绕过抑制补写；
+ *   checking   → 目标曲目可能仍在库（缓存延迟），观察期内任何源编号都不得补写；
  *   confirmed  → 目标曲目已经写过，不得重复写。
  */
 export function aliasBlocker(ledger: Ledger, ref: WriteRef, sourceId: string): LedgerEntry | undefined {
@@ -123,6 +155,7 @@ export function aliasBlocker(ledger: Ledger, ref: WriteRef, sourceId: string): L
   return (
     others.find((entry) => entry.state === 'pending') ??
     others.find((entry) => entry.state === 'suppressed') ??
+    others.find((entry) => entry.state === 'checking') ??
     others.find((entry) => entry.state === 'confirmed')
   )
 }
@@ -143,6 +176,7 @@ export function outcomeOf(entry: LedgerEntry): 'none' | AttemptOutcome {
  *   回读查无后能不能再发请求，由 canResend 判定：attempts === 0 允许首次写入；
  *   attempts >= 1 只有 lastOutcome === 'rejected'（明确未落库）才允许同一凭据重发。
  * - confirmed / suppressed：一律 skip。
+ * - checking：目标列表暂时查不到（可能是平台缓存延迟），观察期内不补写，一律 skip。
  */
 export function decideWrite(ledger: Ledger, sourceId: string, ref: WriteRef): WriteDecision {
   const existing = ledger.entries[sourceId]
@@ -183,6 +217,13 @@ export function decideWrite(ledger: Ledger, sourceId: string, ref: WriteRef): Wr
   }
   if (existing.state === 'suppressed') {
     return { action: 'skip', entry: existing, reason: '目标曲目已被用户移出，处于抑制状态，不再补写' }
+  }
+  if (existing.state === 'checking') {
+    return {
+      action: 'skip',
+      entry: existing,
+      reason: '目标曲目暂时不在目标列表中（checking 观察期），观察期内不补写；连续两次可靠缺失才会转为抑制',
+    }
   }
   // pending：绝不允许换成另一个候选版本。
   check(
@@ -251,10 +292,82 @@ export function suppress(ledger: Ledger, sourceId: string, reason: string): Ledg
   const entry = ledger.entries[sourceId]
   check(entry, `账本缺少曲目 ${sourceId} 的记录`)
   // 只有「曾经写入成功」的记录才允许转抑制；pending 必须先回读确认，绝不能直接抑制。
-  check(entry.state === 'confirmed', `曲目 ${sourceId} 不处于 confirmed，拒绝直接抑制`)
+  // checking 是 confirmed 曲目在目标列表暂时查无的过渡态：经独立回读确认仍不在库后，才允许转抑制。
+  check(entry.state === 'confirmed' || entry.state === 'checking', `曲目 ${sourceId} 不处于 confirmed/checking，拒绝直接抑制`)
+  // checking 必须先经 bumpCheckingMiss 单次原子累计到阈值（落盘时已是 suppressed）才允许再抑制：
+  // 绝不允许跳过累计直接判死刑（落盘 misses 必须与文案、formal/Sync.tla 的 SecondMiss 一致）。
+  check(
+    entry.state !== 'checking' || (entry.misses ?? 0) >= CHECKING_MISS_LIMIT,
+    `曲目 ${sourceId} 累计缺失 ${entry.misses ?? 0} 次未达阈值 ${CHECKING_MISS_LIMIT}，拒绝跳过 bumpCheckingMiss 直接抑制`,
+  )
   entry.state = 'suppressed'
+  entry.checkingSince = undefined
   entry.reason = reason
   entry.updatedAt = Date.now()
+  saveLedger(ledger)
+  return entry
+}
+
+/**
+ * confirmed → checking：目标列表首次查不到该曲目。
+ * 目标平台写入后有缓存延迟，一次查无绝不能直接判死刑；观察期内不补写、不抑制。
+ */
+export function markChecking(ledger: Ledger, sourceId: string, reason: string, now: number = Date.now()): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'confirmed', `曲目 ${sourceId} 不处于 confirmed，拒绝进入 checking`)
+  entry.state = 'checking'
+  entry.misses = 1
+  entry.checkingSince = now
+  entry.reason = reason
+  entry.updatedAt = now
+  saveLedger(ledger)
+  return entry
+}
+
+/**
+ * checking 期间再次可靠查无：misses+1；达到 CHECKING_MISS_LIMIT 时在同一次原子更新里直接转 suppressed。
+ *
+ * 内存里先递增 misses，达到阈值时同步把 state 置为 suppressed，最后只落盘一次（单次 saveLedger rename）：
+ * 磁盘上绝不会出现「checking 且 misses >= CHECKING_MISS_LIMIT」的非法中间态，
+ * 与 formal/Sync.tla 的 SecondMiss（entry="suppressed" /\ misses=@+1 在同一步）与 I3 严格等价。
+ */
+export function bumpCheckingMiss(
+  ledger: Ledger,
+  sourceId: string,
+  reason: string,
+  suppressReason: string,
+  now: number = Date.now(),
+): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'checking', `曲目 ${sourceId} 不处于 checking，拒绝累计缺失`)
+  const misses = (entry.misses ?? 1) + 1
+  entry.misses = misses
+  entry.updatedAt = now
+  if (misses >= CHECKING_MISS_LIMIT) {
+    // 达到阈值：同一次更新内转抑制，绝不先落盘「checking 且 misses 已达阈值」的非法中间态。
+    check(suppressReason.length > 0, `曲目 ${sourceId} 达到抑制阈值 ${CHECKING_MISS_LIMIT} 时必须给出抑制理由`)
+    entry.state = 'suppressed'
+    entry.checkingSince = undefined
+    entry.reason = suppressReason
+  } else {
+    entry.reason = reason
+  }
+  saveLedger(ledger)
+  return entry
+}
+
+/** checking → confirmed：目标列表（或独立回读）再次见到该曲目，立即恢复确认，绝不补写。 */
+export function restoreConfirmed(ledger: Ledger, sourceId: string, reason: string, now: number = Date.now()): LedgerEntry {
+  const entry = ledger.entries[sourceId]
+  check(entry, `账本缺少曲目 ${sourceId} 的记录`)
+  check(entry.state === 'checking', `曲目 ${sourceId} 不处于 checking，拒绝恢复确认`)
+  entry.state = 'confirmed'
+  entry.misses = undefined
+  entry.checkingSince = undefined
+  entry.reason = reason
+  entry.updatedAt = now
   saveLedger(ledger)
   return entry
 }
@@ -262,13 +375,16 @@ export function suppress(ledger: Ledger, sourceId: string, reason: string): Ledg
 /** 只读校验：账本里不允许出现任何「删除目标收藏」的痕迹（I3 的可核对断言）。 */
 export function assertNoDestructiveEntry(ledger: Ledger): void {
   for (const entry of Object.values(ledger.entries)) {
-    check(entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'suppressed', '账本出现未知状态')
+    check(
+      entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'checking' || entry.state === 'suppressed',
+      '账本出现未知状态',
+    )
   }
 }
 
 export function ledgerSummary(ledger: Ledger): string {
   const counts = countByState(ledger)
-  return `作用域 ${ledger.scope}：待确认 ${counts.pending}，已写入 ${counts.confirmed}，已抑制 ${counts.suppressed}`
+  return `作用域 ${ledger.scope}：待确认 ${counts.pending}，已写入 ${counts.confirmed}，待复核 ${counts.checking}，已抑制 ${counts.suppressed}`
 }
 
 export function describeRef(ref: WriteRef): string {

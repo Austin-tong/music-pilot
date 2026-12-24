@@ -88,6 +88,16 @@ export type Faults = {
   switchOtherAccountTo: string
   /** 每次写入前的延迟（毫秒），用于制造并发重叠窗口。 */
   writeDelayMs: number
+  /** 目标搜索限流：接下来 N 次搜索请求返回该 HTTP 状态码（405「操作频繁」/429）；0 表示关闭。 */
+  searchRateLimitStatus: number
+  searchRateLimitTimes: number
+  /** 限流响应是否带 Retry-After: 1（秒）。 */
+  searchRateLimitRetryAfter: boolean
+  /** 搜索忽略关键词：直接返回目录里的全部曲目（模拟平台返回多个同名/版本候选）。 */
+  searchIgnoreQuery: boolean
+  /** 网易云 /likelist 缓存延迟：接下来 N 次读取里隐藏这些曲目 ID（模拟写入后列表尚未刷新）。 */
+  neteaseLikelistStaleIds: string[]
+  neteaseLikelistStaleTimes: number
 }
 
 export type Stats = {
@@ -128,6 +138,12 @@ function emptyFaults(): Faults {
     switchOtherAccountAfterWrite: false,
     switchOtherAccountTo: '404',
     writeDelayMs: 0,
+    searchRateLimitStatus: 0,
+    searchRateLimitTimes: 0,
+    searchRateLimitRetryAfter: false,
+    searchIgnoreQuery: false,
+    neteaseLikelistStaleIds: [],
+    neteaseLikelistStaleTimes: 0,
   }
 }
 
@@ -215,6 +231,13 @@ export class Emulator {
     return null
   }
 
+  private isSearchPath(path: string): boolean {
+    return path === '/cloudsearch' || path === '/api/qq/search' || path === '/luna/search/track'
+  }
+  /** 搜索命中：默认按标题词匹配；searchIgnoreQuery 打开时返回全部目录（多候选裁决用）。 */
+  private searchHits(state: PlatformState, query: string): EmuTrack[] {
+    return this.faults.searchIgnoreQuery ? [...state.catalog] : state.catalog.filter((track) => titleMatches(track, query))
+  }
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', this.base || 'http://127.0.0.1')
     const path = url.pathname
@@ -338,6 +361,15 @@ export class Emulator {
       res.end('{}')
       return
     }
+    // 搜索限流注入：405「操作频繁」/429 必须被适配层识别为限流并退避重试，绝不能当成「搜不到」。
+    if (this.isSearchPath(path) && this.faults.searchRateLimitStatus > 0 && this.faults.searchRateLimitTimes > 0) {
+      this.faults.searchRateLimitTimes -= 1
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (this.faults.searchRateLimitRetryAfter) headers['Retry-After'] = '1'
+      res.writeHead(this.faults.searchRateLimitStatus, headers)
+      res.end(JSON.stringify({ code: this.faults.searchRateLimitStatus, message: '操作频繁' }))
+      return
+    }
     const payload = this.read(platform, path, url, body)
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       const record = payload as Record<string, unknown>
@@ -446,7 +478,7 @@ export class Emulator {
     if (path === '/luna/search/track') {
       const query = url.searchParams.get('q') ?? ''
       const count = Number(url.searchParams.get('count') ?? '20')
-      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, count)
+      const songs = this.searchHits(state, query).slice(0, count)
       return {
         status_code: 0,
         result_groups: [{ data: songs.map((track) => ({ entity: { track: sodaWire(track) } })) }],
@@ -489,7 +521,11 @@ export class Emulator {
       return { code: 200, account: { id: Number(state.accountId) }, profile: { nickname: state.nickname } }
     }
     if (path === '/likelist') {
-      const payload: Record<string, unknown> = { code: 200, ids: state.favorites.map((track) => Number(track.id)) }
+      // 缓存延迟注入：写入已生效但列表暂时查不到该曲目（真实平台的常见现象）。
+      const stale = this.faults.neteaseLikelistStaleTimes > 0 ? new Set(this.faults.neteaseLikelistStaleIds) : null
+      if (stale) this.faults.neteaseLikelistStaleTimes -= 1
+      const ids = state.favorites.map((track) => Number(track.id)).filter((id) => !stale || !stale.has(String(id)))
+      const payload: Record<string, unknown> = { code: 200, ids }
       if (this.faults.neteasePartial) payload.partial = true
       return payload
     }
@@ -501,7 +537,7 @@ export class Emulator {
     if (path === '/cloudsearch') {
       const query = url.searchParams.get('keywords') ?? ''
       const limit = Number(url.searchParams.get('limit') ?? '10')
-      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, limit)
+      const songs = this.searchHits(state, query).slice(0, limit)
       return { code: 200, result: { songs: songs.map(neteaseWire) } }
     }
     return { code: 404, message: `未知网易云路径 ${path}` }
@@ -528,7 +564,7 @@ export class Emulator {
     if (path === '/api/qq/search') {
       const query = url.searchParams.get('keywords') ?? ''
       const limit = Number(url.searchParams.get('limit') ?? '10')
-      const songs = state.catalog.filter((track) => titleMatches(track, query)).slice(0, limit)
+      const songs = this.searchHits(state, query).slice(0, limit)
       return { songs: songs.map(qqWire) }
     }
     if (path === '/api/qq/playback/session') {

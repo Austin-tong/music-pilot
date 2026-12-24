@@ -31,18 +31,31 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   node cli.ts select soda --playlist <ID> --confirm [--i-verified]
                                               人工核对后确认某个本人歌单
   node cli.ts select soda --clear             清除已确认的选单
-  node cli.ts preview <源> <目标> [--json]    只读差异预览（不写任何平台）
-  node cli.ts preview-all [--json]            六个方向一次性只读预览
-  node cli.ts sync <源> <目标> --yes [--json] 单向增量同步（只新增，不删除）
+  node cli.ts preview <源> <目标> [--json] [--only <源曲目ID[,ID...]>]
+                                              只读差异预览（不写任何平台）
+  node cli.ts preview-all [--json] [--only <源曲目ID[,ID...]>]
+                                              六个方向一次性只读预览
+  node cli.ts sync <源> <目标> --yes [--json] [--only <源曲目ID[,ID...]>]
+                                              单向增量同步（只新增，不删除）
   node cli.ts serve [--port 8730]             本地网页：二维码、连接状态、六向预览与同步
   node cli.ts doctor [--json]                 扫码前置条件自检（本地桥、签名服务、会话）
   node cli.ts selftest                        离线回环自测（不碰真实账号）
   node cli.ts help
 
 平台：soda（汽水音乐） netease（网易云音乐） qq（QQ 音乐）
+选项：
+  --only <源曲目ID[,ID...]>   只处理指定的源曲目；可逗号分隔，也可重复传参。
+                              指定了源「我喜欢」里没有的 ID 直接报错（零写入）。
+  --search-limit <N>          本次最多搜索多少首（默认 500）。
 环境变量：MUSICPILOT_STATE、MUSICPILOT_SODA_BASE、MUSICPILOT_SODA_SEARCH_BASE、
           MUSICPILOT_NETEASE_BASE、MUSICPILOT_QQ_BASE、MUSICPILOT_TRUST_BRIDGE、
           QISHUI_SIGNER_URL（汽水写请求签名服务，缺失则拒绝写入）
+          MUSICPILOT_LLM_BASE_URL / MUSICPILOT_LLM_API_KEY / MUSICPILOT_LLM_MODEL
+            （同名多候选时的 LLM 选曲；未配置则多候选一律记为 uncertain，零写入）
+          MUSICPILOT_LLM_TIMEOUT_MS（默认 20000）、MUSICPILOT_LLM_MAX_RETRIES（默认 1）
+          MUSICPILOT_SEARCH_DELAY_MS（两次目标搜索间隔，默认 700，离线自测可设 0）
+          MUSICPILOT_SEARCH_RETRY_LIMIT（搜索被限流 405/429 时最多退避重试几次，默认 3）
+          MUSICPILOT_CHECKING_WINDOW_MS（写入后缓存观察窗口，默认 120000）
 `
 
 function fail(message: string): never {
@@ -55,9 +68,11 @@ function usage(): never {
   process.exit(2)
 }
 
-function argsOf(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+function argsOf(argv: string[]): { positional: string[]; flags: Record<string, string | boolean>; multi: Record<string, string[]> } {
   const positional: string[] = []
   const flags: Record<string, string | boolean> = {}
+  /** 同一个 flag 重复传参时保留全部取值（--only 可重复传参）。 */
+  const multi: Record<string, string[]> = {}
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!
     if (!token.startsWith('--')) {
@@ -68,12 +83,35 @@ function argsOf(argv: string[]): { positional: string[]; flags: Record<string, s
     const next = argv[index + 1]
     if (next !== undefined && !next.startsWith('--')) {
       flags[name] = next
+      const bucket = multi[name]
+      if (bucket) bucket.push(next)
+      else multi[name] = [next]
       index += 1
     } else {
       flags[name] = true
     }
   }
-  return { positional, flags }
+  return { positional, flags, multi }
+}
+
+/**
+ * --only <源曲目ID[,ID...]>：可逗号分隔，也可重复传参。
+ * 只处理指定的源曲目，避免 --search-limit 的次轮名额顺延误写下一首。
+ */
+function onlyOf(flags: Record<string, string | boolean>, multi: Record<string, string[]>): string[] | undefined {
+  if (flags.only === true) fail('--only 需要源曲目 ID，例如 --only 123456 或 --only 123456,789012')
+  const raw = multi.only ?? []
+  // 完全没传 --only 才是全量同步；显式传了却解析不出任何有效 ID，必须报错退出，
+  // 绝不能悄悄放宽成全量（否则一次手滑就会把整张歌单写进目标平台）。
+  if (raw.length === 0) return undefined
+  const ids = raw
+    .flatMap((value) => value.split(','))
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0)
+  if (ids.length === 0) {
+    fail('--only 解析后没有任何有效的源曲目 ID（例如 --only "" 或 --only " , "）：为避免误做全量同步，已直接退出（零写入）')
+  }
+  return [...new Set(ids)]
 }
 
 function requirePlatform(value: string | undefined, what: string): Platform {
@@ -240,12 +278,14 @@ async function cmdSelect(positional: string[], flags: Record<string, string | bo
   usage()
 }
 
-async function cmdPreview(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
+async function cmdPreview(positional: string[], flags: Record<string, string | boolean>, multi: Record<string, string[]>): Promise<void> {
   const from = requirePlatform(positional[0], '源平台')
   const to = requirePlatform(positional[1], '目标平台')
+  const only = onlyOf(flags, multi)
   const plan = await buildPlan(from, to, {
     resolve: flags['no-resolve'] !== true,
     ...(typeof flags['search-limit'] === 'string' ? { searchLimit: Number(flags['search-limit']) } : {}),
+    ...(only ? { only } : {}),
   })
   if (flags.json === true) {
     process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
@@ -259,8 +299,9 @@ async function cmdPreview(positional: string[], flags: Record<string, string | b
   process.stdout.write('预览为只读：未向任何平台发出写入请求。\n')
 }
 
-async function cmdPreviewAll(flags: Record<string, string | boolean>): Promise<void> {
-  const plans = await previewAll({ resolve: flags['no-resolve'] !== true })
+async function cmdPreviewAll(flags: Record<string, string | boolean>, multi: Record<string, string[]>): Promise<void> {
+  const only = onlyOf(flags, multi)
+  const plans = await previewAll({ resolve: flags['no-resolve'] !== true, ...(only ? { only } : {}) })
   if (flags.json === true) {
     process.stdout.write(`${JSON.stringify(plans, null, 2)}\n`)
     return
@@ -271,17 +312,19 @@ async function cmdPreviewAll(flags: Record<string, string | boolean>): Promise<v
   process.stdout.write(`六个方向全部只读预览完成（${plans.length}/6）。\n`)
 }
 
-async function cmdSync(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
+async function cmdSync(positional: string[], flags: Record<string, string | boolean>, multi: Record<string, string[]>): Promise<void> {
   const from = requirePlatform(positional[0], '源平台')
   const to = requirePlatform(positional[1], '目标平台')
+  const only = onlyOf(flags, multi)
   if (flags.yes !== true) {
-    const plan = await buildPlan(from, to, {})
+    const plan = await buildPlan(from, to, { ...(only ? { only } : {}) })
     process.stdout.write(`${planSummary(plan)}\n`)
     process.stdout.write('未加 --yes：本次只做了只读预览，未发出任何写入。\n')
     process.exit(2)
   }
   const report = await sync(from, to, {
     ...(typeof flags['search-limit'] === 'string' ? { searchLimit: Number(flags['search-limit']) } : {}),
+    ...(only ? { only } : {}),
   })
   if (flags.json === true) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
@@ -391,7 +434,7 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
 async function main(): Promise<void> {
   const argv = process.argv.slice(2)
   const command = argv[0]
-  const { positional, flags } = argsOf(argv.slice(1))
+  const { positional, flags, multi } = argsOf(argv.slice(1))
   switch (command) {
     case 'directions':
       for (const [from, to] of DIRECTIONS) process.stdout.write(`${from} → ${to}\n`)
@@ -403,11 +446,11 @@ async function main(): Promise<void> {
     case 'select':
       return cmdSelect(positional, flags)
     case 'preview':
-      return cmdPreview(positional, flags)
+      return cmdPreview(positional, flags, multi)
     case 'preview-all':
-      return cmdPreviewAll(flags)
+      return cmdPreviewAll(flags, multi)
     case 'sync':
-      return cmdSync(positional, flags)
+      return cmdSync(positional, flags, multi)
     case 'serve':
       return cmdServe(flags)
     case 'doctor':

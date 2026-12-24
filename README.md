@@ -83,6 +83,14 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `MUSICPILOT_SODA_PASSPORT_BRIDGE` | 空 | 汽水扫码改走本地桥（官方安全组件页面代发请求） |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA`、`MUSICPILOT_SODA_DURATION_UNIT` | 见 `platforms.ts` | 汽水 UA 与时长单位 |
 | `MUSICPILOT_SELFTEST_REPORT` | `<目录>/selftest-report.json` | 自测报告输出路径 |
+| `MUSICPILOT_LLM_BASE_URL` | 空 | LLM 选曲接口（OpenAI-compatible Chat Completions，如 `https://api.openai.com/v1`）；未配置则多候选一律 `uncertain` 零写入 |
+| `MUSICPILOT_LLM_API_KEY` | 空 | LLM 接口密钥 |
+| `MUSICPILOT_LLM_MODEL` | 空 | LLM 模型名 |
+| `MUSICPILOT_LLM_TIMEOUT_MS` | `20000` | 单次 LLM 请求超时 |
+| `MUSICPILOT_LLM_MAX_RETRIES` | `1` | LLM 请求失败后的重试次数（不含首次） |
+| `MUSICPILOT_SEARCH_DELAY_MS` | `700` | 两次目标搜索之间的最小间隔（离线自测设 `0`） |
+| `MUSICPILOT_SEARCH_RETRY_LIMIT` | `3` | 目标搜索被限流（HTTP 405/429）时最多退避重试几次 |
+| `MUSICPILOT_CHECKING_WINDOW_MS` | `120000` | 写入后缓存观察窗口：窗口内不累计第二次缺失 |
 
 ## 4. 扫码入口（三平台）
 
@@ -164,7 +172,13 @@ node cli.ts directions                      # 六个方向
 node cli.ts preview <源> <目标> [--json]    # 只读差异预览，零写入
 node cli.ts preview-all [--json]            # 六个方向一次性只读预览
 node cli.ts sync <源> <目标> --yes [--json] # 单向增量同步（只新增）；不带 --yes 只预览
+node cli.ts preview <源> <目标> --only 123,456             # 只处理指定源曲目 ID（逗号分隔）
+node cli.ts sync <源> <目标> --yes --only 123 --only 456   # 也可重复传参
 ```
+
+`--only <sourceId>` 让 `preview` / `sync` 只针对指定的源曲目执行（可逗号分隔，也可重复传参），彻底避免单曲测试或精细同步时 `--search-limit N` 的次轮名额顺延误写下一首歌；传入未知源曲目 ID 直接报错且零写入。显式传入 `--only` 却解析不出任何有效 ID（例如 `--only ""` 或 `--only " , "`）同样直接报错退出且零写入，**绝不会放宽成全量同步**。
+
+目标搜索默认带间隔 `MUSICPILOT_SEARCH_DELAY_MS=700`（防网易云 `/cloudsearch` 405「操作频繁」）；遇到 HTTP 405/429 自动指数退避重试（`MUSICPILOT_SEARCH_RETRY_LIMIT=3`），重试用尽即报错中止并在错误里说明限流原因与已完成进度，**绝不把限流当成空结果**。
 
 六个方向：汽水↔网易云、汽水↔QQ、网易云↔QQ。计划条目状态：
 
@@ -174,6 +188,7 @@ node cli.ts sync <源> <目标> --yes [--json] # 单向增量同步（只新增�
 | `done` | 账本已确认写入过，跳过 |
 | `ready` | 可新增 |
 | `pending` | 写入结果不明，必须先回读确认 |
+| `checking` | 已确认写入的曲目在目标列表首次查无：进入缓存观察期，不补写也不抑制；再次见到或独立回读命中立即恢复 `confirmed`，连续两次可靠缺失才转 `suppressed` |
 | `suppressed` | 目标被用户手动移出，已抑制，不再补写 |
 | `uncertain` | 需人工判断（缺艺人/时长、多个同名同艺人候选、同一目标被两首源曲目认领） |
 | `unmatched` | 目标平台无此曲 |
@@ -181,24 +196,37 @@ node cli.ts sync <源> <目标> --yes [--json] # 单向增量同步（只新增�
 
 退出码：`0` 成功；`1` 拒绝继续（`Failure`）；`2` 用法错误；`3` 同步中止（`report.aborted`）；`4` 鉴权失效（`AuthFailure`）。
 
+### 6.1 LLM 候选分析与选曲（可选）
+
+目标平台搜出多个同名/相近候选时，不再一律标 `uncertain` 跳过，而是把源曲目信息（歌名、艺人、专辑、时长、版本特征）与候选列表交给单模型 LLM 判断哪一版最匹配；规则对齐 NAS 部署版：**优先原专辑正式版，避开非对应的 Live / Remix / Instrumental / 翻唱 / 伴奏 / 合集**。
+
+```bash
+export MUSICPILOT_LLM_BASE_URL='https://api.openai.com/v1'   # OpenAI-compatible Chat Completions
+export MUSICPILOT_LLM_API_KEY='sk-...'
+export MUSICPILOT_LLM_MODEL='gpt-4o-mini'
+# 可选：MUSICPILOT_LLM_TIMEOUT_MS（默认 20000）、MUSICPILOT_LLM_MAX_RETRIES（默认 1）
+```
+
+严格边界：LLM 只能从**真实搜到的候选列表**里选一个（`selectedId` 必须命中候选，编造 ID 一律拒绝）；未配置 LLM、LLM 判「无合适匹配」、请求失败 / 超时 / 401 或返回非法 JSON，全部安全降级为 `uncertain` 且**零写入**。
+
 ## 7. 状态机不变量与实现位置（供 TLA+/TLC 建模）
 
 | 不变量 | 落点 |
 | --- | --- |
 | **I1 永不重复写** | `ledger.ts:decideWrite`（`confirmed`/`suppressed` 一律 skip；无记录先落盘 `pending` 再返回 `write`）；**目标曲目维度索引** `ledger.ts:entriesByTarget` / `aliasBlocker`（任一源编号对同一 `targetKey` 已 `confirmed`/`suppressed` → 其他源编号一律 skip，**不得绕过**）；`engine.ts:buildPlan` 的 `claimed` 集合（同一目标候选只认领一次）；`ledger.ts:recordAttempt` 只允许 `pending` 且先落盘；**并发互斥** `store.ts:withScopeLock`（进程内队列 + `O_EXCL` 文件锁，拿锁后重新 `openLedger`）；`store.ts:acquireLock` **只删确认已死进程的锁**（`pidAlive(pid) === false`）或内容损坏且超时的锁，**持锁进程仍存活时绝不因超过 `LOCK_STALE_MS` 而删锁**（防时钟偏移/长同步下的双进程重复写） |
 | **I2 不明状态绝不盲写** | `ledger.ts:decideWrite` 对 `pending` 只返回 `recover`/`gate`，并 `check` 目标凭据一致（**拒绝换版本**）；`engine.ts:runSync` pending 分支先 `target.has(entry.targetRef)` 回读：已收藏→`confirm`（不重发）；未收藏→按 `ledger.ts:canResend` 判定，两种情形严格区分：① **`attempts === 0`（从未发出过任何写请求）**：首次落盘 `pending` 后就崩溃，重启回读确认目标未收藏后**允许发出首次写入**（这不是重发）；② **`attempts >= 1`（已发出过写请求）**：**只有 `lastOutcome === 'rejected'`（明确未落库）且 `attempts < MAX_ATTEMPTS=2` 才允许用同一凭据重发一次**；任何结果未知（丢响应/超时/5xx、**200 `{}` 残缺包络**、**写后查号 401/`AuthFailure`**，`lastOutcome === 'unknown'`）**一律冻结 `pending` 待人工核对，绝不重发**；其他源编号命中同一目标的 `pending` 只回读不写 |
-| **I3 只增不删 & 取消抑制** | 全程只有 `target.add`，没有任何删除/取消收藏调用；源取消喜欢只会让该曲不再出现在计划里；`ledger.ts:suppress`（要求 `confirmed`）+ `engine.ts` 的 `plan.suppressions` 落盘，`suppressed` 之后 `decideWrite` 永久 skip |
+| **I3 只增不删 & 取消抑制** | 全程只有 `target.add`，没有任何删除/取消收藏调用；源取消喜欢只会让该曲不再出现在计划里；`ledger.ts:suppress`（要求 `confirmed`）+ `engine.ts` 的 `plan.suppressions` 落盘，`suppressed` 之后 `decideWrite` 永久 skip；**查无不再一次判死刑**：`ledger.ts:markChecking`（`confirmed` 首次查无 → `checking`，`misses=1` 并记 `checkingSince`）、`ledger.ts:bumpCheckingMiss`（观察窗口 `MUSICPILOT_CHECKING_WINDOW_MS` 过后按 ID 独立回读仍不在库 → `misses+1` 与达到 `CHECKING_MISS_LIMIT=2` 时的转 `suppressed` 合并为单次原子更新 + 单次落盘，磁盘绝不出现 `checking` 且 `misses>=2`）、`engine.ts` 锁内复核（必须仍是计划阶段那一轮 checking：`entry.checkingSince === expectedCheckingSince` 且窗口按同一时钟已过，否则放弃抑制、不累计缺失、零写入——防 ABA）、`ledger.ts:restoreConfirmed`（观察期内再次见到或回读命中 → 立即恢复 `confirmed` 并清零 `misses`）；TLA+ 对应 `formal/Sync.tla` 的 `FirstMiss` / `SeenAgain` / `ReadbackHit` / `ReadbackFail` / `SecondMiss` / `NoTransition` / `UserReadd`，`I3` 追加 `checking => misses=1`、`suppressed => misses>=2` |
 | **I4 残缺快照/鉴权失效零写入** | `httpc.ts`：`401`/`403` → `AuthFailure`、空响应体拒绝当空列表；**三平台统一包络守卫** `adapters.ts:assertComplete`（`sodaEnvelope`/`neteaseEnvelope`/`qqEnvelope` 一律拒绝 `partial === true`、`success=false`、`error`、缺预期列表字段、空对象 `{}`）；汽水收藏分页游标重复、缺 `has_more`、声明还有更多却没有游标、出现重复曲目即抛 `Failure`（网易云/QQ 校验重复曲目）；**汽水系统喜欢探测遇 401/403/网络异常/空响应体判 `fatal` 并中止，绝不静默回退旧歌单**（`soda-select.ts:probeSodaSystemFavorites` / `resolveSodaSelection`）；`engine.ts:runSync` 写入前重查账号，任何异常 → `markAborted` 且不再发出写入；`ledger.ts:assertNoDestructiveEntry` 在 `buildPlan` 与 `sync` 打开账本后立即校验（出现未知/破坏性状态即中止，早于第一个写入请求） |
 | **I5 换号与选单硬隔离** | `store.ts:scopeOf`/`ledgerFile`（源平台+源账号+源选单+目标平台+目标账号，任一变化即换作用域）；`engine.ts:assertSessionAccount`（会话账号与实际账号不符即中止）；`runSync` 写入前再次核对源/目标账号；**计划阶段期望账号透传** `adapters.ts:ExpectedAccounts` → `target.add`/`target.has`：发请求前取到的桥账号/会话与期望不一致立即 `AuthFailure` 中止零写入，写入后复核不一致按**结果未知**处理（保持 `pending`、不得记 `confirmed`）；`soda-select.ts` 未确认的疑似自建列表绝不自动选中 |
 
 ## 8. 离线回环自测
 
 ```bash
-bash verify.sh          # 语法闸门 + 类型检查 + 21 场景自测 + 六向入口自检
+bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向入口自检
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**21/21 场景通过，共 544 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**30/30 场景通过，共 868 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -223,6 +251,13 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **写请求已发出后的异常（200 `{}` 残缺确认 / 写后查号 401）** | I1/I2；三平台 6 个组合一律判结果未知：保持 `pending`、`lastOutcome === 'unknown'`、用户移出目标后重启也**零重发** |
 | **活进程锁不得被超时强删** | I1；存活 pid 的旧锁（>10 分钟）必须拒绝进入，死 pid 的锁才能清理 |
 | **`attempts === 0` 崩溃重启契约** | I2；首次落盘后从未发出请求，重启回读查无后允许首次写入；`attempts >= 1` 只有 `rejected` 才重发 |
+| **LLM 候选分析与选曲（多候选 / 无匹配 / 401 / 超时 / 幻觉 ID / 非严格 JSON）** | 选中原专辑版才 `ready`；无匹配、401、超时、编造 ID、夹带垃圾文本或顶层非对象的输出 一律 `uncertain` 零写入 |
+| **已写入曲目在目标列表查无** | I3；一次查无只进 `checking`，回读 / 再次见到恢复 `confirmed`，连续两次可靠缺失才 `suppressed`（`misses+1` 与转 `suppressed` 单次原子落盘） |
+| **`--only` 精准同步** | 只处理指定源曲目 ID（逗号分隔 / 重复传参）；搜索上限不误写下一首；未知 ID 报错零写入 |
+| **目标搜索限流（405/429）** | 指数退避重试后继续；重试用尽必须报错并零写入，不得当成空结果 |
+| **计划快照过期（等锁期间已恢复 `confirmed`）** | I1/I3；锁内复核后放弃抑制，不累计缺失、零写入，报告不得误报抑制 |
+| **`--only` 显式传入但无有效 ID** | 报错退出、零写入、零账本记录；绝不放宽成全量同步 |
+| **ABA 跨轮 `checkingSince` + 单次原子落盘** | I1/I3；锁内复核必须核对 `checkingSince` 与观察窗口（跨轮或窗口未过一律不累计、不抑制、零写入）；`misses+1` 与转 `suppressed` 合并为单次原子更新 + 单次落盘，磁盘绝不出现 `checking` 且 `misses >= 2` |
 
 ## 9. 校验、CI 与发版
 
@@ -231,12 +266,12 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 21 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 30 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（21 场景 / 544 断言 + 六向预览）。
-  - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（30 场景 / 868 断言 + 六向预览）。
+  - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
 - 贡献流程（禁止直推 `main`、分支开发、本地自测、PR、CI 绿灯、独立验收、合并、打 tag）见 `CONTRIBUTING.md`；凭证与私密数据规范见 `SECURITY.md`。
@@ -254,10 +289,11 @@ bash verify.sh          # 语法闸门 + 类型检查 + 21 场景自测 + 六向
 | `login.ts` | 三平台扫码：取码、轮询、会话保存与读取 |
 | `adapters.ts` | 三平台适配器：账号、收藏快照、搜索、写入、是否已收藏 |
 | `soda-select.ts` | 汽水「我喜欢」来源判定、疑似判据、人工确认与指纹 |
-| `ledger.ts` | 写入账本状态机（`pending`/`confirmed`/`suppressed`） |
+| `ledger.ts` | 写入账本状态机（`pending`/`confirmed`/`checking`/`suppressed`） |
+| `matcher.ts` | LLM 候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
 | `engine.ts` | 计划生成（只读）与单向增量同步 |
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
-| `selftest.ts` | 21 场景离线回环自测 |
+| `selftest.ts` | 30 场景离线回环自测 |
 | `verify.sh` | 一键自测脚本 |

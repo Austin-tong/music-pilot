@@ -22,6 +22,25 @@ export class UncertainFailure extends Failure {}
  */
 export class RejectedFailure extends Failure {}
 
+/**
+ * 读路径限流：目标平台明确表示「操作频繁」（HTTP 405 / 429）。
+ * 只在 GET（无副作用的读取）上抛出：调用方必须退避重试，
+ * 绝不能把它当成「搜不到 / 空列表」，也绝不能据此写任何东西。
+ * 写路径（POST）仍按 RejectedFailure / UncertainFailure 分类，限流判定不改变 I1/I2。
+ */
+export class RateLimitedFailure extends Failure {
+  readonly status: number
+  /** 服务端 Retry-After 头给出的等待毫秒数（没有则为 null）。 */
+  readonly retryAfterMs: number | null
+
+  constructor(status: number, retryAfterMs: number | null, message: string) {
+    super(message)
+    this.name = 'RateLimitedFailure'
+    this.status = status
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
 /** 汽水写接口需要的应用级签名（x-helios / x-medusa）。未配置时调用方必须拒绝写入。 */
 export type Signer = (req: {
   url: string
@@ -210,6 +229,18 @@ export class HttpClient {
     }
     if (response.status >= 500) {
       throw new UncertainFailure(`HTTP ${response.status}，服务端异常（未确认是否送达）`)
+    }
+    // 读取请求被限流（网易云 /cloudsearch 会回 405「操作频繁」，通用限流为 429）：
+    // 这是「本次没搜成」，不是「搜不到」，必须退避重试而不是当作空结果。
+    if (method === 'GET' && (response.status === 405 || response.status === 429)) {
+      const header = response.headers.get('retry-after')
+      const seconds = header ? Number(header) : Number.NaN
+      const retryAfterMs = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null
+      throw new RateLimitedFailure(
+        response.status,
+        retryAfterMs,
+        `HTTP ${response.status}，读取被平台限流（操作频繁），本次请求未执行：必须退避重试，不能当作空结果`,
+      )
     }
     // 其余非 2xx（4xx）= 平台明确拒绝，请求没有被执行：明确未落库。
     if (!response.ok) throw new RejectedFailure(`HTTP ${response.status}，平台明确拒绝（请求未被执行）`)
