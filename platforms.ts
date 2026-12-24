@@ -304,19 +304,52 @@ export type SodaPassportSession = {
   created_ms: number
 }
 
+/**
+ * 设备身份：只含随机串，不含任何凭证。
+ * 上游按 `device_id` 风控：同一身份持续使用才会被当作可信设备；每个二维码都换一套新身份，
+ * 扫码确认阶段容易被判 `error_code=7`。因此必须跨二维码、跨重启复用同一套身份（落盘见 `login.ts`）。
+ */
+export type SodaDeviceIdentity = Pick<SodaPassportSession, 'device_id' | 'install_id' | 'ms_token' | 'verify_portrait_id'>
+
 function digits(length: number): string {
   let out = String(1 + Math.floor(Math.random() * 8))
   while (out.length < length) out += String(Math.floor(Math.random() * 10))
   return out
 }
 
-export function newSodaPassportSession(): SodaPassportSession {
+export function newSodaDeviceIdentity(): SodaDeviceIdentity {
   const block = (n: number) => digits(n)
   return {
     device_id: digits(16),
     install_id: digits(15),
     ms_token: `${randomBytes(66).toString('hex').slice(0, 88)}==`,
     verify_portrait_id: `${block(8)}-${block(4)}-${block(4)}-${block(4)}-${block(11)}.login`,
+  }
+}
+
+/** 校验落盘的设备身份：任何一项缺失或格式不对都视为无效，宁可重新生成也不把半截身份发给上游。 */
+export function isSodaDeviceIdentity(value: unknown): value is SodaDeviceIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const item = value as Record<string, unknown>
+  return (
+    typeof item.device_id === 'string' &&
+    /^\d{16}$/.test(item.device_id) &&
+    typeof item.install_id === 'string' &&
+    /^\d{15}$/.test(item.install_id) &&
+    typeof item.ms_token === 'string' &&
+    /^[\w=-]{16,128}$/.test(item.ms_token) &&
+    typeof item.verify_portrait_id === 'string' &&
+    /^[\d-]{20,64}\.login$/.test(item.verify_portrait_id)
+  )
+}
+
+/** 每次取码只换 `token`/`expire_time`/`created_ms`，设备身份默认沿用传入的那一套。 */
+export function newSodaPassportSession(device: SodaDeviceIdentity = newSodaDeviceIdentity()): SodaPassportSession {
+  return {
+    device_id: device.device_id,
+    install_id: device.install_id,
+    ms_token: device.ms_token,
+    verify_portrait_id: device.verify_portrait_id,
     token: '',
     expire_time: 0,
     created_ms: Date.now(),
@@ -351,8 +384,11 @@ export function sodaPassportParams(session: SodaPassportSession, bizTraceId: str
   }
 }
 
-export const SODA_PASSPORT_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.2.1 Chrome/136.0.7103.59 Electron/36.4.0 Safari/537.36'
+/**
+ * 护照（扫码）请求的 UA：与上游 libresoda 实测可用的口径一致（`LunaPC/3.0.0(290101097)`）。
+ * 只用于取码 / 轮询 / 确认跳转；读写接口的 UA 仍是 `UA_PC` / `UA_ANDROID`。
+ */
+export const SODA_PASSPORT_UA = 'LunaPC/3.0.0(290101097)'
 
 /** 汽水登录态至少需要一个名称精确匹配、值非空的会话 Cookie。 */
 export const SODA_SESSION_KEYS = ['sessionid', 'sessionid_ss', 'sid_guard', 'sid_tt'] as const

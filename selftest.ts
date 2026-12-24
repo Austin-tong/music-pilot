@@ -14,7 +14,8 @@
 //       保活刷新期间并发新登录（会话 CAS，放弃旧写入）、watch --dry-run 100% 只读（不刷新、不落盘 expired）、
 //       换目标账号按（平台 + 账号）维度补齐、/like 401 明确拒写只记 rejected 且库里不留 pending 阻塞重登、
 //       并发同步在文件锁内重读合并 state/library.json（不丢记录）、
-//       写前 / 写后验号 401 保留平台归属（账本语义不变：rejected / unknown），Watch 精准标记该平台 expired。
+//       写前 / 写后验号 401 保留平台归属（账本语义不变：rejected / unknown），Watch 精准标记该平台 expired、
+//       汽水扫码设备身份持久化（0600，跨二维码与跨重启复用）与 is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
@@ -1689,7 +1690,7 @@ const neteaseUnikeyHyphen: Scenario = {
 // ───────────────────────── 场景 23：汽水 error_code=7 限流冷却门禁 ─────────────────────────
 const sodaRateLimitCooldown: Scenario = {
   name: 'soda-rate-limit-cooldown',
-  title: '汽水二维码：轮询默认 6 秒一轮；error_code=7 进入 60 秒冷却，冷却期内不再向上游发请求',
+  title: '汽水二维码：轮询默认 6 秒一轮；error_code=7 进入 5 秒冷却，冷却期内不再向上游发请求，冷却结束后恢复轮询',
   async run(ctx) {
     const SODA_TOKEN = 'soda-cooldown-token'
     let createCalls = 0
@@ -1703,7 +1704,10 @@ const sodaRateLimitCooldown: Scenario = {
       const body = isCreate
         ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0, qrcode_index_url: 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next' } }
         : isCheck
-          ? { message: 'success', data: { status: '1', error_code: 7, description: '访问太频繁' } }
+          ? // 只有第一次轮询回 error_code=7；冷却结束后再轮询应看到上游恢复正常。
+            checkCalls === 1
+            ? { message: 'success', data: { status: '1', error_code: 7, description: '访问太频繁' } }
+            : { message: 'success', data: { status: '1', error_code: 0 } }
           : { message: 'not_found' }
       const text = JSON.stringify(body)
       res.writeHead(isCreate || isCheck ? 200 : 404, {
@@ -1730,6 +1734,10 @@ const sodaRateLimitCooldown: Scenario = {
         `  polls.push({ status: poll.status, message: poll.message, retryAfterMs: poll.retryAfterMs ?? 0, cooling: poll.cooling === true })`,
         `  await new Promise((resolve) => setTimeout(resolve, 1100))`,
         `}`,
+        `// 等到冷却结束（按后端给的剩余毫秒数 + 300ms 余量）再轮询一次：应恢复向上游发请求。`,
+        `await new Promise((resolve) => setTimeout(resolve, (polls[2].retryAfterMs || 0) + 300))`,
+        `const resumed = await pollQr(handle)`,
+        `polls.push({ status: resumed.status, message: resumed.message, retryAfterMs: resumed.retryAfterMs ?? 0, cooling: resumed.cooling === true })`,
         `console.log(JSON.stringify({ polls, interval: QR_POLL_INTERVAL_MS, cooldownMs: SODA_RATE_LIMIT_COOLDOWN_MS, key: handle.key }))`,
       ].join('\n'),
     )
@@ -1758,20 +1766,21 @@ const sodaRateLimitCooldown: Scenario = {
     }
     ctx.check(result !== null, `子进程应输出 JSON（实际：${out.trim()}）`)
     const polls: Json[] = Array.isArray(result?.polls) ? result.polls : []
-    ctx.eq(polls.length, 3, '应完成 3 次轮询')
+    ctx.eq(polls.length, 4, '应完成 4 次轮询（3 次在冷却期内，1 次在冷却结束后）')
     // 默认轮询间隔：汽水 6 秒（5–8 秒区间），避免刚出码几秒就被 api.qishui.com 限流。
     ctx.eq(result?.interval?.soda, 6000, '汽水默认轮询间隔应为 6000 ms')
     ctx.check((result?.interval?.soda ?? 0) >= 5000 && (result?.interval?.soda ?? 0) <= 8000, '汽水轮询间隔必须落在 5–8 秒区间')
     ctx.check((result?.interval?.netease ?? 0) > 0 && (result?.interval?.qq ?? 0) > 0, '网易云与 QQ 也必须给出明确的轮询间隔')
-    ctx.eq(result?.cooldownMs, 60_000, '汽水限流冷却时长应为 60 秒')
+    ctx.eq(result?.cooldownMs, 5_000, '汽水限流冷却时长应为 5 秒')
     // 第一次轮询：真实打到上游，拿到 error_code=7 后进入冷却。
     ctx.eq(polls[0]?.status, 'waiting', 'error_code=7 不得判为失败，只能继续等待')
     ctx.eq(polls[0]?.cooling, true, '第一次轮询必须标记进入冷却期')
-    ctx.eq(polls[0]?.retryAfterMs, 60_000, '第一次轮询必须给出 60 秒冷却')
+    ctx.eq(polls[0]?.retryAfterMs, 5_000, '第一次轮询必须给出 5 秒冷却')
     ctx.check(String(polls[0]?.message ?? '').includes('error_code=7'), `冷却提示必须点明上游限流（实际：${String(polls[0]?.message)}）`)
     ctx.check(String(polls[0]?.message ?? '').includes('冷却'), `冷却提示必须说明进入冷却（实际：${String(polls[0]?.message)}）`)
+    ctx.check(String(polls[0]?.message ?? '').includes('5 秒'), `冷却提示必须写明 5 秒（实际：${String(polls[0]?.message)}）`)
     // 冷却期内再次 poll：不得再向上游发请求，只返回剩余冷却时间。
-    ctx.eq(checkCalls, 1, `冷却期内不得向下游汽水接口发重复请求（实际 ${checkCalls} 次）`)
+    ctx.eq(checkCalls, 2, `冷却期内 3 次轮询只应向上游发 1 次请求，冷却结束后恢复为第 2 次（实际 ${checkCalls} 次）`)
     ctx.eq(createCalls, 1, '二维码只应创建一次')
     for (const index of [1, 2]) {
       const poll = polls[index]
@@ -1782,7 +1791,162 @@ const sodaRateLimitCooldown: Scenario = {
       ctx.check(String(poll?.message ?? '').includes('冷却中'), `冷却期内提示必须写明冷却中（实际：${String(poll?.message)}）`)
       ctx.check(/\d+\s*秒/.test(String(poll?.message ?? '')), `冷却期内提示必须给出剩余秒数（实际：${String(poll?.message)}）`)
     }
-    ctx.note(`冷却期内 3 次轮询只向上游发了 ${String(checkCalls)} 次请求，剩余冷却 ${String(polls[2]?.retryAfterMs ?? 0)} ms`)
+    // 冷却结束后：应恢复向上游轮询（不再标记 cooling，也不再给剩余冷却时间）。
+    ctx.eq(polls[3]?.status, 'waiting', '冷却结束后应恢复轮询并保持等待')
+    ctx.eq(polls[3]?.cooling, false, '冷却结束后不得再标记 cooling')
+    ctx.eq(polls[3]?.retryAfterMs, 0, '冷却结束后不应再有剩余冷却时间')
+    ctx.note(`冷却期内 3 次轮询只向上游发了 1 次请求，剩余冷却 ${String(polls[2]?.retryAfterMs ?? 0)} ms；冷却结束后恢复为第 ${String(checkCalls)} 次请求`)
+  },
+}
+
+// ───────────────────────── 场景：汽水设备身份持久化 + is_frontier 透传 ─────────────────────────
+const sodaDeviceIdentity: Scenario = {
+  name: 'soda-device-identity',
+  title: '汽水扫码：设备身份落盘 state/soda-device.json（0600）并跨二维码、跨重启复用；is_frontier 取自取码响应',
+  async run(ctx) {
+    const headerText = (value: string | string[] | undefined): string | null => (typeof value === 'string' ? value : null)
+    const creates: Array<{ deviceId: string | null; installId: string | null; msToken: string | null; portrait: string | null; ua: string | null }> = []
+    const checks: Array<{ isFrontier: string | null; token: string | null }> = []
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const isCreate = url.pathname === '/passport/web/get_qrcode/'
+      const isCheck = url.pathname === '/passport/web/check_qrconnect/'
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk as Buffer)))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        let body: Json = { message: 'not_found' }
+        if (isCreate) {
+          const index = creates.length + 1
+          creates.push({
+            deviceId: url.searchParams.get('device_id'),
+            installId: url.searchParams.get('install_id'),
+            msToken: url.searchParams.get('msToken'),
+            portrait: headerText(req.headers['x-tt-passport-verify-portrait']),
+            ua: headerText(req.headers['user-agent']),
+          })
+          // 第 1 次取码给 false，第 2 次给 true，之后不给（验证缺字段时回落到 true）。
+          const frontier = index === 1 ? false : index === 2 ? true : undefined
+          body = {
+            message: 'success',
+            data: {
+              token: `soda-device-token-${String(index)}`,
+              error_code: 0,
+              expire_time: 0,
+              qrcode_index_url: 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next',
+              ...(frontier === undefined ? {} : { is_frontier: frontier }),
+            },
+          }
+        } else if (isCheck) {
+          const form = new URLSearchParams(raw)
+          checks.push({ isFrontier: form.get('is_frontier'), token: form.get('token') })
+          body = { message: 'success', data: { status: '1', error_code: 0 } }
+        }
+        const text = JSON.stringify(body)
+        res.writeHead(isCreate || isCheck ? 200 : 404, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(Buffer.byteLength(text)),
+        })
+        res.end(text)
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const port = (server.address() as { port: number }).port
+    const base = `http://127.0.0.1:${String(port)}`
+    const probe = join(ctx.dir, 'soda-device-probe.mjs')
+    writeFileSync(
+      probe,
+      [
+        `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base)}`,
+        `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base)}`,
+        `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
+        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+        `const identity = (handle) => {`,
+        `  const session = handle.soda.session`,
+        `  return { device_id: session.device_id, install_id: session.install_id, ms_token: session.ms_token, verify_portrait_id: session.verify_portrait_id, token: session.token }`,
+        `}`,
+        `const first = await startQr('soda')`,
+        `const firstPoll = await pollQr(first)`,
+        `const second = await startQr('soda')`,
+        `const secondPoll = await pollQr(second)`,
+        `const file = sodaDeviceFile()`,
+        `console.log(JSON.stringify({ first: identity(first), second: identity(second), polls: [firstPoll.status, secondPoll.status], file, mode: fileMode(file), saved: loadJson(file) }))`,
+      ].join('\n'),
+    )
+    const runProbe = async (label: string): Promise<Json> => {
+      const child = spawn(process.execPath, [probe], {
+        cwd: ROOT,
+        env: { ...process.env, MUSICPILOT_STATE: ctx.dir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let out = ''
+      child.stdout.on('data', (chunk) => {
+        out += String(chunk)
+      })
+      child.stderr.on('data', (chunk) => {
+        out += String(chunk)
+      })
+      const timer = setTimeout(() => child.kill('SIGKILL'), 30_000)
+      const code = await new Promise<number>((resolve) => child.on('exit', (value) => resolve(value ?? 1)))
+      clearTimeout(timer)
+      ctx.eq(code, 0, `${label}：汽水设备身份探测子进程应正常退出（输出：${out.trim()}）`)
+      try {
+        return JSON.parse(out.trim().split('\n').pop() ?? '')
+      } catch {
+        ctx.check(false, `${label}：子进程应输出 JSON（实际：${out.trim()}）`)
+        return null
+      }
+    }
+    const first = await runProbe('首次运行')
+    const second = await runProbe('重启后运行')
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+
+    ctx.check(first !== null && second !== null, '两次探测都应拿到 JSON 结果')
+    // 生成的设备身份格式。
+    ctx.check(/^\d{16}$/.test(String(first?.first?.device_id ?? '')), `device_id 应为 16 位数字（实际：${String(first?.first?.device_id)}）`)
+    ctx.check(/^\d{15}$/.test(String(first?.first?.install_id ?? '')), `install_id 应为 15 位数字（实际：${String(first?.first?.install_id)}）`)
+    // 同一进程内连续两次取码：设备身份复用，token 各自不同。
+    ctx.eq(first?.second?.device_id, first?.first?.device_id, '同一进程内连续两次取码必须复用同一 device_id')
+    ctx.eq(first?.second?.install_id, first?.first?.install_id, '同一进程内连续两次取码必须复用同一 install_id')
+    ctx.eq(first?.second?.ms_token, first?.first?.ms_token, '同一进程内连续两次取码必须复用同一 ms_token')
+    ctx.eq(first?.second?.verify_portrait_id, first?.first?.verify_portrait_id, '同一进程内连续两次取码必须复用同一 verify_portrait_id')
+    ctx.check(first?.first?.token !== first?.second?.token, '每次取码仍应拿到各自的新 token')
+    // 跨进程（= 重启）复用落盘身份。
+    ctx.eq(second?.first?.device_id, first?.first?.device_id, '重启后必须复用落盘的 device_id')
+    ctx.eq(second?.first?.install_id, first?.first?.install_id, '重启后必须复用落盘的 install_id')
+    ctx.eq(second?.first?.ms_token, first?.first?.ms_token, '重启后必须复用落盘的 ms_token')
+    ctx.eq(second?.first?.verify_portrait_id, first?.first?.verify_portrait_id, '重启后必须复用落盘的 verify_portrait_id')
+    // 落盘文件：位置、权限、字段（不得写入 token 等凭证）。
+    ctx.eq(first?.file, join(ctx.dir, 'soda-device.json'), '设备身份应落在状态目录的 soda-device.json')
+    ctx.eq(first?.mode, 0o600, '设备身份文件权限必须为 0600')
+    ctx.eq(second?.mode, 0o600, '重启后设备身份文件权限仍必须为 0600')
+    ctx.eq(
+      JSON.stringify(Object.keys((first?.saved ?? {}) as Json).sort()),
+      JSON.stringify(['device_id', 'install_id', 'ms_token', 'verify_portrait_id']),
+      '设备身份文件只应包含四个身份字段，不得写入 token 等凭证',
+    )
+    ctx.eq(first?.saved?.device_id, first?.first?.device_id, '落盘的 device_id 必须与实际使用的身份一致')
+    // 上游实际看到的身份与 UA。
+    ctx.eq(creates.length, 4, `两次运行各取码 2 次（实际 ${String(creates.length)} 次）`)
+    for (const [index, create] of creates.entries()) {
+      const label = `第 ${String(index + 1)} 次取码`
+      ctx.eq(create.deviceId, first?.first?.device_id, `${label}的 device_id 必须与持久化身份一致`)
+      ctx.eq(create.installId, first?.first?.install_id, `${label}的 install_id 必须与持久化身份一致`)
+      ctx.eq(create.msToken, first?.first?.ms_token, `${label}的 msToken 必须与持久化身份一致`)
+      ctx.eq(create.portrait, first?.first?.verify_portrait_id, `${label}的 verify_portrait_id 必须与持久化身份一致`)
+      ctx.eq(create.ua, 'LunaPC/3.0.0(290101097)', `${label}的护照 UA 必须与上游实测口径一致`)
+    }
+    // is_frontier：取码响应给什么就透传什么，缺字段时回落到 true。
+    ctx.eq(checks.length, 4, `两次运行各轮询 2 次（实际 ${String(checks.length)} 次）`)
+    ctx.eq(checks[0]?.isFrontier, 'false', '取码响应 is_frontier=false 时，轮询必须透传 false')
+    ctx.eq(checks[1]?.isFrontier, 'true', '取码响应 is_frontier=true 时，轮询必须透传 true')
+    ctx.eq(checks[2]?.isFrontier, 'true', '取码响应未给 is_frontier 时，轮询应回落到 true')
+    ctx.eq(checks[3]?.isFrontier, 'true', '取码响应未给 is_frontier 时，轮询应回落到 true')
+    ctx.eq(checks[0]?.token, 'soda-device-token-1', '轮询必须带本轮取码的 token')
+    ctx.eq(checks[1]?.token, 'soda-device-token-2', '轮询必须带本轮取码的 token')
+    ctx.eq(JSON.stringify(first?.polls), JSON.stringify(['waiting', 'waiting']), '两次轮询都应保持等待')
+    ctx.note(`device_id ${String(first?.first?.device_id)} 跨 4 次取码、2 个进程保持一致；is_frontier 按取码响应透传`)
   },
 }
 
@@ -4094,6 +4258,7 @@ const SCENARIOS: Scenario[] = [
   attemptsZeroContract,
   neteaseUnikeyHyphen,
   sodaRateLimitCooldown,
+  sodaDeviceIdentity,
   sodaQrProtocol,
   llmMatcher,
   llmConsoleConfig,

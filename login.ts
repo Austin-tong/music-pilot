@@ -11,13 +11,16 @@ import {
   NETEASE_BASE,
   assertBridgeTrusted,
   hasSodaSession,
+  isSodaDeviceIdentity,
+  newSodaDeviceIdentity,
   newSodaPassportSession,
   sodaPassportParams,
   qqClient,
+  type SodaDeviceIdentity,
   type SodaPassportSession,
 } from './platforms.ts'
 import { checkQqQr, createQqQr } from './qqr.ts'
-import { loadJson, saveJson, sessionFile, withScopeLock } from './store.ts'
+import { fileMode, loadJson, saveJson, sessionFile, statePath, withScopeLock } from './store.ts'
 
 export type QrStatus = 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'failed'
 
@@ -32,7 +35,15 @@ export type QrHandle = {
   createdAt: number
   expiresAt: number
   message: string
-  soda?: { session: SodaPassportSession; jar: Map<string, string>; bridge: string | null; /** 上游限流冷却截止时间（毫秒时间戳），冷却期内不再向上游发请求。 */ cooldownUntil: number }
+  soda?: {
+    session: SodaPassportSession
+    jar: Map<string, string>
+    bridge: string | null
+    /** 上游限流冷却截止时间（毫秒时间戳），冷却期内不再向上游发请求。 */
+    cooldownUntil: number
+    /** 轮询 `check_qrconnect` 时透传的 `is_frontier`：取自取码响应 `data.is_frontier`（上游没给时按 true）。 */
+    isFrontier: boolean
+  }
   netease?: { cookie: string | null }
   qq?: { bridgeCookie: string | null }
 }
@@ -111,12 +122,65 @@ export async function patchSessionCas(platform: Platform, expected: SessionIdent
 const QR_TTL_MS = { netease: 180_000, qq: 240_000, soda: 300_000 } as const
 /**
  * 二维码轮询的默认间隔。汽水（api.qishui.com）对高频轮询敏感：约每 2 秒一次会触发
- * `error_code=7` 并被强制冷却 60 秒，扫码确认后迟迟拿不到登录态。因此汽水默认放慢到 6 秒
- * （5–8 秒区间内），网易云与 QQ 保持 3 秒。
+ * `error_code=7`，扫码确认后迟迟拿不到登录态。因此汽水默认放慢到 6 秒（5–8 秒区间内），
+ * 网易云与 QQ 保持 3 秒。
  */
 export const QR_POLL_INTERVAL_MS = { netease: 3_000, qq: 3_000, soda: 6_000 } as const
-/** 汽水上游限流（error_code=7）要求的冷却时长：冷却期内后端不再向上游发任何请求。 */
-export const SODA_RATE_LIMIT_COOLDOWN_MS = 60_000
+/**
+ * 汽水上游限流（error_code=7）后的本地冷却时长：冷却期内后端不再向上游发任何请求。
+ * 上游在响应里给的 `retry_after_ms=60000` 只是给客户端的提示；真按 60 秒冷却会把「扫码后确认」
+ * 的窗口整段跳过，表现为一直卡在已扫码（上游 libresoda 实测踩过），因此本地只冷却 5 秒。
+ */
+export const SODA_RATE_LIMIT_COOLDOWN_MS = 5_000
+
+/** 汽水设备身份落盘位置：`state/soda-device.json`（0600，原子写）。 */
+export function sodaDeviceFile(): string {
+  return statePath('soda-device.json')
+}
+
+/**
+ * 读取（必要时首次生成并落盘）汽水扫码用的设备身份，跨二维码、跨重启复用同一套。
+ * 跨进程用文件锁串行：避免两个进程同时首次取码各自生成一套身份互相覆盖。
+ */
+export async function loadSodaDeviceIdentity(): Promise<SodaDeviceIdentity> {
+  return withScopeLock('soda-device', async () => {
+    const file = sodaDeviceFile()
+    let saved: unknown = null
+    try {
+      saved = loadJson<unknown>(file)
+    } catch {
+      // 文件损坏：设备身份只是随机串、不含任何凭证，重新生成并覆盖即可。
+      process.stderr.write(`[警告] 汽水设备身份文件损坏，已重新生成：${file}\n`)
+      saved = null
+    }
+    if (isSodaDeviceIdentity(saved)) {
+      const identity: SodaDeviceIdentity = {
+        device_id: saved.device_id,
+        install_id: saved.install_id,
+        ms_token: saved.ms_token,
+        verify_portrait_id: saved.verify_portrait_id,
+      }
+      // 权限被改宽（组/其他可读写）时按 0600 重写，与其它状态文件保持一致。
+      if (fileMode(file) !== 0o600) saveJson(file, identity)
+      return identity
+    }
+    const fresh = newSodaDeviceIdentity()
+    saveJson(file, fresh)
+    return fresh
+  })
+}
+
+/** 取码响应里的 `is_frontier` 原样透传给轮询；上游没给或格式不明时沿用历史取值 true。 */
+function sodaFrontierFlag(value: unknown): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase()
+    if (text === 'true' || text === '1') return true
+    if (text === 'false' || text === '0') return false
+  }
+  return true
+}
 
 /**
  * 网易云 unikey 门禁：真实 api-enhanced 桥下发的是带连字符的标准 UUID
@@ -346,7 +410,8 @@ async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Pro
 }
 
 async function startSoda(): Promise<QrHandle> {
-  const session = newSodaPassportSession()
+  // 设备身份跨二维码、跨重启复用：每次取码都换新身份会在扫码确认阶段被上游判 error_code=7。
+  const session = newSodaPassportSession(await loadSodaDeviceIdentity())
   const jar = new Map<string, string>()
   const bridge = process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE ?? null
   const handle: QrHandle = {
@@ -357,7 +422,7 @@ async function startSoda(): Promise<QrHandle> {
     createdAt: Date.now(),
     expiresAt: Date.now() + QR_TTL_MS.soda,
     message: '请用汽水音乐 App 扫码并确认登录',
-    soda: { session, jar, bridge, cooldownUntil: 0 },
+    soda: { session, jar, bridge, cooldownUntil: 0, isFrontier: true },
   }
   const { payload } = await sodaPassport(handle, 'GET', '/passport/web/get_qrcode/', {
     next: SODA_API,
@@ -366,6 +431,7 @@ async function startSoda(): Promise<QrHandle> {
     is_new_login: '1',
   }, null)
   const data = asObject(payload.data ?? {}, '汽水二维码数据')
+  if (handle.soda) handle.soda.isFrontier = sodaFrontierFlag(data.is_frontier)
   const token = typeof data.token === 'string' ? data.token.trim() : ''
   const errorCode = Number(data.error_code ?? 0)
   check(payload.message === 'success' && errorCode === 0 && token.length > 0, `汽水二维码创建失败（error_code=${String(data.error_code ?? '空')}）`)
@@ -424,7 +490,8 @@ async function pollSoda(handle: QrHandle): Promise<QrPoll> {
   const { payload } = await sodaPassport(handle, 'POST', '/passport/web/check_qrconnect/', {}, {
     need_logo: 'false',
     need_short_url: 'false',
-    is_frontier: 'true',
+    // 取码响应给什么就原样透传什么；只有明确为 false 才发 false（老句柄或上游缺字段时仍发 true）。
+    is_frontier: soda.isFrontier === false ? 'false' : 'true',
     token: session.token,
     is_new_login: '1',
     next: SODA_API,
