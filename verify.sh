@@ -12,7 +12,9 @@
 #       目标平台 503 临时不可用只跳该方向且恢复后补齐（游标不推进、--dry-run 不污染）、
 #       单接口 401（/cloudsearch 或 /like）精准定位并标 expired 绝不连坐、
 #       保活先验号后落盘（账号不匹配不覆盖原 Cookie、不推进 lastRefreshedAt）、
-#       网页手动触发 sync 同样原子更新 state/library.json。
+#       网页手动触发 sync 同样原子更新 state/library.json、
+#       汽水扫码设备身份持久化（严格格式校验 + 原子写严格 0600，跨二维码与跨重启复用）、自测状态目录隔离与隔离闸门、
+#       is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询。
 set -euo pipefail
 
 cd "$(dirname "$0")"

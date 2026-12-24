@@ -88,6 +88,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | 文件 | 内容 | 作用域（隔离依据） |
 | --- | --- | --- |
 | `sessions/<平台>.json` | 扫码得到的会话：`cookie`、`bridgeCookie`、`accountId`、`nickname`、`savedAt` | 平台 |
+| `soda-device.json` | 汽水扫码用的设备身份：`device_id`、`install_id`、`ms_token`、`verify_portrait_id`（纯随机串，**不含任何凭证**；跨二维码、跨重启复用；读回时逐字段严格校验，不合格即整份重建） | 全局（同一状态目录） |
 | `selections/soda.json` | 汽水「我喜欢」来源的人工确认结果与身份指纹 | 账号 |
 | `ledgers/<scope>.json` | 写入账本：`pending` / `confirmed` / `suppressed`、目标凭据、`attempts`、结局 `lastOutcome` | 源平台+源账号+目标平台+目标账号+选单 |
 | `locks/<scope>.lock` | 同一作用域同步互斥锁（`O_EXCL` 原子创建，进程内队列 + 文件锁） | 同账本作用域 |
@@ -136,8 +137,12 @@ node cli.ts login qq         # QQ 音乐
 ### 4.1 汽水音乐（直连，无需本地桥）
 
 - 取码：`GET /passport/web/get_qrcode/` 取得轮询 token，优先展示服务端返回的 `data.qrcode` PNG，否则按原样渲染官方 `data.qrcode_index_url`；不自行拼接扫码地址。
-- 轮询：`POST /passport/web/check_qrconnect/`。**仅当本轮请求成功、上游明确确认且取得有效会话 Cookie 时才算登录成功**。如上游要求确认跳转，直连模式逐跳校验官方 HTTPS 域名，不跨源转发汽水 Cookie；本地桥模式不在桥外重放跳转。确认后仍缺 Cookie 会明确报错，不再提示「等待扫码」。
-- `error_code=7`：上游限流，按 `waiting` 处理并冷却 60 秒，**绝不当作失败**。
+- 设备身份：`device_id` / `install_id` / `ms_token` / `verify_portrait_id` 首次生成后落盘到 `state/soda-device.json`（0600，原子写，文件锁串行），之后每次取码复用同一套。上游按 `device_id` 风控，每个二维码都换新身份会在扫码确认阶段被判 `error_code=7`。删除该文件即重新生成一套新身份。
+- 落盘身份读回时**逐字段严格校验**（`device_id` 16 位、`install_id` 15 位且首位非 0；`ms_token` 必须是 88 位小写十六进制加 `==`；`verify_portrait_id` 必须是 8-4-4-4-11 位数字加 `.login`）。任何一项缺失、类型不对、截断或畸形（例如 20 个连字符加 `.login`）都**不原样复用**，而是重新生成一套并原子落盘。
+- 原子写严格 0600：临时文件写完后、rename 之前**显式 chmod 0600**——临时文件若已存在（崩溃残留或被别处以更宽权限预建），`openSync` 的 mode 不生效，rename 会原样继承旧权限。权限为 0644 的正式文件会被重新写成 0600（身份照常复用）。
+- 轮询：`POST /passport/web/check_qrconnect/`，表单里的 `is_frontier` 取自取码响应的 `data.is_frontier`（上游没给时按 `true`）。**仅当本轮请求成功、上游明确确认且取得有效会话 Cookie 时才算登录成功**。如上游要求确认跳转，直连模式逐跳校验官方 HTTPS 域名，不跨源转发汽水 Cookie；本地桥模式不在桥外重放跳转。确认后仍缺 Cookie 会明确报错，不再提示「等待扫码」。
+- `error_code=7`：上游限流，按 `waiting` 处理并冷却 5 秒，**绝不当作失败**。上游在响应里给的 `retry_after_ms=60000` 只是提示；真按 60 秒冷却会把「扫码后确认」的窗口整段跳过，表现为一直卡在已扫码。冷却期内后端不向上游发请求，冷却结束后自动恢复轮询。
+- 护照请求（取码 / 轮询 / 确认跳转）的 UA 为 `LunaPC/3.0.0(290101097)`；读写接口的 UA 仍是 `MUSICPILOT_SODA_UA` / `MUSICPILOT_SODA_SEARCH_UA`。
 - `error_code=2046`：需要二次验证。**本版本未实现验证窗口**（如实说明）；可改用 `MUSICPILOT_SODA_PASSPORT_BRIDGE` 走本地桥签名页，或稍后重试。
 - 其他非零 `error_code` → `failed`，仅显示错误码与安全摘要，不回显上游原始描述。
 
@@ -278,11 +283,17 @@ bash verify.sh          # 语法闸门 + 类型检查 + 离线回环自测 + 六
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**51/51 场景通过，共 1408 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**52/52 场景通过，共 1661 项断言**。
+
+自测的状态目录与真实环境彻底隔离：进程内（in-process）场景的状态目录被重定向到系统临时目录，子进程各自用场景独立的临时目录；整轮结束还有一道**状态目录隔离闸门**——外部 `MUSICPILOT_STATE` 与仓库默认 `state/` 下的 `soda-device.json` 一旦被改写即判失败（并写入报告的 `isolation` 字段）。因此只读副本（`chmod -R a-w`）也能跑通全部场景。
 
 | 场景 | 覆盖 |
 | --- | --- |
 | 三平台六向只读差异预览 6/6 | 六个方向都出计划，预览写入 0 次、账本 0 个 |
+| **汽水扫码设备身份持久化** | `state/soda-device.json` 权限 0600、只含四个身份字段（不写 token）；同一进程连续取码与跨进程重启都复用同一 `device_id`/`install_id`/`ms_token`/`verify_portrait_id`；`is_frontier` 按取码响应透传（缺字段回落 `true`）；护照 UA 为 `LunaPC/3.0.0(290101097)` |
+| **落盘身份严格校验 + 原子写严格 0600** | 10 种非法落盘（`ms_token` 截断到 16 位、20 个连字符加 `.login`、位数不对、首位为 0、大写十六进制、缺字段、类型不对、数组、JSON 损坏）全部重建并原子落盘，非法值一个都不被原样复用；预建 0644 的 `.tmp` 与 0644 的正式文件最终都严格 0600（内容合法时只修权限、不重建）；生成器产出 200/200 通过严格校验 |
+| **自测状态目录隔离** | 进程内场景写系统临时目录、子进程写场景独立临时目录；外部 `MUSICPILOT_STATE` 与仓库默认 `state/` 下的 `soda-device.json` 前后快照一致，整轮隔离闸门通过 |
+| **汽水 `error_code=7` 冷却 5 秒** | 冷却期内不向上游发请求（3 次轮询只发 1 次），剩余时间递减；冷却结束后自动恢复轮询 |
 | 汽水同名自建「我喜欢」歌单拦截 | 未确认零写入；疑似歌单需 `--i-verified`；改名后拒绝继续 |
 | 首曲写入丢响应 → pending → 重启先回读再决定 | I1/I2；重启后零重发 |
 | 写入结果未知（响应丢失/超时）→ 回读查无也不盲目重发 | I1/I2/I3；保持 `pending` 待人工核对 |
@@ -334,11 +345,11 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 51 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 52 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（51 场景 / 1408 断言 + 六向预览）。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（52 场景 / 1661 断言 + 六向预览 + 状态目录隔离闸门）。
   - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
