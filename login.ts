@@ -367,6 +367,24 @@ function sodaLoginUrl(value: string, base?: URL): URL | null {
   }
 }
 
+/** Set-Cookie 的 Domain 属性（小写、去掉前导点）；没有该属性时返回 null（host-only）。 */
+function sodaCookieDomain(attributes: string[]): string | null {
+  const raw = attributes.find((attr) => /^\s*domain=/i.test(attr))?.split('=')[1]?.trim().toLowerCase().replace(/^\./, '')
+  return raw === undefined || raw === '' ? null : raw
+}
+
+/**
+ * 这条 Set-Cookie 能不能进 api.qishui.com 的扁平罐子（只看域名规则，与状态码无关）：
+ * - 同源跳（api.qishui.com）：host-only、Domain=qishui.com、Domain=api.qishui.com 都有效；
+ * - 其它白名单跳：只有显式 Domain=qishui.com、且该跳自身就在 qishui.com 域下才有效
+ *   （bff-pc.qishui.com 可以，auth.zijieapi.com 不能替 qishui.com 下发 Cookie）；
+ *   跨源的 host-only Cookie 一律不进罐子。
+ */
+function sodaCookieAllowed(url: URL, sameOrigin: boolean, domain: string | null): boolean {
+  if (sameOrigin) return domain === null || domain === 'qishui.com' || domain === url.hostname
+  return domain === 'qishui.com' && url.hostname.endsWith('.qishui.com')
+}
+
 /** Follow each approved hop explicitly. The flat passport jar belongs to its original origin only. */
 async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Promise<{ cookie: string } | { reason: string }> {
   const origin = new URL(SODA_API).origin
@@ -386,25 +404,27 @@ async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Pro
     } catch {
       return { reason: '确认跳转请求失败或超时' }
     }
-    if (!response.ok && !SODA_REDIRECT_STATUSES.has(response.status)) {
-      return { reason: `确认跳转返回 HTTP ${response.status}` }
+    // 先按域名规则收本跳的 Set-Cookie（跳转链与终点都算，终点 4xx/5xx 也算），再看状态码：
+    // 登录态常常只随跳转链或终点响应头下发，而终点本身没有网页（next 指向 api.qishui.com 根路径 → 404）。
+    for (const raw of response.headers.getSetCookie()) {
+      const [pair = '', ...attributes] = raw.split(';')
+      if (!sodaCookieAllowed(url, sameOrigin, sodaCookieDomain(attributes))) continue
+      client.setCookieString(pair)
     }
-    if (sameOrigin) {
-      for (const raw of response.headers.getSetCookie()) {
-        const [pair = '', ...attributes] = raw.split(';')
-        const domain = attributes.find((attr) => /^\s*domain=/i.test(attr))?.split('=')[1]?.trim().toLowerCase().replace(/^\./, '')
-        if (domain !== undefined && domain !== 'qishui.com' && domain !== url.hostname) continue
-        client.setCookieString(pair)
-      }
-    }
+    const cookie = client.cookieHeader()
     if (response.ok) {
-      const cookie = client.cookieHeader()
       if (!hasSodaSession(cookie)) return { reason: '确认跳转未返回有效会话 Cookie' }
       return { cookie }
     }
-    const location = response.headers.get('location')
-    if (!location) return { reason: '确认跳转缺少 Location' }
-    url = sodaLoginUrl(location, url)
+    if (SODA_REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location')
+      if (!location) return { reason: '确认跳转缺少 Location' }
+      url = sodaLoginUrl(location, url)
+      continue
+    }
+    // 终点既非 2xx 也非重定向（典型就是 404）：同源罐子里已经有有效会话就算登录成功，否则才判失败。
+    if (hasSodaSession(cookie)) return { cookie }
+    return { reason: `确认跳转返回 HTTP ${response.status}` }
   }
   return { reason: '确认跳转次数超限' }
 }
