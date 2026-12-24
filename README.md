@@ -106,12 +106,11 @@ node cli.ts login qq         # QQ 音乐
 
 ### 4.1 汽水音乐（直连，无需本地桥）
 
-- 取码：`GET /passport/web/get_qrcode/`（`next`、`need_logo=false`、`need_short_url=false`、`is_new_login=1`）→ `data.token`。
-- 二维码内容由本项目本地渲染：`https://bff-pc.qishui.com/light/invoke/scan_login?token=…&os=Windows&computer_name=musicpilot`。
-- 轮询：`POST /passport/web/check_qrconnect/`（表单 + `x-ss-stub`）。**判定登录成功的唯一标准是拿到会话 Cookie**，不是状态字段。
+- 取码：`GET /passport/web/get_qrcode/` 取得轮询 token，优先展示服务端返回的 `data.qrcode` PNG，否则按原样渲染官方 `data.qrcode_index_url`；不自行拼接扫码地址。
+- 轮询：`POST /passport/web/check_qrconnect/`。**仅当本轮请求成功、上游明确确认且取得有效会话 Cookie 时才算登录成功**。如上游要求确认跳转，直连模式逐跳校验官方 HTTPS 域名，不跨源转发汽水 Cookie；本地桥模式不在桥外重放跳转。确认后仍缺 Cookie 会明确报错，不再提示「等待扫码」。
 - `error_code=7`：上游限流，按 `waiting` 处理并冷却 60 秒，**绝不当作失败**。
 - `error_code=2046`：需要二次验证。**本版本未实现验证窗口**（如实说明）；可改用 `MUSICPILOT_SODA_PASSPORT_BRIDGE` 走本地桥签名页，或稍后重试。
-- 其他非零 `error_code`（且描述不是「访问太频繁/操作频繁」）→ `failed` 并给出描述。
+- 其他非零 `error_code` → `failed`，仅显示错误码与安全摘要，不回显上游原始描述。
 
 ### 4.2 网易云音乐（依赖本地 api-enhanced 桥）
 

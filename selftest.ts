@@ -1691,7 +1691,7 @@ const sodaRateLimitCooldown: Scenario = {
       if (isCreate) createCalls += 1
       if (isCheck) checkCalls += 1
       const body = isCreate
-        ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0 } }
+        ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0, qrcode_index_url: 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next' } }
         : isCheck
           ? { message: 'success', data: { status: '1', error_code: 7, description: '访问太频繁' } }
           : { message: 'not_found' }
@@ -1773,6 +1773,133 @@ const sodaRateLimitCooldown: Scenario = {
       ctx.check(/\d+\s*秒/.test(String(poll?.message ?? '')), `冷却期内提示必须给出剩余秒数（实际：${String(poll?.message)}）`)
     }
     ctx.note(`冷却期内 3 次轮询只向上游发了 ${String(checkCalls)} 次请求，剩余冷却 ${String(polls[2]?.retryAfterMs ?? 0)} ms`)
+  },
+}
+
+const sodaQrProtocol: Scenario = {
+  name: 'soda-qr-protocol',
+  title: '汽水二维码：保留服务端原码、受限确认跳转、无 Cookie 明确失败',
+  async run(ctx) {
+    const env = ['MUSICPILOT_SODA_BASE', 'MUSICPILOT_SODA_PASSPORT_BRIDGE'] as const
+    const saved = env.map((key) => process.env[key])
+    const originalFetch = globalThis.fetch
+    const api = 'https://api.qishui.com'
+    const qrUrl = 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=a%2bb&uc_sdk=scan-auth'
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pVYAAAAASUVORK5CYII='
+    process.env.MUSICPILOT_SODA_BASE = api
+    delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE
+    try {
+      const { startQr, pollQr } = await import('./login.ts')
+      let qr: Record<string, string> = { qrcode: png, qrcode_index_url: qrUrl }
+      let state: Record<string, unknown> = { status: 3, redirect_url: `${api}/finish?ticket=redact-me` }
+      let nextHop = '/done'
+      let finalCookie = 'sessionid=offline-session; Domain=.qishui.com; Secure'
+      let checkStatus = 200
+      let checkCookie = ''
+      const hops: string[] = []
+      let unexpected = 0
+      globalThis.fetch = async (input, options) => {
+        const url = new URL(String(input))
+        const header = new Headers(options?.headers).get('cookie')
+        if (url.origin === api && url.pathname === '/passport/web/get_qrcode/') {
+          return Response.json({ message: 'success', data: { token: 'offline-qr', ...qr } }, { headers: { 'Set-Cookie': 'csrf=stub' } })
+        }
+        if (url.origin === api && url.pathname === '/passport/web/check_qrconnect/') {
+          ctx.eq(header, 'csrf=stub', '轮询复用取码 Cookie')
+          return Response.json({ message: 'success', data: state }, { status: checkStatus, headers: checkCookie ? { 'Set-Cookie': checkCookie } : {} })
+        }
+        if (url.origin === api && url.pathname === '/finish') {
+          ctx.eq(options?.redirect, 'manual', '确认跳转不能由 fetch 自动跟随')
+          ctx.eq(header, 'csrf=stub', '确认跳转复用轮询 Cookie')
+          hops.push(url.pathname)
+          return new Response(null, { status: 302, headers: { Location: nextHop, 'Set-Cookie': 'ticket=stub' } })
+        }
+        if (url.origin === api && url.pathname === '/done') {
+          ctx.eq(header, 'csrf=stub; ticket=stub', '后续同源跳转携带中间 Cookie')
+          hops.push(url.pathname)
+          return new Response('ok', { headers: { 'Set-Cookie': finalCookie } })
+        }
+        if (url.origin === 'https://auth.zijieapi.com' && url.pathname === '/done') {
+          ctx.eq(header, null, '字节跨源跳转不应收到汽水护照 Cookie')
+          return new Response('ok', { headers: { 'Set-Cookie': 'sessionid=unrelated' } })
+        }
+        unexpected += 1
+        throw new Error('unexpected network request')
+      }
+      const imageHandle = await startQr('soda')
+      ctx.eq(imageHandle.image, `data:image/png;base64,${png}`, '原样保留服务端 PNG 并优先展示')
+      ctx.eq(imageHandle.url, null, '有 PNG 时不再重复渲染 URL')
+      qr = { qrcode_index_url: qrUrl }
+      const urlHandle = await startQr('soda')
+      ctx.eq(urlHandle.url, qrUrl, '原样保留官方 URL（包含转义和参数顺序）')
+      const confirmed = await pollQr(urlHandle)
+      ctx.eq(confirmed.status, 'confirmed', '数字 3 及跳转换回 Cookie 后才确认')
+      ctx.check(confirmed.cookie?.includes('sessionid=offline-session'), '应返回跳转换到的会话 Cookie')
+      ctx.eq(hops.join(','), '/finish,/done', '应跟随官方确认链与相对 Location')
+      state = { status: 'confirmed', description: 'redact-me' }
+      const missing = await pollQr(await startQr('soda'))
+      ctx.eq(missing.status, 'failed', '没有 Cookie 和确认跳转时明确失败')
+      ctx.check(missing.message.includes('rawStatus=confirmed') && !missing.message.includes('redact-me'), '状态应可诊断，服务端描述不可泄露')
+      state = { status: 'confirmed', redirect_url: `${api}/finish?ticket=redact-me` }
+      finalCookie = 'not_sessionid=not-a-session'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '跳转后的相似 Cookie 名不能被误判为登录')
+      state = { status: 'scanned', redirect_url: `${api}/finish?ticket=redact-me` }
+      const previousHops = hops.length
+      const premature = await pollQr(await startQr('soda'))
+      ctx.eq(premature.status, 'failed', '只有服务端明确确认后才能跟随确认跳转')
+      ctx.check(premature.message.includes('rawStatus=scanned') && hops.length === previousHops, '未确认时需要脱敏提示且不得发送确认跳转')
+      state.status = 'confirmed'
+      nextHop = 'https://auth.zijieapi.com/done'
+      const crossOrigin = await pollQr(await startQr('soda'))
+      ctx.eq(crossOrigin.status, 'failed', '不能把跨源同名 Cookie 误认为汽水登录态')
+      nextHop = 'https://api.qishui.com.evil.invalid/?secret=redact-me'
+      const rejected = await pollQr(await startQr('soda'))
+      ctx.eq(rejected.status, 'failed', '后续非白名单跳转也必须被拒绝')
+      ctx.check(rejected.message.includes('白名单') && !rejected.message.includes('redact-me'), '拒绝原因不得展示跳转地址或票据')
+      state = { status: '3', redirect_url: 'http://api.qishui.com/finish' }
+      checkCookie = 'sessionid=offline-untrusted-redirect'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '已有 Cookie 也不得跳过不安全的确认跳转校验')
+      checkCookie = ''
+      ctx.eq(unexpected, 0, '不得向白名单之外发送任何请求')
+
+      const retryHandle = await startQr('soda')
+      state = { status: 'confirmed' }
+      checkStatus = 500
+      checkCookie = 'sessionid=offline-rejected'
+      await pollQr(retryHandle).then(
+        () => ctx.check(false, 'HTTP 500 不得返回轮询状态'),
+        (error: unknown) => ctx.check(error instanceof Error && error.message.includes('HTTP 500'), 'HTTP 500 仍应报错'),
+      )
+      state = { status: 'new' }
+      checkStatus = 200
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'waiting', 'HTTP 500 的 Cookie 不得污染下一次轮询')
+      state = { status: 'scanned' }
+      checkCookie = 'sessionid=offline-unconfirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'scanned', '业务未确认，即使 HTTP 200 带 Cookie 也不得确认')
+      state = { status: 'confirmed' }
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'failed', '真正确认时不得复用此前未确认响应的 Cookie')
+      checkCookie = 'sessionid=offline-confirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'confirmed', '本轮明确确认且直接返回 Cookie 可以成功')
+
+      checkCookie = ''
+      const fixtures = ['sample-a11', 'sample-b22', 'sample-c33', 'sample-d44', 'sample-e55', 'sample-f66', 'sample-g77', 'sample-h88']
+      state = { status: 'new', error_code: 19,
+        description: `账号验证失败 token=${fixtures[0]}; Cookie: sessionid=${fixtures[1]}; ticket: ${fixtures[2]}; key=${fixtures[3]}; secret=${fixtures[4]}; Bearer ${fixtures[5]}; https://example.invalid/?id=${fixtures[6]}&context=${fixtures[7]}` + '很长'.repeat(150),
+      }
+      const sanitized = await pollQr(await startQr('soda'))
+      ctx.eq(sanitized.status, 'failed', 'error_code=19 保持失败')
+      ctx.check(sanitized.message.includes('error_code=19') && sanitized.message.includes('验证失败'), '失败消息应保留错误码和可读摘要')
+      ctx.check(sanitized.message.length <= 160 && fixtures.every((value) => !sanitized.message.includes(value)), '失败消息必须限定长度且不含任何凭据样例')
+    } finally {
+      globalThis.fetch = originalFetch
+      for (const [i, key] of env.entries()) {
+        const value = saved[i]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
   },
 }
 
@@ -2538,6 +2665,7 @@ const SCENARIOS: Scenario[] = [
   attemptsZeroContract,
   neteaseUnikeyHyphen,
   sodaRateLimitCooldown,
+  sodaQrProtocol,
   llmMatcher,
   checkingLifecycle,
   onlyFlag,
