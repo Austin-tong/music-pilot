@@ -26,7 +26,7 @@ export type QrHandle = {
   key: string
   /** 平台直接下发的二维码图片（data URL）。 */
   image: string | null
-  /** 需要本地渲染成二维码的地址（汽水只给 token）。 */
+  /** 平台下发、需要本地渲染成二维码的地址。 */
   url: string | null
   createdAt: number
   expiresAt: number
@@ -238,6 +238,64 @@ async function sodaPassport(
     : passportDirect(soda.session, soda.jar, method, path, extra, form)
 }
 
+const SODA_LOGIN_HOSTS = new Set(['api.qishui.com', 'bff-pc.qishui.com', 'auth.zijieapi.com'])
+const SODA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+function sodaLoginUrl(value: string, base?: URL): URL | null {
+  try {
+    const url = new URL(value, base)
+    return url.protocol === 'https:' && !url.port && !url.username && !url.password && SODA_LOGIN_HOSTS.has(url.hostname)
+      ? url : null
+  } catch {
+    return null
+  }
+}
+
+/** Follow each approved hop explicitly. The flat passport jar belongs to its original origin only. */
+async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Promise<{ cookie: string } | { reason: string }> {
+  const origin = new URL(SODA_API).origin
+  // Stage changes so a rejected redirect chain cannot seed a later poll with a stale session.
+  const pending = new Map(jar)
+  const client = new HttpClient({ base: SODA_API, jar: pending })
+  const signal = AbortSignal.timeout(15_000)
+  let url = sodaLoginUrl(rawUrl)
+  for (let hop = 0; hop < 5; hop += 1) {
+    if (!url) return { reason: '已拒绝不在 HTTPS 白名单内的确认跳转' }
+    const sameOrigin = url.origin === origin
+    const headers: Record<string, string> = { 'User-Agent': SODA_PASSPORT_UA }
+    if (sameOrigin && pending.size > 0) headers.Cookie = client.cookieHeader()
+    let response: Response
+    try {
+      response = await fetch(url, { headers, redirect: 'manual', signal })
+      await response.body?.cancel()
+    } catch {
+      return { reason: '确认跳转请求失败或超时' }
+    }
+    if (!response.ok && !SODA_REDIRECT_STATUSES.has(response.status)) {
+      return { reason: `确认跳转返回 HTTP ${response.status}` }
+    }
+    if (sameOrigin) {
+      for (const raw of response.headers.getSetCookie()) {
+        const [pair = '', ...attributes] = raw.split(';')
+        const domain = attributes.find((attr) => /^\s*domain=/i.test(attr))?.split('=')[1]?.trim().toLowerCase().replace(/^\./, '')
+        if (domain !== undefined && domain !== 'qishui.com' && domain !== url.hostname) continue
+        client.setCookieString(pair)
+      }
+    }
+    if (response.ok) {
+      const cookie = client.cookieHeader()
+      if (!hasSodaSession(cookie)) return { reason: '确认跳转未返回有效会话 Cookie' }
+      jar.clear()
+      for (const [name, value] of pending) jar.set(name, value)
+      return { cookie }
+    }
+    const location = response.headers.get('location')
+    if (!location) return { reason: '确认跳转缺少 Location' }
+    url = sodaLoginUrl(location, url)
+  }
+  return { reason: '确认跳转次数超限' }
+}
+
 async function startSoda(): Promise<QrHandle> {
   const session = newSodaPassportSession()
   const jar = new Map<string, string>()
@@ -267,11 +325,21 @@ async function startSoda(): Promise<QrHandle> {
   session.expire_time = Number.isFinite(expire) ? expire : 0
   handle.key = token
   handle.expiresAt = session.expire_time > 1e12 ? session.expire_time : session.expire_time > 1e9 ? session.expire_time * 1000 : handle.createdAt + QR_TTL_MS.soda
-  const scan = new URL('https://bff-pc.qishui.com/light/invoke/scan_login')
-  scan.searchParams.set('token', token)
-  scan.searchParams.set('os', 'Windows')
-  scan.searchParams.set('computer_name', 'musicpilot')
-  handle.url = scan.toString()
+  const qrUrl = typeof data.qrcode_index_url === 'string' ? data.qrcode_index_url : ''
+  if (qrUrl && sodaLoginUrl(qrUrl)) handle.url = qrUrl
+  if (typeof data.qrcode === 'string' && data.qrcode.trim()) {
+    const pngPrefix = 'data:image/png;base64,'
+    const value = data.qrcode.trim()
+    const image = value.startsWith(pngPrefix) ? value : `${pngPrefix}${value}`
+    try {
+      decodePng(image, '汽水二维码图片')
+      handle.image = image
+      handle.url = null
+    } catch (error) {
+      if (!handle.url) throw error
+    }
+  }
+  check(handle.image || handle.url, '汽水未返回可用的官方二维码图片或地址，拒绝重写')
   return handle
 }
 
@@ -323,6 +391,17 @@ async function pollSoda(handle: QrHandle): Promise<QrPoll> {
       status: 'failed',
       message: '汽水要求二次验证（error_code=2046）。本版本未实现验证窗口，请改用本地桥签名页（MUSICPILOT_SODA_PASSPORT_BRIDGE）或稍后重试。',
     }
+  }
+  const redirectUrl = typeof data.redirect_url === 'string' ? data.redirect_url : ''
+  if (rawStatus === 'confirmed' || rawStatus === '3' || redirectUrl) {
+    // Never surface an arbitrary upstream string (it may contain a token or personal data).
+    const safeStatus = /^(?:\d{1,3}|confirmed|scanned|waiting|new|success)$/.test(rawStatus) ? rawStatus : rawStatus ? '已脱敏' : '空'
+    const failure = (reason: string): QrPoll => ({ status: 'failed', message: `汽水未取得有效会话 Cookie（rawStatus=${safeStatus}）：${reason}` })
+    if (errorCode !== 0) return failure('上游同时报告了异常状态')
+    if (!redirectUrl) return failure('上游未提供确认跳转地址')
+    if (soda.bridge) return failure('本地桥未返回会话 Cookie；不会在桥外重放确认跳转')
+    const result = await finishSodaRedirect(redirectUrl, soda.jar)
+    return 'cookie' in result ? { status: 'confirmed', message: '登录成功', cookie: result.cookie } : failure(result.reason)
   }
   if (errorCode !== 0 && !description.includes('访问太频繁') && !description.includes('操作频繁')) {
     return { status: 'failed', message: description || `汽水扫码失败（error_code=${errorCode}）` }
