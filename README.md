@@ -5,26 +5,28 @@ Music Pilot 把汽水音乐、网易云音乐和 QQ 音乐之间的「我喜欢�
 ## 使用前
 
 - 安装 **Node.js ≥ 22.18** 和 npm（CI 用 Node 24）。TypeScript 只用于构建和开发；编译后的程序没有 npm 运行时依赖。
-- 网易云、QQ 各自需要本机运行兼容桥：网易云 [api-enhanced](https://github.com/neteasecloudmusicapienhanced/api-enhanced)，QQ [simple-music](https://github.com/yyyangshenghao/simple-music)。本仓库不包含桥代码。两者默认地址均为 `http://127.0.0.1:3000`；如果服务分别占用不同端口，设置 `MUSICPILOT_NETEASE_BASE` 和 `MUSICPILOT_QQ_BASE` 指向各自端口。
+- 网易云、QQ 各自需要兼容桥：[api-enhanced](https://github.com/neteasecloudmusicapienhanced/api-enhanced) 与 [simple-music](https://github.com/yyyangshenghao/simple-music)。本仓库不包含桥代码。Linux 上可用下方的一键启动（进程归属和凭证保护用 `/proc`）；首次安装还需要 Git 和访问 npm、GitHub。
 - 汽水默认直连；没有签名服务时仍可读、预览并作为同步源。写入汽水的系统「我喜欢」默认要求 `QISHUI_SIGNER_URL` 指向可用签名服务，本项目不提供此服务。汽水二次验证（`error_code=2046`）未实现。
 - 各平台由你本人扫码授权，无须手工填入 Cookie 或 Token。第三方接口、登录风控与桥的兼容性可能变化；离线测试通过不代表真实平台一定可用。仅使用你信任的本地桥。
 
-在仓库根目录安装、构建和检查前置条件：
-
-```bash
-npm install && npm run build
-npm run doctor
-```
-
 ## 三种使用方式
 
-### 1. 本地网页控制台
+### 1. 一键启动本地网页控制台（Linux）
+
+在仓库根目录执行：
 
 ```bash
-npm start
+npm install && npm run build && npm run setup:bridges && npm start
 ```
 
-打开 <http://127.0.0.1:8730/>。控制台可扫码登录、查看连接与会话状态、确认汽水收藏来源、预览差异并确认单向同步。服务仅监听回环地址；不用时按 `Ctrl+C` 退出。
+打开 <http://127.0.0.1:8730/>，扫码登录后即可预览收藏差异并确认单向同步。控制台和托管桥只监听回环地址；按 `Ctrl+C` 只关闭本次 `npm start` 启动的控制台与桥，不会停止原本就在运行的桥。
+
+以后直接 `npm start` 即可：缺少编译产物时会先构建，然后复用健康的桥或启动已安装的桥并等待就绪。默认不自动下载第三方代码；需要时运行 `npm run setup:bridges`，或显式用 `npm start -- --auto-setup`。首次安装会在桥数据目录的 `managed-v1/` 下按固定版本/提交安装和打补丁，不覆盖手动安装。启动网易云桥仍需要能连上其上游；在需要代理的网络里可按常规配置 `HTTPS_PROXY`，或给网易云桥设置 `MUSICPILOT_BRIDGE_PROXY`。
+
+- `npm run bridges:start`：独立启动桥，保留运行，供后续命令行、`watch` 或控制台复用。
+- `npm run bridges:status` / `npm run bridges:stop`：检查状态 / 只停止本目录、所配端口的托管进程。启动失败时查看 `managed-v1/run/<平台>-<端口>/bridge.log`。
+- `npm run serve`：只跑已编译的控制台，不探测、安装或启停桥。用它时可自行配置 `MUSICPILOT_*_BASE`。`npm start -- --no-bridges` 只跳过桥管理，仍会在缺产物时构建，并按下表注入回环地址和 `enforce`。CLI、`watch` 和 `doctor` 也不启停桥；若 QQ 桥监听 `3300`，单独运行这些命令时请设置 `MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`。
+- `npm start` 固定用 `MUSICPILOT_TRUST_BRIDGE=enforce`；探活成功只说明端口回应，不代表可信。发送凭证前仍须通过桥归属校验。
 
 ### 2. 命令行单次同步
 
@@ -60,6 +62,7 @@ src/
   platforms/          平台适配、HTTP、扫码登录、保活与汽水选单
   watch/              巡检调度、统一喜欢库与方向游标
 dist/                 仅编译 src/；保留上述目录层次
+scripts/, patches/    本地桥管理、控制台启动器与最小兼容补丁
 tests/                离线自测、仿真器与并发屏障
 formal/               TLA+ 模型与 TLC 配置
 .agents/skills/       验收地图与形式化验证指南
@@ -74,7 +77,10 @@ formal/               TLA+ 模型与 TLC 配置
 | 变量 | 默认值 / 用途 |
 | --- | --- |
 | `MUSICPILOT_STATE` | `<仓库>/state`，覆盖本地状态路径 |
-| `MUSICPILOT_NETEASE_BASE`、`MUSICPILOT_QQ_BASE` | 各为 `http://127.0.0.1:3000`；分别指定本地桥 |
+| `MUSICPILOT_NETEASE_BASE`、`MUSICPILOT_QQ_BASE` | 纯控制台/CLI 各默认 `http://127.0.0.1:3000`；`npm start` 注入各自的端口（默认网易云 `3000`、QQ `3300`） |
+| `MUSICPILOT_BRIDGES_DIR` | `$XDG_DATA_HOME/music-pilot-bridges`，回退 `~/.local/share/music-pilot-bridges` |
+| `MUSICPILOT_NETEASE_PORT`、`MUSICPILOT_QQ_PORT` | 托管桥的回环端口，默认 `3000` / `3300`；启动、停止和状态查询须使用相同端口 |
+| `MUSICPILOT_BRIDGE_TIMEOUT_MS` | 每个托管桥就绪等待时间，默认 `60000` 毫秒 |
 | `MUSICPILOT_TRUST_BRIDGE` | `warn`；也可用 `enforce`（无法确认归属即拒绝发送凭证）或 `off` |
 | `MUSICPILOT_SODA_BASE`、`MUSICPILOT_SODA_SEARCH_BASE` | 各为 `https://api.qishui.com`；分别指定汽水常规和搜索接口 |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA` | 内置 UA，见 [`src/platforms/platforms.ts`](src/platforms/platforms.ts) |
@@ -94,8 +100,8 @@ formal/               TLA+ 模型与 TLC 配置
 
 ```bash
 npm ci
-npm run verify  # Node 语法、类型检查、构建、离线回环、编译后 CLI 冒烟、仓库产物闸门
-npm test        # 只运行离线回环，与 npm run selftest 等价
+npm run verify  # 也验证桥复用、自动启停与缺失提示，只用临时目录和回环假桥
+npm test        # 只运行同步引擎的离线回环，与 npm run selftest 等价
 ```
 
 自测只连 `127.0.0.1` 仿真器，使用独立临时状态，不读写真实账号的收藏；整轮检查默认状态目录和外部指定状态目录中的 `soda-device.json` 均未被改写。正式同步的写入契约见 [`src/core/ledger.ts`](src/core/ledger.ts)：`attempts === 0` 表示尚未发出首次写入，重启后可靠回读确认未收藏才允许首写；`attempts >= 1` 时仅 `lastOutcome === 'rejected'`（明确未落库）可在其余门禁通过后重发。结果未知时冻结 `pending`，永不盲目重发。更多强制规则见 [AGENTS.md](AGENTS.md) 和 [贡献指南](CONTRIBUTING.md)。

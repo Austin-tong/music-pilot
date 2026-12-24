@@ -28,6 +28,8 @@ export MUSICPILOT_TRUST_BRIDGE=enforce
 仓库读的只有 `MUSICPILOT_STATE` / `MUSICPILOT_NETEASE_BASE` / `MUSICPILOT_QQ_BASE` / `MUSICPILOT_TRUST_BRIDGE`（以及 `MUSICPILOT_LLM_*`、`QISHUI_SIGNER_URL` 等）；`MUSICPILOT_VERIFY_EVIDENCE`、`MUSICPILOT_BRIDGE_LOGS`、`MUSICPILOT_CONSOLE_BASE` 是**本 skill 自己的约定**，只被 `bin/*.sh` 读，改它们不影响仓库行为。
 
 ## Launch
+只改桥管理或启动器时，先跑 `node --test tests/bridges.test.mjs`（`bash verify.sh` 已接入）；它用临时目录和回环假桥，不读取本机桥或凭证。真机一键启动可用 `npm run setup:bridges && npm start`，但不要在实测工作线程里拿它替代下面有独立 PID 与证据记录的启动流程；需要复用其他会话已运行的桥时，不要把其 PID 记为本次启动。
+
 三个服务：网易云桥 `127.0.0.1:3000`、QQ 桥 `127.0.0.1:3300`、Music Pilot 控制台 `127.0.0.1:8730`。**先建 run 目录再启动**，pid 才有地方落。
 ```bash
 RUN_DIR="$MUSICPILOT_VERIFY_EVIDENCE/$(date +%Y%m%d-%H%M%S)-<feature>"

@@ -49,7 +49,7 @@ if (!ok) { console.error("需要 Node.js >= 22.18（原生 TypeScript 类型擦�
 
 # ── 1. 语法闸门：必须能被 Node 直接擦除类型运行 ────────────────────────────────
 step "1/5 语法闸门（Node 类型擦除可直接运行）"
-for file in src/*.ts src/*/*.ts tests/*.ts tests/*.mjs; do
+for file in src/*.ts src/*/*.ts scripts/*.mjs patches/*.mjs tests/*.ts tests/*.mjs; do
   node --check "$file" >/dev/null 2>&1 || fail "$file 无法被 Node 直接解析（禁止使用 enum / 参数属性等不被擦除支持的语法）"
   printf 'ok   %s\n' "$file"
 done
@@ -66,6 +66,7 @@ npm run build || fail "构建未通过"
 
 # ── 3. 离线回环自测 ───────────────────────────────────────────────────────────
 step "3/5 离线回环自测（只连 127.0.0.1 仿真器）"
+node --test tests/bridges.test.mjs || fail "本地桥生命周期自测未全部通过"
 node tests/selftest.ts || fail "离线回环自测未全部通过（详见上方输出与 $REPORT）"
 
 # ── 4. 编译产物冒烟与六向入口自检 ──────────────────────────────────────────────
@@ -82,6 +83,7 @@ step "5/5 仓库自检"
 for file in src/cli.ts src/server.ts src/core/{core,engine,ledger,store,matcher,llm-config}.ts \
             src/platforms/{adapters,login,keepalive,platforms,httpc,soda-select,qqr,qrcode}.ts \
             src/watch/{watch,library,watch-cursor}.ts tests/{selftest,emulators}.ts tests/selftest-barrier.mjs \
+            scripts/{bridges,start}.mjs patches/{netease-proxy,qq-search-cookie}.mjs tests/bridges.test.mjs \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"
