@@ -55,8 +55,9 @@ RecheckSource == Go("source","persist")
 FirstMiss == /\ pc="persist" /\ MarkGone /\ x.entry="confirmed" /\ ~x.liked
             /\ pc'="dispatch"
             /\ x'=[x EXCEPT !.entry="checking", !.misses=1, !.win=FALSE]
-\* 观察期内目标列表再次见到该曲目：立即恢复 confirmed（不补写）。
-SeenAgain == /\ pc="persist" /\ x.entry="checking" /\ x.liked
+\* 目标列表再次见到待复核或已抑制曲目：立即恢复 confirmed（不补写）。
+CanSeeAgain == x.entry \in {"checking","suppressed"} /\ x.liked
+SeenAgain == /\ pc="persist" /\ CanSeeAgain
             /\ pc'="dispatch"
             /\ x'=[x EXCEPT !.entry="confirmed", !.misses=0, !.win=FALSE]
 \* 观察期过后按 ID 独立回读：仍在库 -> 恢复 confirmed（列表只是缓存延迟）。
@@ -73,7 +74,7 @@ SecondMiss == /\ pc="persist" /\ MarkGone /\ x.entry="checking" /\ ~x.liked /\ x
 \* 本轮无状态迁移（含观察窗口内保持 checking）。
 NoTransition == /\ pc="persist"
                 /\ ~(MarkGone /\ x.entry="confirmed" /\ ~x.liked)
-                /\ ~(x.entry="checking" /\ x.liked)
+                /\ ~CanSeeAgain
                 /\ ~(x.entry="checking" /\ ~x.liked /\ x.win)
                 /\ pc'="dispatch" /\ UNCHANGED x
 Skip == /\ x.plan \in {"skip","cancel"} /\ Go("dispatch","end")
@@ -111,7 +112,9 @@ PostOk == Go("after","confirm")
 MarkRejected == /\ pc="reject" /\ pc'="end" /\ x'=[x EXCEPT !.outcome="rejected"]
 Confirm == /\ pc="confirm" /\ pc'="end" /\ x'=[x EXCEPT !.entry="confirmed"]
 \* Alias slice ends after first ID. Second ID separately exercised by HTTP.
-Again == /\ pc="end" /\ x.round<3 /\ ~x.alias /\ ~x.bad /\ ~x.wrong /\ ~x.other /\ x.source
+\* Allow one more snapshot after the second reliable miss (round 3) to observe a user re-add.
+Again == /\ pc="end" /\ ~x.alias /\ ~x.bad /\ ~x.wrong /\ ~x.other /\ x.source
+         /\ (x.round<3 \/ (x.round=3 /\ x.entry="suppressed"))
          /\ (x.round=1 \/ x.entry \in {"pending","suppressed","checking"})
 \* 新一轮开始即表示缓存观察窗口已过（checking 条目本轮可以做独立回读）。
 Restart == /\ Again /\ pc'="snapshot"
@@ -124,8 +127,8 @@ UserRemove == /\ pc="snapshot" /\ x.liked /\ x.round=2
               /\ pc'="snapshot" /\ x'=[x EXCEPT !.liked=FALSE, !.gone=TRUE]
 CancelSource == /\ pc="snapshot" /\ x.round=2 /\ x.source /\ ~x.alias /\ pc'="snapshot"
                 /\ x'=[x EXCEPT !.source=FALSE, !.cancelledLiked=x.liked]
-\* 观察期内用户把目标曲目重新加回「我喜欢」：下次见到即恢复 confirmed。
-UserReadd == /\ pc="snapshot" /\ x.entry="checking" /\ ~x.liked /\ x.round>=2
+\* 待复核或已抑制时，用户把目标曲目重新加回「我喜欢」：下次见到即恢复 confirmed。
+UserReadd == /\ pc="snapshot" /\ x.entry \in {"checking","suppressed"} /\ ~x.liked /\ x.round>=2
             /\ pc'="snapshot" /\ x'=[x EXCEPT !.liked=TRUE, !.gone=FALSE]
 AliasFirst == /\ pc="snapshot" /\ x.round=2 /\ ~x.alias /\ ~x.liked /\ x.source /\ x.catalog=51 /\ ~x.other
               /\ "alias" \in Features /\ pc'="snapshot" /\ x'=[x EXCEPT !.alias=TRUE]

@@ -177,7 +177,7 @@ async function probeLock(dir: string, scope: string, timeoutMs: number): Promise
 // ───────────────────────── 子进程与 HTTP 工具 ─────────────────────────
 type Run = { code: number; stdout: string; stderr: string; json: Json }
 
-async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
+function cliEnv(dir: string, base: string, extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     MUSICPILOT_STATE: dir,
@@ -203,7 +203,11 @@ async function runCli(dir: string, base: string, args: string[], extraEnv: Recor
   ]) {
     if (!(name in extraEnv)) delete env[name]
   }
-  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  return env
+}
+
+async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
+  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env: cliEnv(dir, base, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (chunk) => {
@@ -827,10 +831,28 @@ const suppression: Scenario = {
       const again = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], noWindow)
       ctx.eq(again.code, 0, `第 ${round + 5} 次同步应成功（stderr：${again.stderr.trim()}）`)
       ctx.eq(ctx.now().writes, 0, '抑制后不得反复补写')
+      ctx.eq(ctx.now().writeAttempts, 0, '目标仍缺失时不得发出写入请求')
       ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '抑制状态必须保持')
     }
+
+    // 用户在目标重新喜欢 B：预览报告恢复但不落盘，同步只更新账本。
+    emu.state.netease.favorites.push(emuTrack('netease', 'B'))
+    ctx.resetStats()
+    const seen = await ctx.cli(['preview', 'soda', 'netease', '--json'])
+    ctx.eq(seen.code, 0, `预览应成功（stderr：${seen.stderr.trim()}）`)
+    ctx.check(seen.json?.restores?.some((item: Json) => item.sourceId === sodaB), '预览必须报告 B 恢复确认')
+    ctx.eq(seen.json?.counts?.suppressed, 0, '目标已有 B，预览不得再判抑制')
+    ctx.eq(ctx.entry(sodaB)?.state, 'suppressed', '预览不得将恢复落盘')
+    const healed = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])
+    ctx.eq(healed.code, 0, `同步应成功（stderr：${healed.stderr.trim()}）`)
+    ctx.eq(healed.json?.suppressed?.length, 0, '目标已有 B，同步不得再判抑制')
+    ctx.eq(ctx.entry(sodaB)?.state, 'confirmed', '目标重新出现时账本必须恢复 confirmed')
+    ctx.eq(ctx.entry(sodaB)?.misses, undefined, '恢复时必须清除缺失次数')
+    ctx.eq(ctx.entry(sodaB)?.checkingSince, undefined, '恢复时必须清除观察窗口')
+    ctx.eq(ctx.now().writes, 0, '恢复确认不得补写')
+    ctx.eq(ctx.now().writeAttempts, 0, '恢复确认不得发出写入请求')
     assertNoDestructive(ctx, '抑制场景')
-    ctx.note('源取消不删目标；目标移除后先 checking、连续两次可靠缺失才 suppressed，且不再补写')
+    ctx.note('目标缺失才保持 suppressed；用户重新喜欢后恢复 confirmed，全程不补写')
   },
 }
 
@@ -1679,7 +1701,7 @@ const sodaRateLimitCooldown: Scenario = {
       if (isCreate) createCalls += 1
       if (isCheck) checkCalls += 1
       const body = isCreate
-        ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0 } }
+        ? { message: 'success', data: { token: SODA_TOKEN, error_code: 0, expire_time: 0, qrcode_index_url: 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next' } }
         : isCheck
           ? { message: 'success', data: { status: '1', error_code: 7, description: '访问太频繁' } }
           : { message: 'not_found' }
@@ -1764,18 +1786,148 @@ const sodaRateLimitCooldown: Scenario = {
   },
 }
 
+const sodaQrProtocol: Scenario = {
+  name: 'soda-qr-protocol',
+  title: '汽水二维码：保留服务端原码、受限确认跳转、无 Cookie 明确失败',
+  async run(ctx) {
+    const env = ['MUSICPILOT_SODA_BASE', 'MUSICPILOT_SODA_PASSPORT_BRIDGE'] as const
+    const saved = env.map((key) => process.env[key])
+    const originalFetch = globalThis.fetch
+    const api = 'https://api.qishui.com'
+    const qrUrl = 'https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=a%2bb&uc_sdk=scan-auth'
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pVYAAAAASUVORK5CYII='
+    process.env.MUSICPILOT_SODA_BASE = api
+    delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE
+    try {
+      const { startQr, pollQr } = await import('./login.ts')
+      let qr: Record<string, string> = { qrcode: png, qrcode_index_url: qrUrl }
+      let state: Record<string, unknown> = { status: 3, redirect_url: `${api}/finish?ticket=redact-me` }
+      let nextHop = '/done'
+      let finalCookie = 'sessionid=offline-session; Domain=.qishui.com; Secure'
+      let checkStatus = 200
+      let checkCookie = ''
+      const hops: string[] = []
+      let unexpected = 0
+      globalThis.fetch = async (input, options) => {
+        const url = new URL(String(input))
+        const header = new Headers(options?.headers).get('cookie')
+        if (url.origin === api && url.pathname === '/passport/web/get_qrcode/') {
+          return Response.json({ message: 'success', data: { token: 'offline-qr', ...qr } }, { headers: { 'Set-Cookie': 'csrf=stub' } })
+        }
+        if (url.origin === api && url.pathname === '/passport/web/check_qrconnect/') {
+          ctx.eq(header, 'csrf=stub', '轮询复用取码 Cookie')
+          return Response.json({ message: 'success', data: state }, { status: checkStatus, headers: checkCookie ? { 'Set-Cookie': checkCookie } : {} })
+        }
+        if (url.origin === api && url.pathname === '/finish') {
+          ctx.eq(options?.redirect, 'manual', '确认跳转不能由 fetch 自动跟随')
+          ctx.eq(header, 'csrf=stub', '确认跳转复用轮询 Cookie')
+          hops.push(url.pathname)
+          return new Response(null, { status: 302, headers: { Location: nextHop, 'Set-Cookie': 'ticket=stub' } })
+        }
+        if (url.origin === api && url.pathname === '/done') {
+          ctx.eq(header, 'csrf=stub; ticket=stub', '后续同源跳转携带中间 Cookie')
+          hops.push(url.pathname)
+          return new Response('ok', { headers: { 'Set-Cookie': finalCookie } })
+        }
+        if (url.origin === 'https://auth.zijieapi.com' && url.pathname === '/done') {
+          ctx.eq(header, null, '字节跨源跳转不应收到汽水护照 Cookie')
+          return new Response('ok', { headers: { 'Set-Cookie': 'sessionid=unrelated' } })
+        }
+        unexpected += 1
+        throw new Error('unexpected network request')
+      }
+      const imageHandle = await startQr('soda')
+      ctx.eq(imageHandle.image, `data:image/png;base64,${png}`, '原样保留服务端 PNG 并优先展示')
+      ctx.eq(imageHandle.url, null, '有 PNG 时不再重复渲染 URL')
+      qr = { qrcode_index_url: qrUrl }
+      const urlHandle = await startQr('soda')
+      ctx.eq(urlHandle.url, qrUrl, '原样保留官方 URL（包含转义和参数顺序）')
+      const confirmed = await pollQr(urlHandle)
+      ctx.eq(confirmed.status, 'confirmed', '数字 3 及跳转换回 Cookie 后才确认')
+      ctx.check(confirmed.cookie?.includes('sessionid=offline-session'), '应返回跳转换到的会话 Cookie')
+      ctx.eq(hops.join(','), '/finish,/done', '应跟随官方确认链与相对 Location')
+      state = { status: 'confirmed', description: 'redact-me' }
+      const missing = await pollQr(await startQr('soda'))
+      ctx.eq(missing.status, 'failed', '没有 Cookie 和确认跳转时明确失败')
+      ctx.check(missing.message.includes('rawStatus=confirmed') && !missing.message.includes('redact-me'), '状态应可诊断，服务端描述不可泄露')
+      state = { status: 'confirmed', redirect_url: `${api}/finish?ticket=redact-me` }
+      finalCookie = 'not_sessionid=not-a-session'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '跳转后的相似 Cookie 名不能被误判为登录')
+      state = { status: 'scanned', redirect_url: `${api}/finish?ticket=redact-me` }
+      const previousHops = hops.length
+      const premature = await pollQr(await startQr('soda'))
+      ctx.eq(premature.status, 'failed', '只有服务端明确确认后才能跟随确认跳转')
+      ctx.check(premature.message.includes('rawStatus=scanned') && hops.length === previousHops, '未确认时需要脱敏提示且不得发送确认跳转')
+      state.status = 'confirmed'
+      nextHop = 'https://auth.zijieapi.com/done'
+      const crossOrigin = await pollQr(await startQr('soda'))
+      ctx.eq(crossOrigin.status, 'failed', '不能把跨源同名 Cookie 误认为汽水登录态')
+      nextHop = 'https://api.qishui.com.evil.invalid/?secret=redact-me'
+      const rejected = await pollQr(await startQr('soda'))
+      ctx.eq(rejected.status, 'failed', '后续非白名单跳转也必须被拒绝')
+      ctx.check(rejected.message.includes('白名单') && !rejected.message.includes('redact-me'), '拒绝原因不得展示跳转地址或票据')
+      state = { status: '3', redirect_url: 'http://api.qishui.com/finish' }
+      checkCookie = 'sessionid=offline-untrusted-redirect'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '已有 Cookie 也不得跳过不安全的确认跳转校验')
+      checkCookie = ''
+      ctx.eq(unexpected, 0, '不得向白名单之外发送任何请求')
+
+      const retryHandle = await startQr('soda')
+      state = { status: 'confirmed' }
+      checkStatus = 500
+      checkCookie = 'sessionid=offline-rejected'
+      await pollQr(retryHandle).then(
+        () => ctx.check(false, 'HTTP 500 不得返回轮询状态'),
+        (error: unknown) => ctx.check(error instanceof Error && error.message.includes('HTTP 500'), 'HTTP 500 仍应报错'),
+      )
+      state = { status: 'new' }
+      checkStatus = 200
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'waiting', 'HTTP 500 的 Cookie 不得污染下一次轮询')
+      state = { status: 'scanned' }
+      checkCookie = 'sessionid=offline-unconfirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'scanned', '业务未确认，即使 HTTP 200 带 Cookie 也不得确认')
+      state = { status: 'confirmed' }
+      checkCookie = ''
+      ctx.eq((await pollQr(retryHandle)).status, 'failed', '真正确认时不得复用此前未确认响应的 Cookie')
+      checkCookie = 'sessionid=offline-confirmed'
+      ctx.eq((await pollQr(retryHandle)).status, 'confirmed', '本轮明确确认且直接返回 Cookie 可以成功')
+
+      checkCookie = ''
+      const fixtures = ['sample-a11', 'sample-b22', 'sample-c33', 'sample-d44', 'sample-e55', 'sample-f66', 'sample-g77', 'sample-h88']
+      state = { status: 'new', error_code: 19,
+        description: `账号验证失败 token=${fixtures[0]}; Cookie: sessionid=${fixtures[1]}; ticket: ${fixtures[2]}; key=${fixtures[3]}; secret=${fixtures[4]}; Bearer ${fixtures[5]}; https://example.invalid/?id=${fixtures[6]}&context=${fixtures[7]}` + '很长'.repeat(150),
+      }
+      const sanitized = await pollQr(await startQr('soda'))
+      ctx.eq(sanitized.status, 'failed', 'error_code=19 保持失败')
+      ctx.check(sanitized.message.includes('error_code=19') && sanitized.message.includes('验证失败'), '失败消息应保留错误码和可读摘要')
+      ctx.check(sanitized.message.length <= 160 && fixtures.every((value) => !sanitized.message.includes(value)), '失败消息必须限定长度且不含任何凭据样例')
+    } finally {
+      globalThis.fetch = originalFetch
+      for (const [i, key] of env.entries()) {
+        const value = saved[i]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  },
+}
+
 // ───────────────────────── 仿真 LLM（OpenAI-compatible Chat Completions，只监听 127.0.0.1） ─────────────────────────
-type LlmReply = { status?: number; content?: string; raw?: string; delayMs?: number }
+type LlmReply = { status?: number; content?: string; raw?: string; delayMs?: number; location?: string }
 type FakeLlm = {
   base: string
   calls: Json[]
+  requests: { authorization: string | undefined; path: string | undefined; method: string | undefined }[]
   setHandler: (next: (body: Json) => LlmReply | Promise<LlmReply>) => void
   close: () => Promise<void>
 }
 async function startFakeLlm(): Promise<FakeLlm> {
   const calls: Json[] = []
+  const requests: FakeLlm['requests'] = []
   let handler: (body: Json) => LlmReply | Promise<LlmReply> = () => ({ content: '{}' })
   const server = createServer((req, res) => {
+    requests.push({ authorization: req.headers.authorization, path: req.url, method: req.method })
     res.on('error', () => {})
     const chunks: Buffer[] = []
     req.on('data', (chunk) => chunks.push(chunk as Buffer))
@@ -1790,6 +1942,7 @@ async function startFakeLlm(): Promise<FakeLlm> {
         calls.push(body)
         const reply = await handler(body)
         if (reply.delayMs) await new Promise<void>((resolve) => setTimeout(resolve, reply.delayMs))
+        if (reply.location) res.setHeader('Location', reply.location)
         if (reply.raw !== undefined) {
           res.writeHead(reply.status ?? 200, { 'Content-Type': 'application/json' })
           res.end(reply.raw)
@@ -1814,6 +1967,7 @@ async function startFakeLlm(): Promise<FakeLlm> {
   return {
     base: `http://127.0.0.1:${address.port}/v1`,
     calls,
+    requests,
     setHandler: (next) => {
       handler = next
     },
@@ -1838,6 +1992,161 @@ function llmEnv(base: string, extra: Record<string, string> = {}): Record<string
 }
 function llmTrack(id: string, title: string, album: string, ms = 215_000): EmuTrack {
   return { id, title, artist: 'Labrinth', ms, album }
+}
+
+function startTestConsole(ctx: Ctx, env: Record<string, string>) {
+  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', '0'], {
+    cwd: ROOT,
+    env: cliEnv(ctx.dir, ctx.base, env),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const exited = once(child, 'exit')
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += String(chunk) })
+  const listening = new Promise<number>((resolve) => {
+    let text = ''
+    child.stdout.on('data', (chunk) => {
+      text += String(chunk)
+      const address = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(text)
+      if (address) resolve(Number(address[1]))
+    })
+  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const port = Promise.race([listening, exited.then(() => 0), new Promise<number>((resolve) => { timer = setTimeout(() => resolve(0), 8_000) })])
+    .then((value) => {
+      ctx.check(value > 0, `控制台应启动并可使用回环随机端口（stderr：${stderr.trim()}）`)
+      return value
+    }).finally(() => clearTimeout(timer))
+  return { port, close: async () => { child.kill('SIGTERM'); await exited } }
+}
+
+// ───────────────────────── 场景：本地控制台配置与 CLI 共享 ─────────────────────────
+const llmConsoleConfig: Scenario = {
+  name: 'llm-console-config',
+  title: '大模型控制台：多 Provider 持久化与脱敏、连通性探针、CLI 实时共享与本地配置优先',
+  async run(ctx) {
+    const llm = await startFakeLlm()
+    const fullEnv = llmEnv(llm.base, { MUSICPILOT_LLM_MODEL: 'env-model' })
+    const partialEnv = { MUSICPILOT_LLM_BASE_URL: llm.base }
+    const completeWeb = startTestConsole(ctx, fullEnv)
+    const partialWeb = startTestConsole(ctx, partialEnv)
+    try {
+      const [port, partialPort] = await Promise.all([completeWeb.port, partialWeb.port])
+      if (!port || !partialPort) return
+      const get = (path: string) => httpJson(port, { path })
+      const post = (path: string, body: unknown, headers?: Record<string, string>) => httpJson(port, { path, method: 'POST', body, ...(headers ? { headers } : {}) })
+      const configPath = '/api/llm/config'
+      const testPath = '/api/llm/test'
+      const file = join(ctx.dir, 'llm.json')
+      const key = 'sk-selftest-private-1234'
+      const page = await get('/')
+      ctx.check(page.text.includes('大模型选曲配置') && page.text.includes('type="password"'), '首页包含大模型卡片和密码输入框')
+      const empty = await get(configPath)
+      ctx.eq(empty.json?.config?.enabled, false, '默认关闭选曲')
+      ctx.eq(empty.json?.presets?.map((p: Json) => p.baseUrl).join(','), ',https://api.minimaxi.com/v1,http://127.0.0.1:1234/v1,https://api.openai.com/v1', '接口返回四种快捷预设')
+      const a = { id: 'first', name: '远端 Provider', protocol: 'openai-compatible', baseUrl: `${llm.base}/`, apiKey: key, model: 'first-model', timeoutMs: 2_000, maxRetries: 0 }
+      const b = { ...a, id: 'second', name: '本地 Provider', baseUrl: `${llm.base}/chat/completions`, apiKey: '', model: 'second-model' }
+      const input = { version: 1, enabled: true, activeId: a.id, providers: [a, b] }
+      ctx.eq((await post(configPath, input, { Origin: 'https://untrusted.example' })).status, 400, '拒绝跨站修改大模型配置')
+      ctx.eq((await post(testPath, { provider: a }, { 'Content-Type': 'text/plain' })).status, 400, '拒绝非 JSON 探针')
+      ctx.check(!existsSync(file), '拒绝的请求不落盘')
+      const saved = await post(configPath, input)
+      ctx.eq(saved.status, 200, '保存两套 Provider')
+      ctx.eq(saved.json?.config?.providers?.length, 2, '保存响应包含两套 Provider')
+      ctx.eq(saved.json?.config?.providers?.[0]?.apiKey, 'sk-***1234', 'API 只返回密钥掩码')
+      ctx.eq(saved.json?.config?.providers?.[0]?.hasKey, true, '有密钥标记')
+      ctx.eq(saved.json?.config?.providers?.[1]?.hasKey, false, '允许无密钥的本地 Provider')
+      ctx.eq(saved.json?.config?.providers?.[0]?.baseUrl, llm.base, 'Base URL 去除末尾斜线')
+      ctx.check(!saved.text.includes(key) && !(await get(configPath)).text.includes(key) && !(await get('/')).text.includes(key), '读写接口及网页都不返回明文密钥')
+      if (process.platform !== 'win32') {
+        ctx.eq(statSync(file).mode & 0o777, 0o600, '配置文件权限为 0600')
+        ctx.eq(statSync(ctx.dir).mode & 0o777, 0o700, '状态目录权限为 0700')
+      }
+      ctx.eq((await post(configPath, { ...input, activeId: 'missing' })).status, 400, '拒绝不存在的生效 Provider')
+      for (const apiKey of ['', saved.json?.config?.providers?.[0]?.apiKey]) {
+        ctx.eq((await post(configPath, { ...input, providers: [{ ...a, apiKey }, b] })).status, 200, '留空或回传掩码可以保存')
+        const disk = JSON.parse(readFileSync(file, 'utf8'))
+        ctx.eq(disk.providers[0].apiKey, key, '留空或回传掩码保留已存密钥')
+      }
+      ctx.check(!readdirSync(ctx.dir).some((name) => /^llm\.json\..+\.tmp$/.test(name)), '成功写入不留下临时文件')
+
+      llm.setHandler(() => ({ content: key })) // 恶意或误配的模型可能直接回显密钥。
+      const beforeProbe = readFileSync(file, 'utf8')
+      const probe = await post(testPath, { provider: { ...a, apiKey: '', model: 'unsaved-probe-model' } })
+      ctx.check(probe.status === 200 && probe.json?.ok === true && !probe.text.includes(key), '探针成功但不回显上游文本')
+      ctx.eq(llm.requests.at(-1)?.authorization, `Bearer ${key}`, '未修改密钥的探针复用原密钥')
+      ctx.eq(llm.requests.at(-1)?.path, '/v1/chat/completions', '探针访问 Chat Completions')
+      ctx.eq(llm.calls.at(-1)?.model, 'unsaved-probe-model', '探针使用草稿模型，不依赖保存')
+      ctx.eq(llm.calls.at(-1)?.messages?.length, 1, '探针只有一条合成消息，不发送曲目信息')
+      ctx.eq(readFileSync(file, 'utf8'), beforeProbe, '探针不会保存草稿')
+      llm.setHandler(() => ({ status: 401, raw: key }))
+      const denied = await post(testPath, {})
+      ctx.check(denied.status === 502 && denied.json?.error.includes('401') && !denied.text.includes(key), '探针只用安全文案报告 HTTP 401')
+      llm.setHandler(() => ({ raw: key }))
+      const invalid = await post(testPath, {})
+      ctx.check(invalid.status === 502 && invalid.json?.error.includes('JSON') && !invalid.text.includes(key), '探针拒绝非法响应且不回显')
+      llm.setHandler(() => ({ status: 307, location: `${llm.base}/redirected` }))
+      const requestCount = llm.requests.length
+      const redirect = await post(testPath, {})
+      ctx.check(redirect.status === 502 && redirect.json?.error.includes('重定向'), '探针拒绝重定向')
+      ctx.eq(llm.requests.length, requestCount + 1, '不把携带凭证的探针转发至重定向目标')
+      llm.setHandler(() => ({ delayMs: 150, content: 'OK' }))
+      const timeout = await post(testPath, { provider: { ...b, timeoutMs: 30 } })
+      ctx.check(timeout.status === 502 && timeout.json?.error.includes('超时'), '探针给出不泄密的超时提示')
+
+      seedAccounts(ctx.emu)
+      ctx.sessions()
+      ctx.emu.state.soda.favorites = [llmTrack('1101', 'Jealous', '原专辑')]
+      ctx.emu.state.netease.catalog = [llmTrack('2201', 'Jealous', '原专辑'), llmTrack('2202', 'Jealous', '合集')]
+      ctx.emu.faults.searchIgnoreQuery = true
+      llm.setHandler(() => ({ content: verdictContent('2201', `echo ${key}`) }))
+      const args = ['preview', 'soda', 'netease', '--json']
+      const cli = await ctx.cli(args)
+      ctx.eq(cli.json?.counts?.ready, 1, 'CLI 使用控制台保存的 Provider 选曲成功')
+      ctx.check(!cli.stdout.includes(key), '选曲输出不回显模型复述的 API Key')
+      ctx.eq(llm.calls.at(-1)?.model, 'first-model', 'CLI 命中首个生效 Provider')
+      ctx.eq((await post(configPath, { ...input, activeId: b.id, providers: [{ ...a, apiKey: '' }, b] })).status, 200, '在同一控制台进程中切换生效项')
+      const webPreview = (webPort: number) => httpJson(webPort, { path: '/api/preview', method: 'POST', body: { from: 'soda', to: 'netease' } })
+      for (const [mode, env, webPort] of [['完整', fullEnv, port], ['部分', partialEnv, partialPort]] as const) {
+        ctx.eq((await webPreview(webPort)).json?.plan?.counts?.ready, 1, `常驻 Web 有${mode}环境变量时无需重启就使用新本地配置`)
+        ctx.eq(llm.calls.at(-1)?.model, 'second-model', '网页预览命中新本地 Provider')
+        ctx.eq(llm.requests.at(-1)?.authorization, undefined, '无密钥本地 Provider 不发送 Authorization')
+        ctx.eq((await ctx.cli(args, env)).json?.counts?.ready, 1, `CLI 有${mode}环境变量时仍使用本地配置`)
+        ctx.eq(llm.calls.at(-1)?.model, 'second-model', 'CLI 命中新本地 Provider')
+        ctx.eq(llm.requests.at(-1)?.authorization, undefined, 'CLI 不混用环境变量密钥')
+      }
+      const disk = readFileSync(file, 'utf8')
+      for (const activeId of [null, 'missing']) {
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(disk), activeId }))
+        ctx.eq((await webPreview(port)).json?.plan?.counts?.ready, 1, '本地无有效生效项时 Web 回退环境变量')
+        ctx.eq(llm.calls.at(-1)?.model, 'env-model', '无有效本地生效项时命中环境变量模型')
+      }
+      rmSync(file)
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '没有配置文件时 CLI 回退环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '没有本地配置文件时命中环境变量模型')
+      writeFileSync(file, disk)
+      ctx.eq((await post(configPath, { ...input, enabled: false, activeId: b.id, providers: [b] })).status, 200, '保留生效项但删除另一个 Provider 并停用')
+      ctx.eq((await get(configPath)).json?.config?.providers?.map((p: Json) => p.id).join(','), b.id, '删除后只剩第二套 Provider')
+      ctx.eq((await webPreview(port)).json?.plan?.counts?.ready, 1, '停用后常驻 Web 回退完整环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '停用后网页预览命中环境变量模型')
+      ctx.eq(llm.requests.at(-1)?.authorization, 'Bearer selftest-key', '回退时使用环境变量密钥')
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '停用后 CLI 回退完整环境变量')
+      ctx.eq(llm.calls.at(-1)?.model, 'env-model', '停用后 CLI 命中环境变量模型')
+      const count = llm.calls.length
+      ctx.eq((await webPreview(partialPort)).json?.plan?.counts?.uncertain, 1, '停用后常驻 Web 只有部分环境变量时保持存疑')
+      ctx.eq((await ctx.cli(args, partialEnv)).json?.counts?.uncertain, 1, '停用后 CLI 只有部分环境变量时保持存疑')
+      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '停用后 CLI 无环境变量时保持存疑')
+      ctx.eq(llm.calls.length, count, '无完整配置时不调用模型')
+      ctx.eq(ctx.stats().writes, 0, '所有配置、探针和预览均不写收藏')
+      writeFileSync(file, `{broken ${key}`)
+      const corrupt = await get(configPath)
+      ctx.check(corrupt.status === 400 && !corrupt.text.includes(key), '损坏配置报告错误但不回显文件内容')
+      ctx.eq((await ctx.cli(args)).json?.counts?.uncertain, 1, '损坏配置不会中断 CLI 预览')
+      ctx.eq((await ctx.cli(args, fullEnv)).json?.counts?.ready, 1, '本地配置损坏时回退完整环境变量')
+    } finally {
+      await Promise.all([completeWeb.close(), partialWeb.close(), llm.close()])
+    }
+  },
 }
 
 // ───────────────────────── 场景：LLM 多候选选曲与安全降级 ─────────────────────────
@@ -3522,7 +3831,9 @@ const SCENARIOS: Scenario[] = [
   attemptsZeroContract,
   neteaseUnikeyHyphen,
   sodaRateLimitCooldown,
+  sodaQrProtocol,
   llmMatcher,
+  llmConsoleConfig,
   checkingLifecycle,
   onlyFlag,
   searchThrottle,

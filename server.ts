@@ -1,7 +1,7 @@
 // 本地网页：二维码扫码、连接状态、汽水选单确认、六向只读预览与同步触发。
 // 只监听 127.0.0.1；拒绝非本机 Host 与跨站 Origin，避免浏览器里的其他页面借本机接口写收藏。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { AuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, PLATFORMS, isPlatform, platformLabel, type Platform } from './core.ts'
 import { encode, toSvg } from './qrcode.ts'
@@ -20,6 +20,8 @@ import {
 import { preview, previewAll, sync } from './engine.ts'
 import { librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
 import { sessionLiveness } from './keepalive.ts'
+import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './llm-config.ts'
+import { probeLlm } from './matcher.ts'
 
 const MAX_BODY = 64 * 1024
 const handles = new Map<string, { handle: QrHandle; startedAt: number }>()
@@ -35,7 +37,11 @@ function send(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 function sendHtml(res: ServerResponse, html: string): void {
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': `default-src 'none'; script-src 'sha256-${PAGE_SCRIPT_HASH}'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`,
+  })
   res.end(html)
 }
 
@@ -66,6 +72,16 @@ function localOnly(req: IncomingMessage, port: number): void {
   if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
     throw new Failure(`拒绝跨站请求：${origin}`)
   }
+}
+
+function requireJson(req: IncomingMessage): void {
+  if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+    throw new Failure('大模型配置接口仅接受 application/json')
+  }
+}
+
+function llmConfigView(config: ReturnType<typeof loadLlmConfig>) {
+  return { ok: true, config: publicLlmConfig(config), presets: LLM_PRESETS, defaults: LLM_DEFAULTS }
 }
 
 function platformOf(value: unknown, what = '平台'): Platform {
@@ -141,6 +157,21 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   const method = req.method ?? 'GET'
 
   if (method === 'GET' && (path === '/' || path === '/index.html')) return sendHtml(res, PAGE)
+  if (method === 'GET' && path === '/api/llm/config') {
+    return send(res, 200, llmConfigView(loadLlmConfig()))
+  }
+  if (method === 'POST' && path === '/api/llm/config') {
+    requireJson(req)
+    return send(res, 200, llmConfigView(saveLlmConfig(await readBody(req))))
+  }
+  if (method === 'POST' && path === '/api/llm/test') {
+    requireJson(req)
+    const body = await readBody(req)
+    const provider = body.provider === undefined ? resolveLlmConfig() : llmProbeProvider(body.provider)
+    if (!provider) throw new Failure('未配置可用的大模型；请选择 Provider 或检查环境变量')
+    const result = await probeLlm(provider)
+    return send(res, result.ok ? 200 : 502, result.ok ? result : { ok: false, error: result.message })
+  }
   if (method === 'GET' && path === '/api/directions') {
     return send(res, 200, { ok: true, directions: DIRECTIONS.map(([from, to]) => ({ from, to, label: `${platformLabel(from)} → ${platformLabel(to)}` })) })
   }
@@ -284,7 +315,11 @@ export async function startServer(port = 8730): Promise<string> {
   })
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
-    server.listen(port, '127.0.0.1', () => resolve())
+    server.listen(port, '127.0.0.1', () => {
+      const address = server.address()
+      if (address && typeof address !== 'string') port = address.port
+      resolve()
+    })
   })
   return `http://127.0.0.1:${port}/`
 }
@@ -314,6 +349,12 @@ const PAGE = `<!doctype html>
   pre { background: #8881; padding: 10px; border-radius: 8px; overflow: auto; font-size: 13px; }
   img.qr { width: 240px; height: 240px; image-rendering: pixelated; border: 1px solid #8884; border-radius: 8px; background: #fff; }
   .state { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  #llmControls { border: 0; padding: 0; margin: 0; min-width: 0; }
+  #llmControls .row, #llmFeedback { margin-top: 12px; }
+  #llmFields:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px 12px; margin-top: 12px; }
+  #llmFields label { display: grid; gap: 4px; min-width: 0; }
+  #llmFields input, #llmFields select, #llmControls select { min-width: 0; max-width: 100%; }
+  #llmConfig small { display: block; }
 </style>
 </head>
 <body>
@@ -355,6 +396,40 @@ const PAGE = `<!doctype html>
   <table id="sodaTable" hidden><thead><tr><th>歌单 ID</th><th>名称</th><th>曲目数</th><th>判定</th><th>操作</th></tr></thead><tbody></tbody></table>
 </section>
 
+<section id="llmConfig" aria-labelledby="llmHeading">
+  <h2 id="llmHeading">大模型选曲配置</h2>
+  <p>仅在确定性规则无法区分候选时，把曲目信息和候选列表发给生效的 Provider。</p>
+  <p>已启用的本地 Provider 优先。未启用或未选生效项时，使用完整的环境变量配置；两者都不可用时，存疑曲目不会写入。</p>
+  <form id="llmForm" autocomplete="off">
+    <fieldset id="llmControls" disabled>
+      <div class="row">
+        <label><input type="checkbox" id="llmEnabled"> 启用大模型选曲</label>
+        <label>生效 Provider <select id="llmActive"></select></label>
+      </div>
+      <div class="row">
+        <label>编辑 Provider <select id="llmEditing"></select></label>
+        <button type="button" id="llmAdd">新增 Provider</button>
+        <button type="button" id="llmDelete">删除所选</button>
+      </div>
+      <div id="llmFields" hidden>
+        <label>快捷预设 <select id="llmPreset"></select></label>
+        <label>名称 <input id="llmName" maxlength="100"></label>
+        <label>Base URL <input id="llmBase" type="url" maxlength="2048" placeholder="https://api.example.com/v1"></label>
+        <label>Model ID <input id="llmModel" maxlength="200"></label>
+        <label>API Key <input id="llmKey" type="password" autocomplete="new-password" maxlength="2048" aria-describedby="llmKeyHint"><small id="llmKeyHint"></small></label>
+        <label>请求超时（ms） <input id="llmTimeout" type="number" min="1" max="120000"></label>
+        <label>重试次数 <input id="llmRetries" type="number" min="0" max="5"></label>
+      </div>
+      <div class="row">
+        <button type="submit" id="llmSave">保存配置</button>
+        <button type="button" id="llmTest">测试连通性</button>
+        <small>测试所选 Provider，不保存配置。远程服务建议使用 HTTPS。</small>
+      </div>
+    </fieldset>
+  </form>
+  <div id="llmFeedback" role="status" aria-live="polite">读取配置中…</div>
+</section>
+
 <section>
   <h2>六向只读差异预览</h2>
   <div class="row">
@@ -389,6 +464,118 @@ async function api(path, options = {}) {
   if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
 }
+
+let llmConfig;
+let llmDefaults;
+let llmPresets;
+let editingId = '';
+const llmInputs = { llmName: 'name', llmBase: 'baseUrl', llmModel: 'model', llmKey: 'apiKey', llmTimeout: 'timeoutMs', llmRetries: 'maxRetries' };
+
+function llmOptions(id, rows, placeholder, selected) {
+  const select = $(id);
+  select.replaceChildren(new Option(placeholder, ''));
+  for (const row of rows) select.add(new Option(row.name || '未命名 Provider', row.id));
+  select.value = selected || '';
+}
+
+function editingProvider() {
+  return llmConfig.providers.find(p => p.id === editingId);
+}
+
+function renderLlm() {
+  const provider = editingProvider();
+  $('llmEnabled').checked = llmConfig.enabled;
+  llmOptions('llmActive', llmConfig.providers, '未选择', llmConfig.activeId);
+  llmOptions('llmEditing', llmConfig.providers, '未选择', editingId);
+  llmOptions('llmPreset', llmPresets, '选择后填充', '');
+  $('llmFields').hidden = !provider;
+  $('llmDelete').disabled = $('llmTest').disabled = !provider;
+  $('llmAdd').disabled = llmConfig.providers.length >= 20;
+  for (const [id, key] of Object.entries(llmInputs)) {
+    $(id).disabled = !provider;
+    $(id).value = provider?.[key] ?? '';
+  }
+  $('llmKeyHint').textContent = provider?.keyMask
+    ? '已保存 ' + provider.keyMask + '；留空保留。更换服务前请确认该密钥适用。'
+    : '未保存密钥；本地服务不要求鉴权时可留空。';
+}
+
+function applyLlmView(data) {
+  llmConfig = data.config;
+  llmConfig.providers = data.config.providers.map(p => ({ ...p, keyMask: p.apiKey, apiKey: '' }));
+  llmDefaults = data.defaults;
+  llmPresets = data.presets;
+  if (!editingProvider()) editingId = llmConfig.activeId || llmConfig.providers[0]?.id || '';
+  renderLlm();
+}
+
+function llmMessage(text, state) {
+  $('llmFeedback').textContent = text;
+  $('llmFeedback').className = state || '';
+}
+
+async function loadLlm() {
+  try {
+    applyLlmView(await api('/api/llm/config'));
+    llmMessage('');
+    $('llmControls').disabled = false;
+  } catch (error) { llmMessage(error.message, 'bad'); }
+}
+
+function providerPayload({ keyMask, hasKey, ...provider }) { return provider; }
+
+async function submitLlm(test) {
+  $('llmControls').disabled = true;
+  llmMessage(test ? '正在连接所选模型…' : '正在保存…');
+  try {
+    const body = test ? { provider: providerPayload(editingProvider()) }
+      : { ...llmConfig, providers: llmConfig.providers.map(providerPayload) };
+    const data = await api('/api/llm/' + (test ? 'test' : 'config'), { method: 'POST', body: JSON.stringify(body) });
+    if (!test) applyLlmView(data);
+    llmMessage(test ? data.message : '已保存。下一次预览或同步使用最新配置。', 'ok');
+  } catch (error) { llmMessage(error.message, 'bad'); }
+  finally { $('llmControls').disabled = false; }
+}
+
+for (const [id, key] of Object.entries(llmInputs)) {
+  $(id).oninput = () => {
+    const input = $(id);
+    editingProvider()[key] = input.type === 'number' ? input.valueAsNumber : input.value;
+    if (key === 'name') llmOptions('llmActive', llmConfig.providers, '未选择', llmConfig.activeId);
+    if (key === 'name') llmOptions('llmEditing', llmConfig.providers, '未选择', editingId);
+  };
+}
+$('llmEnabled').onchange = () => { llmConfig.enabled = $('llmEnabled').checked; };
+$('llmActive').onchange = () => { llmConfig.activeId = $('llmActive').value || null; };
+$('llmEditing').onchange = () => { editingId = $('llmEditing').value; renderLlm(); };
+$('llmPreset').onchange = () => {
+  const preset = llmPresets.find(p => p.id === $('llmPreset').value);
+  if (preset) {
+    Object.assign(editingProvider(), { name: preset.name, baseUrl: preset.baseUrl, model: preset.model });
+    renderLlm();
+  }
+};
+$('llmAdd').onclick = () => {
+  editingId = crypto.randomUUID();
+  llmConfig.providers.push({ id: editingId, name: '新 Provider', protocol: 'openai-compatible', baseUrl: '', apiKey: '', model: '', ...llmDefaults });
+  if (llmConfig.providers.length === 1) llmConfig.activeId = editingId;
+  renderLlm();
+  $('llmPreset').focus();
+  llmMessage('新增项尚未保存。');
+};
+$('llmDelete').onclick = () => {
+  const removingActive = llmConfig.activeId === editingId;
+  llmConfig.providers = llmConfig.providers.filter(p => p.id !== editingId);
+  if (removingActive) {
+    llmConfig.activeId = null;
+    llmConfig.enabled = false;
+  }
+  editingId = llmConfig.providers[0]?.id || '';
+  renderLlm();
+  llmMessage(removingActive ? '已移除生效项并关闭启用开关，保存后生效。' : '已移除所选项，保存后生效。');
+};
+$('llmForm').onsubmit = (event) => { event.preventDefault(); void submitLlm(false); };
+$('llmTest').onclick = () => { if ($('llmBase').reportValidity()) void submitLlm(true); };
 
 function fillSelects() {
   for (const id of ['from', 'to']) {
@@ -613,6 +800,7 @@ async function refreshWatchState() {
 fillSelects();
 refreshStatus(false);
 refreshWatchState();
+loadLlm();
 $('refresh').onclick = () => refreshStatus(true);
 $('watchRefresh').onclick = refreshWatchState;
 for (const btn of document.querySelectorAll('[data-login]')) btn.onclick = () => startLogin(btn.dataset.login);
@@ -625,3 +813,6 @@ $('sync').onclick = runSync;
 </body>
 </html>
 `
+
+// The console contains a password field: injected HTML must not be able to execute scripts.
+const PAGE_SCRIPT_HASH = createHash('sha256').update(PAGE.slice(PAGE.indexOf('<script>') + 8, PAGE.indexOf('</script>'))).digest('base64')

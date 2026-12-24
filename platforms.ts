@@ -354,11 +354,14 @@ export function sodaPassportParams(session: SodaPassportSession, bizTraceId: str
 export const SODA_PASSPORT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.2.1 Chrome/136.0.7103.59 Electron/36.4.0 Safari/537.36'
 
-/** 汽水登录态 Cookie 的判定字段：缺一个都不算登录成功。 */
+/** 汽水登录态至少需要一个名称精确匹配、值非空的会话 Cookie。 */
 export const SODA_SESSION_KEYS = ['sessionid', 'sessionid_ss', 'sid_guard', 'sid_tt'] as const
 
 export function hasSodaSession(cookie: string): boolean {
-  return SODA_SESSION_KEYS.some((key) => cookie.includes(`${key}=`))
+  return cookie.split(';').some((pair) => {
+    const [name, ...value] = pair.split('=')
+    return SODA_SESSION_KEYS.some((key) => key === name?.trim()) && value.join('=').trim().length > 0
+  })
 }
 
 export { AuthFailure }

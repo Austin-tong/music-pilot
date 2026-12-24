@@ -59,6 +59,8 @@
 
 回归覆盖：`selftest.ts` 由 34 个场景扩到 **40 个场景**（新增 `watch-outage-recovery`、`watch-dry-run-no-pollution`、`watch-search-auth-isolation`、`watch-write-auth-isolation`、`keepalive-account-mismatch`、`web-sync-updates-library`；仿真器新增 `unavailablePaths`（503）与 `neteaseAccountAfterRefresh`（刷到别人账号）故障注入），**40/40 通过、1121 项断言**。
 
+并发与状态收口一轮再新增 6 个场景：`keepalive-concurrent-login-cas`、`watch-dry-run-readonly`、`watch-target-account-switch`、`watch-rejected-no-pending-block`、`library-concurrent-merge`、`auth-platform-attribution`（仿真器新增 `onRequest` 请求钩子）；与 `main` 合并后共 **48/48 通过、1345 项断言**。
+
 ---
 
 ## 1. 一条命令启动
@@ -78,7 +80,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 - Node.js **≥ 22.18**（原生 TypeScript 类型擦除；已在 v24.24.0 验证）。
 - **零运行时依赖**。`node_modules/` 只用于类型检查（`npm ci` 可重建，缺失时 `verify.sh` 会跳过类型检查）。
 
-## 3. 单模型配置说明
+## 3. 本地状态与环境变量
 
 本版本只有**一套本地状态模型**，全部落在状态目录 `MUSICPILOT_STATE`（默认 `<本目录>/state`；目录 `0700`、文件 `0600`）：
 
@@ -88,6 +90,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `selections/soda.json` | 汽水「我喜欢」来源的人工确认结果与身份指纹 | 账号 |
 | `ledgers/<scope>.json` | 写入账本：`pending` / `confirmed` / `suppressed`、目标凭据、`attempts`、结局 `lastOutcome` | 源平台+源账号+目标平台+目标账号+选单 |
 | `locks/<scope>.lock` | 同一作用域同步互斥锁（`O_EXCL` 原子创建，进程内队列 + 文件锁） | 同账本作用域 |
+| `llm.json` | 已保存的大模型 Provider、API Key、启用状态和当前生效项 | CLI 与本地控制台共享 |
 
 `scope = sha256(JSON.stringify([源平台, 源账号, 源选单, 目标平台, 目标账号, 'system']))` 前 32 位（`store.ts:scopeOf`）。
 账号、平台或源选单任何一项变化都会换作用域，因此切换账号后缓存、账本、pending 记录天然不跨账号复用（不变量 I5）。
@@ -108,7 +111,7 @@ node cli.ts serve --port 8730 # 本地网页：http://127.0.0.1:8730/
 | `MUSICPILOT_SODA_PASSPORT_BRIDGE` | 空 | 汽水扫码改走本地桥（官方安全组件页面代发请求） |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA`、`MUSICPILOT_SODA_DURATION_UNIT` | 见 `platforms.ts` | 汽水 UA 与时长单位 |
 | `MUSICPILOT_SELFTEST_REPORT` | `<目录>/selftest-report.json` | 自测报告输出路径 |
-| `MUSICPILOT_LLM_BASE_URL` | 空 | LLM 选曲接口（OpenAI-compatible Chat Completions，如 `https://api.openai.com/v1`）；未配置则多候选一律 `uncertain` 零写入 |
+| `MUSICPILOT_LLM_BASE_URL` | 空 | 环境变量连接组的 Base URL（OpenAI-compatible Chat Completions，如 `https://api.openai.com/v1`） |
 | `MUSICPILOT_LLM_API_KEY` | 空 | LLM 接口密钥 |
 | `MUSICPILOT_LLM_MODEL` | 空 | LLM 模型名 |
 | `MUSICPILOT_LLM_TIMEOUT_MS` | `20000` | 单次 LLM 请求超时 |
@@ -131,12 +134,11 @@ node cli.ts login qq         # QQ 音乐
 
 ### 4.1 汽水音乐（直连，无需本地桥）
 
-- 取码：`GET /passport/web/get_qrcode/`（`next`、`need_logo=false`、`need_short_url=false`、`is_new_login=1`）→ `data.token`。
-- 二维码内容由本项目本地渲染：`https://bff-pc.qishui.com/light/invoke/scan_login?token=…&os=Windows&computer_name=musicpilot`。
-- 轮询：`POST /passport/web/check_qrconnect/`（表单 + `x-ss-stub`）。**判定登录成功的唯一标准是拿到会话 Cookie**，不是状态字段。
+- 取码：`GET /passport/web/get_qrcode/` 取得轮询 token，优先展示服务端返回的 `data.qrcode` PNG，否则按原样渲染官方 `data.qrcode_index_url`；不自行拼接扫码地址。
+- 轮询：`POST /passport/web/check_qrconnect/`。**仅当本轮请求成功、上游明确确认且取得有效会话 Cookie 时才算登录成功**。如上游要求确认跳转，直连模式逐跳校验官方 HTTPS 域名，不跨源转发汽水 Cookie；本地桥模式不在桥外重放跳转。确认后仍缺 Cookie 会明确报错，不再提示「等待扫码」。
 - `error_code=7`：上游限流，按 `waiting` 处理并冷却 60 秒，**绝不当作失败**。
 - `error_code=2046`：需要二次验证。**本版本未实现验证窗口**（如实说明）；可改用 `MUSICPILOT_SODA_PASSPORT_BRIDGE` 走本地桥签名页，或稍后重试。
-- 其他非零 `error_code`（且描述不是「访问太频繁/操作频繁」）→ `failed` 并给出描述。
+- 其他非零 `error_code` → `failed`，仅显示错误码与安全摘要，不回显上游原始描述。
 
 ### 4.2 网易云音乐（依赖本地 api-enhanced 桥）
 
@@ -225,6 +227,12 @@ node cli.ts sync <源> <目标> --yes --only 123 --only 456   # 也可重复传�
 
 目标平台搜出多个同名/相近候选时，不再一律标 `uncertain` 跳过，而是把源曲目信息（歌名、艺人、专辑、时长、版本特征）与候选列表交给单模型 LLM 判断哪一版最匹配；规则对齐 NAS 部署版：**优先原专辑正式版，避开非对应的 Live / Remix / Instrumental / 翻唱 / 伴奏 / 合集**。
 
+在本地控制台的「大模型选曲配置」卡片新增 Provider，可选用自定义、MiniMax 中国站、LM Studio 本地或 OpenAI 预设。填写 Base URL、服务提供的 Model ID 和 API Key（本地服务不要求鉴权时留空），选择生效 Provider、开启选曲并保存。「测试连通性」仅发一条合成消息，可先测试再保存；测试通过不代表模型能正确选曲。
+
+保存后，使用同一状态目录的 CLI 和控制台在下一次预览或同步读取新配置，无需重启。密钥保存在本机 `llm.json`（POSIX 权限 `0600`），页面/API 只显示掩码；留空保留旧密钥。如需移除旧密钥，可删除该 Provider 后新建。远程服务建议使用 HTTPS；启用后，存疑曲目的元数据会发送给所选 Provider。
+
+已启用且选有有效 Provider 的本地配置优先，完整或部分环境变量都不会覆盖它。只有本地配置不存在、未启用或没有有效生效项时，才回退到下面三项均已填写的环境变量配置。超时和重试次数随各自来源生效，不混用；两者都不可用时，存疑曲目不写入。
+
 ```bash
 export MUSICPILOT_LLM_BASE_URL='https://api.openai.com/v1'   # OpenAI-compatible Chat Completions
 export MUSICPILOT_LLM_API_KEY='sk-...'
@@ -265,11 +273,11 @@ node cli.ts library [--json]                        # 查看本地统一喜欢�
 ## 8. 离线回环自测
 
 ```bash
-bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向入口自检
+bash verify.sh          # 语法闸门 + 类型检查 + 离线回环自测 + 六向入口自检
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**40/40 场景通过，共 1121 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**48/48 场景通过，共 1345 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -311,6 +319,12 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 | **只有 `/like` 401 的精准隔离** | 同上，且被拒的写入**只发出 1 次**、不重发；其余方向照常完成 |
 | **保活账号不匹配** | 刷新后的新 Cookie 先在内存验号；账号不匹配时**原 Cookie 不变、`lastRefreshedAt` 不推进**，只标过期；其余平台不被连坐 |
 | **网页手动 sync 更新 `state/library.json`** | `POST /api/sync` 成功后原子落盘（0600），平台映射为 `synced` 且带目标曲目 ID，响应带库摘要，CLI `library` 看到同一份库；重复触发不重复记账 |
+| **保活刷新期间并发新登录（会话 CAS）** | 阻塞验号期间会话文件被换成新账号：落盘前在文件锁内重读比对，放弃旧刷新写入——新会话的 Cookie / 账号不被覆盖、`lastRefreshedAt` 不推进、不误标过期 |
+| **`watch --dry-run` 严格 100% 只读** | 不调 `/login/refresh`、不改写任何会话文件、遇到 401 也不落盘 `expired`（只在预览里提示）；随后正式执行才刷新并落盘过期标记 |
+| **换目标账号必须补齐** | `state/library.json` 按（平台 + 账号）维度判断覆盖：换到空账号后自动视为未覆盖，搜索与写入都真的发生，库记录更新为新账号 |
+| **`/like` 401 明确拒写不阻塞重登** | 记 `rejected` 且库里不在目标端留 `pending`；重登后先回读再用同一凭据补写 1 首 |
+| **并发同步合并 `state/library.json`** | 文件锁内重读合并（read-modify-write）+ 0600 原子 rename：两个并发方向各自写入的映射都保留，零丢失、零临时文件残留 |
+| **写前 / 写后验号 401 保留平台归属** | 错误携带平台标识，Watch 精准标记该平台 `expired` 且不连坐；账本语义不变（写前 `rejected` 零写入、写后 `unknown` 不重发） |
 
 ## 9. 校验、CI 与发版
 
@@ -319,11 +333,11 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 48 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（40 场景 / 1121 断言 + 六向预览）。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（48 场景 / 1345 断言 + 六向预览）。
   - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。
@@ -343,7 +357,8 @@ bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向
 | `adapters.ts` | 三平台适配器：账号、收藏快照、搜索、写入、是否已收藏 |
 | `soda-select.ts` | 汽水「我喜欢」来源判定、疑似判据、人工确认与指纹 |
 | `ledger.ts` | 写入账本状态机（`pending`/`confirmed`/`checking`/`suppressed`） |
-| `matcher.ts` | LLM 候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
+| `llm-config.ts` | 大模型多 Provider 配置持久化、脱敏及环境变量优先级 |
+| `matcher.ts` | LLM 连通性探针及候选分析与选曲（OpenAI-compatible Chat Completions；只能从真实候选中选一个，未配置 / 失败 / 非法 ID 一律降级 `uncertain` 零写入） |
 | `engine.ts` | 计划生成（只读）与单向增量同步 |
 | `watch.ts` | 后台常驻多平台监听：巡检、增量同步编排、单平台隔离、优雅退出 |
 | `library.ts` | 统一本地用户喜欢库 `state/library.json`（原子落盘、跨平台映射、统计） |
@@ -351,5 +366,5 @@ bash verify.sh          # 语法闸门 + 类型检查 + 40 场景自测 + 六向
 | `server.ts` | 本地网页与只读/确认接口（仅 `127.0.0.1`） |
 | `cli.ts` | 命令行入口 |
 | `emulators.ts` | 离线自测用的三平台仿真器与故障注入 |
-| `selftest.ts` | 40 场景离线回环自测 |
+| `selftest.ts` | 离线回环自测 |
 | `verify.sh` | 一键自测脚本 |
