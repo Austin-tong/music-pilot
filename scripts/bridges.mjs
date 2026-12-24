@@ -171,15 +171,17 @@ function processStat(pid) {
 }
 
 function owned(service, record) {
-  if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 1 || !/^[a-f0-9-]{36}$/.test(record.nonce)) return false
+  if (!record || record.port !== service.port || !Number.isSafeInteger(record.pid) ||
+      record.pid <= 1 || !/^[a-f0-9-]{36}$/.test(record.nonce)) return false
   const root = `/proc/${record.pid}`
   try {
     const stat = processStat(record.pid)
+    const env = readFileSync(`${root}/environ`, 'utf8').split('\0')
     return stat.state !== 'Z' && stat.started === record.started && record.boot === bootId() &&
       statSync(root).uid === process.getuid?.() && readlinkSync(`${root}/exe`) === realpathSync(process.execPath) &&
       readlinkSync(`${root}/cwd`) === realpathSync(service.cwd) &&
       readFileSync(`${root}/cmdline`, 'utf8') === `${process.execPath}\0${service.entry}\0` &&
-      readFileSync(`${root}/environ`, 'utf8').split('\0').includes(`${nonceKey}=${record.nonce}`)
+      env.includes(`${nonceKey}=${record.nonce}`) && env.includes(`PORT=${service.port}`) && env.includes(`HOST=${host}`)
   } catch { return false }
 }
 
@@ -254,7 +256,7 @@ async function ensureService(service, signal) {
     try {
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
       launched = true
-      record = { pid: child.pid, nonce, started: processStat(child.pid).started, boot }
+      record = { pid: child.pid, port: service.port, nonce, started: processStat(child.pid).started, boot }
       writeRecord(service, record)
       const deadline = Date.now() + service.timeout
       do {

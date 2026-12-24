@@ -31,6 +31,7 @@ const fakeConsole = `
     process.env.MUSICPILOT_QQ_BASE, process.env.MUSICPILOT_TRUST_BRIDGE]))
   if (!process.env.TEST_CONSOLE_ONCE) setInterval(() => {}, 60000)
 `
+const consoleTermMarker = 'test console received SIGTERM'
 
 function put(path, contents) {
   mkdirSync(dirname(path), { recursive: true })
@@ -145,6 +146,28 @@ test('npm start -- --no-bridges builds if necessary without managing bridges', {
   assert.equal(existsSync(fx.managed), false)
 })
 
+test('SIGTERM to the npm run serve PID reaches the console without bridge management', { timeout: 12000 }, async () => {
+  const fx = await fixture('serve')
+  put(join(fx.dir, 'dist/cli.js'), `${fakeConsole}
+    process.on('SIGTERM', () => { console.log(${JSON.stringify(consoleTermMarker)}); process.exit(0) })
+    console.log('console-pid ' + process.pid)
+  `)
+  const proc = launch('npm', ['run', 'serve'], fx.env, fx.dir)
+  const pid = Number(await until(() => proc.output.match(/console-pid (\d+)/)?.[1], 'serve did not start'))
+  try {
+    process.kill(proc.child.pid, 'SIGTERM')
+    await until(() => proc.output.includes(consoleTermMarker), 'console did not receive SIGTERM from npm')
+    assert.equal((await proc.done).code, 0)
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+    assert.equal(existsSync(fx.managed), false)
+  } finally {
+    // Reap the known fixture child even when the regression leaves it running.
+    if (!proc.output.includes(consoleTermMarker)) {
+      try { process.kill(pid, 'SIGTERM') } catch (error) { if (error.code !== 'ESRCH') throw error }
+    }
+  }
+})
+
 test('reuse external bridge, start installed QQ, and stop only this run’s bridge on SIGTERM', { timeout: 15000 }, async () => {
   const fx = await fixture('mixed')
   const [netease, qq] = fx.services
@@ -197,6 +220,33 @@ test('standalone start persists; stop rejects a stale PID for an identical exter
   assert.equal(await probe(netease), external.child.pid)
   external.child.kill('SIGTERM')
   await external.done
+})
+
+test('a PID file copied to another port cannot stop the original managed bridge', { timeout: 15000 }, async () => {
+  const fx = await fixture('cross-port')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager(fx, 'start').done
+  assert.equal(started.code, 0, started.output)
+  const record = JSON.parse(readFileSync(netease.pidFile, 'utf8'))
+  assert.equal(record.port, netease.port)
+  assert.equal(await probe(netease), record.pid)
+  let port
+  do { port = await freePort() } while (port === netease.port || port === qq.port)
+  const env = { ...fx.env, MUSICPILOT_NETEASE_PORT: String(port), MUSICPILOT_QQ_PORT: String(netease.port) }
+  const [other] = bridgeConfig(env).services
+  assert.equal(other.cwd, netease.cwd)
+  for (const copied of [record, { ...record, port }]) {
+    put(other.pidFile, JSON.stringify(copied))
+    const stopped = await manager({ ...fx, env }, 'stop').done
+    assert.equal(stopped.code, 0, stopped.output)
+    assert.match(stopped.output, /netease PID 记录已失效；未发送信号/)
+    assert.equal(await probe(netease), record.pid)
+    assert.equal(existsSync(netease.pidFile), true)
+  }
+  assert.equal((await manager(fx, 'stop').done).code, 0)
+  assert.equal(await probe(netease), undefined)
 })
 
 test('a readiness timeout rolls back both the failed bridge and the earlier successful launch', { timeout: 15000 }, async () => {
