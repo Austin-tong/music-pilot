@@ -30,13 +30,10 @@ async function main(flags) {
   try {
     if (!existsSync(cli)) await runChild('npm', ['run', 'build'], { cwd: repo, signal })
     if (!existsSync(cli)) throw new Error(`编译未生成 ${cli}`)
-    let env = process.env
-    if (!noBridges) {
-      const config = bridgeConfig()
-      started = await ensureBridges(config, { autoSetup, signal })
-      env = { ...env, MUSICPILOT_NETEASE_BASE: config.services[0].base,
-        MUSICPILOT_QQ_BASE: config.services[1].base, MUSICPILOT_TRUST_BRIDGE: 'enforce' }
-    }
+    const config = bridgeConfig()
+    if (!noBridges) started = await ensureBridges(config, { autoSetup, signal })
+    const env = { ...process.env, MUSICPILOT_NETEASE_BASE: config.services[0].base,
+      MUSICPILOT_QQ_BASE: config.services[1].base, MUSICPILOT_TRUST_BRIDGE: 'enforce' }
     process.exitCode = await serve(cli, env, signal)
   } catch (error) {
     if (!signal.aborted) throw error

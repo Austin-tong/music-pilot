@@ -130,7 +130,7 @@ test('missing bridges fail closed before console, with explicit setup instructio
   assert.equal(existsSync(fx.managed), false)
 })
 
-test('npm start -- --no-bridges builds if necessary and preserves the external configuration', { timeout: 12000 }, async () => {
+test('npm start -- --no-bridges builds if necessary without managing bridges', { timeout: 12000 }, async () => {
   const fx = await fixture('no-bridges')
   rmSync(join(fx.dir, 'dist/cli.js'))
   const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'))
@@ -140,7 +140,8 @@ test('npm start -- --no-bridges builds if necessary and preserves the external c
   const result = await launch('npm', ['start', '--', '--no-bridges'], { ...fx.env, TEST_CONSOLE_ONCE: '1' }, fx.dir).done
   assert.equal(result.code, 0, result.output)
   assert.match(result.output, /fixture-build\.cjs/)
-  assert.match(result.output, /console-env \["http:\/\/external.invalid\/netease","http:\/\/external.invalid\/qq","warn"\]/)
+  const [netease, qq] = fx.services
+  assert.deepEqual(JSON.parse(result.output.match(/console-env (\[[^\n]+\])/)[1]), [netease.base, qq.base, 'enforce'])
   assert.equal(existsSync(fx.managed), false)
 })
 

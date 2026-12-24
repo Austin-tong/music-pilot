@@ -25,7 +25,7 @@ npm install && npm run build && npm run setup:bridges && npm start
 
 - `npm run bridges:start`：独立启动桥，保留运行，供后续命令行、`watch` 或控制台复用。
 - `npm run bridges:status` / `npm run bridges:stop`：检查状态 / 只停止本目录、所配端口的托管进程。启动失败时查看 `managed-v1/run/<平台>-<端口>/bridge.log`。
-- `npm run serve`：只跑已编译的控制台，不探测、安装或启停桥。`npm start -- --no-bridges` 同样跳过桥管理，但缺产物时仍会构建。自行配置 `MUSICPILOT_*_BASE`。CLI、`watch` 和 `doctor` 也不启停桥；若 QQ 桥监听 `3300`，单独运行这些命令时请设置 `MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`。
+- `npm run serve`：只跑已编译的控制台，不探测、安装或启停桥。用它时可自行配置 `MUSICPILOT_*_BASE`。`npm start -- --no-bridges` 只跳过桥管理，仍会在缺产物时构建，并按下表注入回环地址和 `enforce`。CLI、`watch` 和 `doctor` 也不启停桥；若 QQ 桥监听 `3300`，单独运行这些命令时请设置 `MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`。
 - `npm start` 固定用 `MUSICPILOT_TRUST_BRIDGE=enforce`；探活成功只说明端口回应，不代表可信。发送凭证前仍须通过桥归属校验。
 
 ### 2. 命令行单次同步
@@ -77,7 +77,7 @@ formal/               TLA+ 模型与 TLC 配置
 | 变量 | 默认值 / 用途 |
 | --- | --- |
 | `MUSICPILOT_STATE` | `<仓库>/state`，覆盖本地状态路径 |
-| `MUSICPILOT_NETEASE_BASE`、`MUSICPILOT_QQ_BASE` | 纯控制台/CLI 各默认 `http://127.0.0.1:3000`；`npm start` 托管模式注入各自的端口（默认网易云 `3000`、QQ `3300`） |
+| `MUSICPILOT_NETEASE_BASE`、`MUSICPILOT_QQ_BASE` | 纯控制台/CLI 各默认 `http://127.0.0.1:3000`；`npm start` 注入各自的端口（默认网易云 `3000`、QQ `3300`） |
 | `MUSICPILOT_BRIDGES_DIR` | `$XDG_DATA_HOME/music-pilot-bridges`，回退 `~/.local/share/music-pilot-bridges` |
 | `MUSICPILOT_NETEASE_PORT`、`MUSICPILOT_QQ_PORT` | 托管桥的回环端口，默认 `3000` / `3300`；启动、停止和状态查询须使用相同端口 |
 | `MUSICPILOT_BRIDGE_TIMEOUT_MS` | 每个托管桥就绪等待时间，默认 `60000` 毫秒 |
