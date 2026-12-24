@@ -367,6 +367,62 @@ function sodaLoginUrl(value: string, base?: URL): URL | null {
   }
 }
 
+type SodaSetCookie = { name: string; value: string; domain: string | null; expired: boolean }
+
+/**
+ * 按 RFC 6265 解析一条 Set-Cookie：
+ * - 属性名与等号两侧允许空白（`Domain = other.invalid` 必须被识别，不能漏识别而退化成 host-only）；
+ * - 同名属性后出现者覆盖先出现者：多个 Domain 取最后一个，空值按 RFC 忽略该属性；
+ * - Max-Age 优先于 Expires；`Max-Age<=0`（含负数）或 Expires 早于当前时间都是撤销；
+ *   非数字的 Max-Age、解析失败的 Expires 按 RFC 忽略该属性。
+ */
+function parseSodaSetCookie(raw: string): SodaSetCookie | null {
+  const [pair = '', ...attributes] = raw.split(';')
+  const index = pair.indexOf('=')
+  if (index <= 0) return null
+  const name = pair.slice(0, index).trim()
+  if (!name) return null
+  const value = pair.slice(index + 1).trim()
+  let domain: string | null = null
+  let maxAge: number | null = null
+  let expires: number | null = null
+  for (const attribute of attributes) {
+    const eq = attribute.indexOf('=')
+    const key = (eq < 0 ? attribute : attribute.slice(0, eq)).trim().toLowerCase()
+    const text = eq < 0 ? '' : attribute.slice(eq + 1).trim()
+    if (key === 'domain') {
+      if (text !== '') domain = text.toLowerCase().replace(/^\./, '')
+    } else if (key === 'max-age') {
+      if (/^-?\d+$/.test(text)) maxAge = Number(text)
+    } else if (key === 'expires') {
+      const parsed = Date.parse(text)
+      if (text !== '' && !Number.isNaN(parsed)) expires = parsed
+    }
+  }
+  const expired = maxAge !== null ? maxAge <= 0 : expires !== null && expires <= Date.now()
+  return { name, value, domain, expired }
+}
+
+/** RFC 6265 域匹配：host 等于 domain，或 host 以 "." + domain 结尾。 */
+function sodaDomainMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`)
+}
+
+/**
+ * 这条 Set-Cookie 能不能进 api.qishui.com 的扁平罐子（只看域名规则，与状态码无关）：
+ * - 带 Domain 时先按 RFC 6265 校验：Domain 必须域匹配下发它的那一跳，否则整条 Cookie 作废
+ *   （不得因为没识别出属性而退化成 host-only）；
+ * - 同源跳（api.qishui.com）：host-only、Domain=qishui.com、Domain=api.qishui.com 都有效；
+ * - 其它白名单跳：只有显式 Domain=qishui.com、且该跳自身就在 qishui.com 域下才有效
+ *   （bff-pc.qishui.com 可以，auth.zijieapi.com 不能替 qishui.com 下发 Cookie）；
+ *   跨源的 host-only Cookie 一律不进罐子。
+ */
+function sodaCookieAllowed(url: URL, sameOrigin: boolean, domain: string | null): boolean {
+  if (domain !== null && !sodaDomainMatches(url.hostname, domain)) return false
+  if (sameOrigin) return domain === null || domain === 'qishui.com' || domain === url.hostname
+  return domain === 'qishui.com' && url.hostname.endsWith('.qishui.com')
+}
+
 /** Follow each approved hop explicitly. The flat passport jar belongs to its original origin only. */
 async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Promise<{ cookie: string } | { reason: string }> {
   const origin = new URL(SODA_API).origin
@@ -386,25 +442,29 @@ async function finishSodaRedirect(rawUrl: string, jar: Map<string, string>): Pro
     } catch {
       return { reason: '确认跳转请求失败或超时' }
     }
-    if (!response.ok && !SODA_REDIRECT_STATUSES.has(response.status)) {
-      return { reason: `确认跳转返回 HTTP ${response.status}` }
+    // 先按域名规则收本跳的 Set-Cookie（跳转链与终点都算，终点 4xx/5xx 也算），再看状态码：
+    // 登录态常常只随跳转链或终点响应头下发，而终点本身没有网页（next 指向 api.qishui.com 根路径 → 404）。
+    for (const raw of response.headers.getSetCookie()) {
+      const parsed = parseSodaSetCookie(raw)
+      if (!parsed || !sodaCookieAllowed(url, sameOrigin, parsed.domain)) continue
+      // Max-Age<=0 或 Expires 已过期是撤销：必须把这个键从罐子里删掉，绝不能当有效会话。
+      if (parsed.expired) client.setCookie(parsed.name, '')
+      else client.setCookie(parsed.name, parsed.value)
     }
-    if (sameOrigin) {
-      for (const raw of response.headers.getSetCookie()) {
-        const [pair = '', ...attributes] = raw.split(';')
-        const domain = attributes.find((attr) => /^\s*domain=/i.test(attr))?.split('=')[1]?.trim().toLowerCase().replace(/^\./, '')
-        if (domain !== undefined && domain !== 'qishui.com' && domain !== url.hostname) continue
-        client.setCookieString(pair)
-      }
-    }
+    const cookie = client.cookieHeader()
     if (response.ok) {
-      const cookie = client.cookieHeader()
       if (!hasSodaSession(cookie)) return { reason: '确认跳转未返回有效会话 Cookie' }
       return { cookie }
     }
-    const location = response.headers.get('location')
-    if (!location) return { reason: '确认跳转缺少 Location' }
-    url = sodaLoginUrl(location, url)
+    if (SODA_REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location')
+      if (!location) return { reason: '确认跳转缺少 Location' }
+      url = sodaLoginUrl(location, url)
+      continue
+    }
+    // 终点既非 2xx 也非重定向（典型就是 404）：同源罐子里已经有有效会话就算登录成功，否则才判失败。
+    if (hasSodaSession(cookie)) return { cookie }
+    return { reason: `确认跳转返回 HTTP ${response.status}` }
   }
   return { reason: '确认跳转次数超限' }
 }

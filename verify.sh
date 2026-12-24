@@ -14,7 +14,12 @@
 #       保活先验号后落盘（账号不匹配不覆盖原 Cookie、不推进 lastRefreshedAt）、
 #       网页手动触发 sync 同样原子更新 state/library.json、
 #       汽水扫码设备身份持久化（严格格式校验 + 原子写严格 0600，跨二维码与跨重启复用）、自测状态目录隔离与隔离闸门、
-#       is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询。
+#       is_frontier 透传、error_code=7 冷却 5 秒后恢复轮询、
+#       汽水确认跳转终点 404/500：链上或终点响应头里的会话 Cookie 仍判登录成功，
+#       无会话 / 相似 Cookie 名 / 跨源 host-only / 非白名单跳转一律拒绝。
+#       汽水确认跳转 Set-Cookie 属性解析：Max-Age<=0 / 已过期 Expires 视为撤销并删键（Max-Age 优先于 Expires，
+#       非数字 Max-Age / 解析失败 Expires 按 RFC 忽略）、Domain 允许等号两侧空白且必须域匹配下发跳、
+#       多个 Domain 取最后一个、跨源 host-only 的撤销不删 api 罐子。
 set -euo pipefail
 
 cd "$(dirname "$0")"

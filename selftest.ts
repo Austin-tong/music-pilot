@@ -2185,7 +2185,7 @@ const sodaDeviceIdentity: Scenario = {
 
 const sodaQrProtocol: Scenario = {
   name: 'soda-qr-protocol',
-  title: '汽水二维码：保留服务端原码、受限确认跳转、无 Cookie 明确失败',
+  title: '汽水二维码：保留服务端原码、受限确认跳转、终点 404 不丢 sessionid、Set-Cookie 属性解析、无 Cookie 明确失败',
   async run(ctx) {
     const env = ['MUSICPILOT_SODA_BASE', 'MUSICPILOT_SODA_PASSPORT_BRIDGE'] as const
     const saved = env.map((key) => process.env[key])
@@ -2205,14 +2205,23 @@ const sodaQrProtocol: Scenario = {
       let checkCookie = ''
       const hops: string[] = []
       let unexpected = 0
+    // 终点 404 回归用的独立路由与可调状态（不与既有的 /finish → /done 断言互相干扰）。
+    const lateHops: string[] = []
+    let end404Location = '/end404'
+    let hop302Cookie: string | string[] = 'ticket=stub'
+    let end404Status = 404
+    let end404Cookies: string | string[] = ''
       globalThis.fetch = async (input, options) => {
         const url = new URL(String(input))
         const header = new Headers(options?.headers).get('cookie')
         if (url.origin === api && url.pathname === '/passport/web/get_qrcode/') {
+          ctx.eq(url.searchParams.get('next'), api, '取码 next 与 libresoda 口径一致（https://api.qishui.com）')
           return Response.json({ message: 'success', data: { token: 'offline-qr', ...qr } }, { headers: { 'Set-Cookie': 'csrf=stub' } })
         }
         if (url.origin === api && url.pathname === '/passport/web/check_qrconnect/') {
           ctx.eq(header, 'csrf=stub', '轮询复用取码 Cookie')
+          const form = new URLSearchParams(typeof options?.body === 'string' ? options.body : '')
+          ctx.eq(form.get('next'), api, '轮询 next 与 libresoda 口径一致（https://api.qishui.com）')
           return Response.json({ message: 'success', data: state }, { status: checkStatus, headers: checkCookie ? { 'Set-Cookie': checkCookie } : {} })
         }
         if (url.origin === api && url.pathname === '/finish') {
@@ -2229,6 +2238,20 @@ const sodaQrProtocol: Scenario = {
         if (url.origin === 'https://auth.zijieapi.com' && url.pathname === '/done') {
           ctx.eq(header, null, '字节跨源跳转不应收到汽水护照 Cookie')
           return new Response('ok', { headers: { 'Set-Cookie': 'sessionid=unrelated' } })
+        }
+        if (url.origin === api && url.pathname === '/finish404') {
+          ctx.eq(options?.redirect, 'manual', '确认跳转不能由 fetch 自动跟随')
+          lateHops.push(`${url.origin}${url.pathname}`)
+          const hopHeaders = new Headers({ Location: end404Location })
+          for (const raw of Array.isArray(hop302Cookie) ? hop302Cookie : [hop302Cookie]) hopHeaders.append('Set-Cookie', raw)
+          return new Response(null, { status: 302, headers: hopHeaders })
+        }
+        if (url.pathname === '/end404' && (url.origin === api || url.origin === 'https://bff-pc.qishui.com' || url.origin === 'https://auth.zijieapi.com')) {
+          if (url.origin !== api) ctx.eq(header, null, '跨源白名单跳转不应收到汽水护照 Cookie')
+          lateHops.push(`${url.origin}${url.pathname}`)
+          const endHeaders = new Headers()
+          for (const raw of Array.isArray(end404Cookies) ? end404Cookies : end404Cookies ? [end404Cookies] : []) endHeaders.append('Set-Cookie', raw)
+          return new Response('not found', { status: end404Status, headers: endHeaders })
         }
         unexpected += 1
         throw new Error('unexpected network request')
@@ -2299,6 +2322,148 @@ const sodaQrProtocol: Scenario = {
       ctx.eq(sanitized.status, 'failed', 'error_code=19 保持失败')
       ctx.check(sanitized.message.includes('error_code=19') && sanitized.message.includes('验证失败'), '失败消息应保留错误码和可读摘要')
       ctx.check(sanitized.message.length <= 160 && fixtures.every((value) => !sanitized.message.includes(value)), '失败消息必须限定长度且不含任何凭据样例')
+
+      // ── 回归：确认跳转终点 404（next 指向无页面的 api.qishui.com 根路径）不得丢 sessionid ──
+      checkCookie = ''
+      checkStatus = 200
+      state = { status: 'confirmed', redirect_url: `${api}/finish404?ticket=redact-me` }
+      end404Status = 404
+      end404Location = '/end404'
+      // 1) 302 链上已下发 sessionid，终点 404 → 仍算登录成功
+      hop302Cookie = 'sessionid=offline-session-404; Domain=.qishui.com; Secure'
+      end404Cookies = ''
+      lateHops.length = 0
+      const ok404 = await pollQr(await startQr('soda'))
+      ctx.eq(ok404.status, 'confirmed', '302 链已下发 sessionid 时，终点 404 仍应登录成功')
+      ctx.check(ok404.cookie?.includes('sessionid=offline-session-404') === true, '应返回 302 链上换到的会话 Cookie')
+      ctx.eq(lateHops.join(' → '), `${api}/finish404 → ${api}/end404`, '应跟随同源确认链直到 404 终点')
+      // 2) 终点 404 响应头里下发 sessionid → 同样成功
+      hop302Cookie = 'ticket=stub'
+      end404Cookies = 'sessionid=offline-session-end; Domain=.qishui.com; Secure'
+      const okEnd = await pollQr(await startQr('soda'))
+      ctx.eq(okEnd.status, 'confirmed', '终点 404 响应头里的 Set-Cookie 也必须被收集')
+      ctx.check(okEnd.cookie?.includes('sessionid=offline-session-end') === true, '应返回终点响应头里的会话 Cookie')
+      // 3) 终点 404 且全链无 sessionid → 仍安全拒绝
+      end404Cookies = ''
+      const noSession = await pollQr(await startQr('soda'))
+      ctx.eq(noSession.status, 'failed', '终点 404 且没有任何 sessionid 时必须拒绝')
+      ctx.check(noSession.message.includes('确认跳转返回 HTTP 404') === true, '拒绝原因应指明终点状态码')
+      ctx.check(noSession.message.includes('redact-me') === false, '拒绝原因不得泄露跳转票据')
+      // 4) 终点 404 只有相似 Cookie 名 → 不得误判
+      end404Cookies = 'not_sessionid=not-a-session'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '终点 404 的相似 Cookie 名不能被误判为登录')
+      // 5) 跨源白名单跳（bff-pc.qishui.com）显式 Domain=qishui.com → 进罐子并成功
+      end404Location = 'https://bff-pc.qishui.com/end404'
+      hop302Cookie = 'ticket=stub'
+      end404Cookies = 'sessionid=offline-session-bff; Domain=.qishui.com; Secure'
+      const okCross = await pollQr(await startQr('soda'))
+      ctx.eq(okCross.status, 'confirmed', '白名单跨源跳显式 Domain=qishui.com 的会话 Cookie 应被收集')
+      ctx.check(okCross.cookie?.includes('sessionid=offline-session-bff') === true, '应返回跨源跳换到的会话 Cookie')
+      // 6) 跨源 host-only Cookie → 不得进 api 罐子
+      end404Cookies = 'sessionid=unrelated-host-only'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', '跨源 host-only 的同名 Cookie 不得被当成汽水登录态')
+      // 7) auth.zijieapi.com 试图替 qishui.com 下发 Cookie → 不得进罐子
+      end404Location = 'https://auth.zijieapi.com/end404'
+      end404Cookies = 'sessionid=offline-session-forged; Domain=.qishui.com; Secure'
+      const forged = await pollQr(await startQr('soda'))
+      ctx.eq(forged.status, 'failed', '非 qishui.com 域不得替 qishui.com 下发会话 Cookie')
+      ctx.check(forged.cookie === undefined, '被拒绝时不得返回任何 Cookie')
+      // 8) 终点 500 同理：有 sessionid 成功、无 sessionid 拒绝
+      end404Location = '/end404'
+      end404Status = 500
+      hop302Cookie = 'sessionid=offline-session-500; Domain=.qishui.com; Secure'
+      end404Cookies = ''
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'confirmed', '终点 500 但罐子里已有有效会话时应视为登录成功')
+      hop302Cookie = 'ticket=stub'
+      const fail500 = await pollQr(await startQr('soda'))
+      ctx.eq(fail500.status, 'failed', '终点 500 且无有效会话时必须拒绝')
+      ctx.check(fail500.message.includes('确认跳转返回 HTTP 500') === true, '拒绝原因应指明终点状态码')
+      // 9) 非白名单后续跳转仍然拒绝（即使罐子里已有 sessionid）
+      end404Status = 404
+      hop302Cookie = 'sessionid=offline-session-404; Domain=.qishui.com; Secure'
+      end404Location = 'https://api.qishui.com.evil.invalid/end404'
+      const evil = await pollQr(await startQr('soda'))
+      ctx.eq(evil.status, 'failed', '后续非白名单跳转必须被拒绝，即使罐子里已有 sessionid')
+      ctx.check(evil.message.includes('白名单') === true, '拒绝原因应指明白名单')
+      ctx.eq(unexpected, 0, '新增回归也不得向白名单之外发送任何请求')
+
+      // ── 回归：Set-Cookie 属性解析（Max-Age / Expires 撤销，Domain 空白与多属性） ──
+      checkCookie = ''
+      checkStatus = 200
+      state = { status: 'confirmed', redirect_url: `${api}/finish404?ticket=redact-me` }
+      end404Status = 404
+      end404Location = '/end404'
+      // 1) 302 先下发有效 sessionid，后续跳用 Max-Age=0 撤销 → 不得再当有效会话
+      hop302Cookie = 'sessionid=offline-revoked; Domain=.qishui.com; Secure'
+      end404Cookies = 'sessionid=offline-revoked-value; Max-Age=0; Domain=.qishui.com'
+      const revoked = await pollQr(await startQr('soda'))
+      ctx.eq(revoked.status, 'failed', '后续跳用 Max-Age=0 撤销 sessionid 后不得再当有效会话')
+      ctx.check(revoked.cookie === undefined, '被撤销时不得返回任何 Cookie')
+      // 2) Max-Age 为负数同样视为撤销
+      end404Cookies = 'sessionid=offline-revoked-value; Max-Age=-1; Domain=.qishui.com'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', 'Max-Age 为负数同样视为撤销')
+      // 3) Expires 早于当前时间同样视为撤销
+      end404Cookies = 'sessionid=offline-revoked-value; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.qishui.com'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'failed', 'Expires 已过期同样视为撤销')
+      // 4) Max-Age>0 优先于已过期的 Expires → 不得误撤销
+      end404Cookies = 'sessionid=offline-kept; Max-Age=600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.qishui.com'
+      const kept = await pollQr(await startQr('soda'))
+      ctx.eq(kept.status, 'confirmed', 'Max-Age>0 优先于已过期 Expires，不得误撤销')
+      ctx.check(kept.cookie?.includes('sessionid=offline-kept') === true, '应保留 Max-Age 有效的会话 Cookie')
+      // 5) Expires 在未来 → 不得被当作撤销
+      end404Cookies = 'sessionid=offline-future; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Domain=.qishui.com'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'confirmed', 'Expires 在未来不得被当作撤销')
+      // 6) 非数字 Max-Age / 解析失败的 Expires 按 RFC 忽略该属性 → 不得当作撤销
+      end404Cookies = 'sessionid=offline-bad-maxage; Max-Age=abc; Domain=.qishui.com'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'confirmed', '非数字 Max-Age 按 RFC 忽略，不得当作撤销')
+      end404Cookies = 'sessionid=offline-bad-expires; Expires=not-a-date; Domain=.qishui.com'
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'confirmed', '解析失败的 Expires 按 RFC 忽略，不得当作撤销')
+      // 7) 撤销同样受域名规则约束：跨源 host-only 的撤销不得删掉 api 罐子里的会话
+      end404Location = 'https://bff-pc.qishui.com/end404'
+      end404Cookies = 'sessionid=offline-cross-revoke; Max-Age=0'
+      const crossRevoke = await pollQr(await startQr('soda'))
+      ctx.eq(crossRevoke.status, 'confirmed', '跨源 host-only 的撤销不得删掉 api 罐子里的会话')
+      ctx.check(crossRevoke.cookie?.includes('sessionid=offline-revoked') === true, '应保留同源跳下发的会话 Cookie')
+      // 8) 只撤销 sessionid、仍有其它有效会话键 → 仍算登录成功，且被撤销的键不残留
+      end404Location = '/end404'
+      hop302Cookie = ['sessionid=offline-revoked; Domain=.qishui.com; Secure', 'sid_tt=offline-sid; Domain=.qishui.com; Secure']
+      end404Cookies = 'sessionid=offline-revoked-value; Max-Age=0; Domain=.qishui.com'
+      const partial = await pollQr(await startQr('soda'))
+      ctx.eq(partial.status, 'confirmed', '撤销 sessionid 后仍有其它有效会话键时应成功')
+      ctx.check(partial.cookie?.includes('sid_tt=offline-sid') === true && partial.cookie?.includes('sessionid=') === false, '被撤销的键不得残留在 Cookie 里')
+
+      // 9) 属性名与等号两侧的空白必须被识别：Domain = other.invalid 不得退化成 host-only
+      hop302Cookie = 'ticket=stub'
+      end404Location = '/end404'
+      end404Cookies = 'sessionid=offline-spaced; Domain = other.invalid'
+      const spaced = await pollQr(await startQr('soda'))
+      ctx.eq(spaced.status, 'failed', 'Domain = other.invalid 必须被识别并整条拒绝，不得退化成 host-only')
+      ctx.check(spaced.cookie === undefined, '被拒绝时不得返回任何 Cookie')
+      // 10) 带空白的合法 Domain 正常生效
+      end404Cookies = 'sessionid=offline-spaced-ok; Domain = .qishui.com; Secure'
+      const spacedOk = await pollQr(await startQr('soda'))
+      ctx.eq(spacedOk.status, 'confirmed', 'Domain = .qishui.com（带空白）应正常生效')
+      ctx.check(spacedOk.cookie?.includes('sessionid=offline-spaced-ok') === true, '应返回带空白 Domain 的会话 Cookie')
+      // 11) 多个 Domain 取最后一个：bff-pc.qishui.com 的 Cookie 不得进 api 罐子
+      end404Location = 'https://bff-pc.qishui.com/end404'
+      end404Cookies = 'sessionid=offline-multi; Domain=qishui.com; Domain=bff-pc.qishui.com'
+      const multi = await pollQr(await startQr('soda'))
+      ctx.eq(multi.status, 'failed', '多个 Domain 取最后一个：bff-pc.qishui.com 的 Cookie 不得进 api 罐子')
+      // 12) 最后一个 Domain 不域匹配下发跳 → 整条 Cookie 作废（不得退回前一个）
+      end404Location = '/end404'
+      end404Cookies = 'sessionid=offline-multi-invalid; Domain=qishui.com; Domain=other.invalid'
+      const multiInvalid = await pollQr(await startQr('soda'))
+      ctx.eq(multiInvalid.status, 'failed', '最后一个 Domain 不域匹配下发跳时整条 Cookie 作废')
+      ctx.check(multiInvalid.cookie === undefined, '整条作废时不得返回任何 Cookie')
+      // 13) 多个 Domain 以最后一个为准
+      end404Cookies = 'sessionid=offline-multi-ok; Domain=other.invalid; Domain=qishui.com'
+      const multiOk = await pollQr(await startQr('soda'))
+      ctx.eq(multiOk.status, 'confirmed', '多个 Domain 时以最后一个为准')
+      ctx.check(multiOk.cookie?.includes('sessionid=offline-multi-ok') === true, '应返回最后一个 Domain 生效的会话 Cookie')
+      // 14) 空 Domain 属性按 RFC 忽略 → 同源 host-only 仍有效
+      end404Cookies = 'sessionid=offline-empty-domain; Domain='
+      ctx.eq((await pollQr(await startQr('soda'))).status, 'confirmed', '空 Domain 属性按 RFC 忽略后同源 host-only 仍有效')
+      ctx.eq(unexpected, 0, '属性解析回归也不得向白名单之外发送任何请求')
     } finally {
       globalThis.fetch = originalFetch
       for (const [i, key] of env.entries()) {
