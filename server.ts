@@ -162,7 +162,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   }
   if (method === 'POST' && path === '/api/llm/config') {
     requireJson(req)
-    return send(res, 200, llmConfigView(saveLlmConfig(await readBody(req))))
+    return send(res, 200, llmConfigView(await saveLlmConfig(await readBody(req))))
   }
   if (method === 'POST' && path === '/api/llm/test') {
     requireJson(req)

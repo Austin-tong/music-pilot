@@ -135,6 +135,11 @@ export type Plan = {
   budgetSkipped: string[]
   /** 计划生成时刻与本轮 checking 观察窗口：锁内复核按同一时钟判断「仍是同一轮且窗口已过」。 */
   now: number
+  /**
+   * 发起目标快照读取的时刻：锁内跨来源 confirmed 复核的时间界线。
+   * 必须早于读目标快照——读空快照之后、计划生成之前由并发来源完成的写入，仍算本轮新增。
+   */
+  targetSnapshotStartedAt: number
   checkingWindowMs: number
 }
 
@@ -361,6 +366,10 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   assertSessionAccount(targetSession.accountId, targetAccount)
 
   const sourceRead = await readSource(from, source, sourceAccount, sourceSession.cookie)
+  // 跨来源 confirmed 复核的时间界线必须早于「读目标快照」：读空快照之后才由并发来源完成的
+  // 写入，必须仍算本轮新增（锁内一律跳过，零写入）。调用方注入的 now（如 watch 轮起点）更早，
+  // 同样满足「早于读快照」。
+  const targetSnapshotStartedAt = options.now ?? Date.now()
   const targetSnapshot = await target.favorites()
   check(targetSnapshot.account.id === targetAccount.id, '目标账号在读取期间发生变化，读取中止')
 
@@ -685,6 +694,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     truncated,
     budgetSkipped,
     now,
+    targetSnapshotStartedAt,
     checkingWindowMs,
   }
 }
@@ -988,11 +998,12 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
         continue
       }
       // 锁内写前复核（第二道）：等锁期间别的来源可能已经对同一目标曲目写入并确认（confirmed）。
-      // 只拦「本轮计划生成之后」才变成 confirmed 的记录（plan.now 为界）：历史上早已确认、
-      // 之后被用户移出的曲目仍允许按计划补写，绝不在这里误拦。
+      // 时间界线取「发起目标快照读取之前」（plan.targetSnapshotStartedAt）：读空快照之后才由
+      // 并发来源完成的确认一律算本轮新增（零写入）；历史上早已确认、之后被用户移出的曲目
+      // 仍允许按计划补写，绝不在这里误拦。
       const confirmedElsewhere = crossLedgerConfirmations(
         { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
-        { excludeScope: plan.scope, since: plan.now },
+        { excludeScope: plan.scope, since: plan.targetSnapshotStartedAt },
       )
       if (confirmedElsewhere.length > 0) {
         report.skipped.push({ sourceId, state: 'present', reason: crossConfirmedReason(ref.id, confirmedElsewhere) })
