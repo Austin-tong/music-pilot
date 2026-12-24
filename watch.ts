@@ -16,7 +16,7 @@ import { DIRECTIONS, PLATFORMS, check, platformLabel, type Platform, type Track 
 import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } from './login.ts'
 import { adapterFor } from './adapters.ts'
 import { sodaRequireSigner } from './platforms.ts'
-import { buildPlan, planSummary, reportSummary, sync, type PlanOptions } from './engine.ts'
+import { buildPlan, planSummary, reportSummary, settledSourceIds, sync, type PlanOptions } from './engine.ts'
 import { keepaliveAll, keepaliveLine, type KeepaliveResult } from './keepalive.ts'
 import {
   countFresh,
@@ -285,8 +285,17 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       directions.push({ from, to, status: 'skipped', written: 0, message: `${fromLabel} 本轮没有可用快照，跳过` })
       continue
     }
-    const key = cursorKey(from, accounts.get(from) ?? '', to, accounts.get(to) ?? '')
+    const fromAccount = accounts.get(from) ?? ''
+    const toAccount = accounts.get(to) ?? ''
+    const key = cursorKey(from, fromAccount, to, toAccount)
     const uncovered = gaps.get(`${from}->${to}`) ?? []
+    // 绑定本轮快照的账号：engine 在建计划与锁内写前都会核对实际登录账号，
+    // 一旦轮内换号即中止该方向（不写、不推进旧账号的游标）。
+    const directionOptions: PlanOptions = {
+      ...planOptions,
+      ...(fromAccount.length > 0 ? { expectedSourceAccountId: fromAccount } : {}),
+      ...(toAccount.length > 0 ? { expectedTargetAccountId: toAccount } : {}),
+    }
     if (uncovered.length === 0) {
       directions.push({
         from,
@@ -299,12 +308,12 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     }
     try {
       if (dryRun) {
-        const plan = await buildPlan(from, to, planOptions)
+        const plan = await buildPlan(from, to, directionOptions)
         const summary = `${planSummary(plan)}\n本方向待补 ${uncovered.length} 首（预览：未写入、未改本地库与游标）`
         log(`预览 · ${fromLabel} → ${toLabel}：${summary}`)
         directions.push({ from, to, status: 'planned', written: 0, message: summary })
       } else {
-        const report = await sync(from, to, planOptions)
+        const report = await sync(from, to, directionOptions)
         // 锁内重读磁盘最新 library.json 再合并写入：绝不拿旧快照整份覆写（防并发丢记录）。
         await mutateLibrary((current) => recordReport(current, report, clock()), clock())
         library = openLibrary()
@@ -326,13 +335,25 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
             written: report.written.length,
             message: summary,
           })
-        } else {
-          // 完整跑完才推进该方向游标（目标无此曲/信息不足的条目也记为「已处理」，避免每轮重复搜索与模型调用）。
-          advanceCursor(
-            cursors,
-            key,
-            report.plan.items.map((item) => item.source.id),
+        } else if (
+          (fromAccount.length > 0 && report.plan.sourceAccount.id !== fromAccount) ||
+          (toAccount.length > 0 && report.plan.targetAccount.id !== toAccount)
+        ) {
+          // 轮内换号的最后一道闸：推进游标前必须核对报告里的实际账号与游标键严格一致。
+          // 本地库已按报告中的实际账号如实记录，但旧账号的游标绝不推进——切回旧账号后必须重新补齐。
+          alerts.push(
+            `${fromLabel} → ${toLabel} 本轮实际账号与快照不一致（源 ${fromAccount} → ${report.plan.sourceAccount.id} / 目标 ${toAccount} → ${report.plan.targetAccount.id}）：不推进旧游标，下轮补齐`,
           )
+          directions.push({ from, to, status: 'failed', written: report.written.length, message: summary })
+        } else {
+          // 完整跑完才推进该方向游标（目标无此曲/信息不足的条目也记为「已处理」，避免每轮重复搜索与模型调用）；
+          // 但因搜索预算截断（未搜索）或跨来源未结拦截而未完成决策的条目绝不记为已处理——下轮必须继续补齐。
+          const settled = settledSourceIds(report.plan)
+          const deferred = report.plan.items.length - settled.length
+          if (deferred > 0) {
+            alerts.push(`${fromLabel} → ${toLabel} 本轮有 ${deferred} 首未完成决策（搜索预算截断或跨来源未结拦截），未记入方向游标，下轮继续补齐`)
+          }
+          advanceCursor(cursors, key, settled)
           cursorsDirty = true
           directions.push({ from, to, status: 'synced', written: report.written.length, message: summary })
         }

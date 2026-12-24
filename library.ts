@@ -307,6 +307,10 @@ function targetStatus(state: Plan['items'][number]['state'], written: boolean): 
     case 'unmatched':
     case 'unresolved':
       return 'uncertain'
+    case 'blocked':
+      // 跨来源未结拦截：结果未知且本轮零写入。绝不能在目标端留任何记录——
+      // 留了记录就会被当成「已覆盖」，下轮不再补齐；必须保持未覆盖，等未结记录结清后再写。
+      return null
     default:
       // ready 但本轮没写（例如只读预览）：平台侧没有任何变化，不记录。
       return null

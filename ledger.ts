@@ -26,9 +26,11 @@
 //   I3 只增不删 & 取消抑制：账本没有任何删除目标收藏的动作；
 //                  confirmed 的目标曲目被用户移出后先转 checking（不补写），
 //                  连续两次可靠缺失才转 suppressed，不再补写。
+import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { Failure, check } from './core.ts'
 import type { WriteRef } from './adapters.ts'
-import { ledgerFile, loadJson, saveJson } from './store.ts'
+import { ledgerFile, loadJson, saveJson, statePath } from './store.ts'
 
 export type EntryState = 'pending' | 'confirmed' | 'checking' | 'suppressed'
 
@@ -60,11 +62,20 @@ export type LedgerEntry = {
   updatedAt: number
 }
 
+/** 账本归属：跨来源账本要按「目标平台 + 目标账号」维度扫描，必须知道每本账本写的是哪个目标账号。 */
+export type LedgerParties = {
+  source?: { platform: string; accountId: string }
+  target?: { platform: string; accountId: string }
+}
+
 export type Ledger = {
   version: 1
   /** 作用域：源/目标平台 + 双方账号 + 双方选单。任一项变化即换一本账本（I5）。 */
   scope: string
   entries: Record<string, LedgerEntry>
+  /** 归属元数据（跨来源账本扫描用）。旧账本可能缺省：缺省时按目标曲目 ID 保守匹配。 */
+  source?: { platform: string; accountId: string }
+  target?: { platform: string; accountId: string }
 }
 
 /** 首次写入 + 最多一次同凭据重发。超过后保持 pending 等待人工核对，绝不再发。 */
@@ -76,9 +87,17 @@ export const MAX_ATTEMPTS = 2
  */
 export const CHECKING_MISS_LIMIT = 2
 
-export function openLedger(scope: string): Ledger {
+export function openLedger(scope: string, parties: LedgerParties = {}): Ledger {
   const stored = loadJson<Ledger>(ledgerFile(scope))
-  if (!stored) return { version: 1, scope, entries: {} }
+  if (!stored) {
+    return {
+      version: 1,
+      scope,
+      entries: {},
+      ...(parties.source ? { source: { ...parties.source } } : {}),
+      ...(parties.target ? { target: { ...parties.target } } : {}),
+    }
+  }
   check(stored.version === 1, `账本版本不受支持：${ledgerFile(scope)}`)
   check(stored.scope === scope, `账本作用域与请求不符：${ledgerFile(scope)}`)
   check(stored.entries && typeof stored.entries === 'object' && !Array.isArray(stored.entries), `账本条目损坏：${ledgerFile(scope)}`)
@@ -104,6 +123,19 @@ export function openLedger(scope: string): Ledger {
       `账本条目写入结局非法：${key}`,
     )
   }
+  // 归属元数据：作用域哈希已绑定双方账号，同一作用域的归属必须一致；不一致即视为状态损坏（零写入）。
+  for (const side of ['source', 'target'] as const) {
+    const wanted = parties[side]
+    if (!wanted) continue
+    const current = stored[side]
+    if (current) {
+      check(
+        current.platform === wanted.platform && current.accountId === wanted.accountId,
+        `账本归属与请求不符（${side} ${current.platform}:${current.accountId} ≠ ${wanted.platform}:${wanted.accountId}）：${ledgerFile(scope)}`,
+      )
+    }
+    stored[side] = { ...wanted }
+  }
   return stored
 }
 
@@ -117,6 +149,87 @@ export function saveLedger(ledger: Ledger): void {
 
 export function entryOf(ledger: Ledger, sourceId: string): LedgerEntry | undefined {
   return ledger.entries[sourceId]
+}
+
+/** 跨来源账本扫描命中的未结记录：另一本账本（另一个来源）对同一目标曲目还有 pending。 */
+export type CrossLedgerBlocker = {
+  scope: string
+  sourceId: string
+  state: EntryState
+  outcome: 'none' | AttemptOutcome
+  reason: string
+  /** 账本文件没有目标归属（旧账本）：只能按目标曲目 ID 保守匹配，可能跨账号误拦（宁可少写，绝不重复写）。 */
+  unattributed: boolean
+}
+
+/**
+ * 按目标维度 (targetPlatform, targetAccountId, targetTrackId) 扫描磁盘上**全部来源**的账本，
+ * 找出任何来源对该目标曲目仍未结的 pending 记录（结果未知 / 明确被拒但未结 / 尚未发出请求）。
+ *
+ * 为什么必须跨账本：账本按作用域分文件，而作用域含来源平台与来源账号，
+ * 所以「汽水 → 网易云」与「QQ → 网易云」是两本账本；同一目标曲目在两本账本里各有记录时，
+ * 单本账本的别名门禁（aliasBlocker / decideWrite）看不到对方，会对同一目标曲目发出第二次写入。
+ * 写入结果未知时绝不允许任何来源再发一次（I1/I2）。
+ *
+ * 归属缺失的旧账本按目标曲目 ID 保守匹配（宁可拦下、绝不跨源重发）。
+ * 账本文件损坏一律抛 Failure（调用方零写入）。
+ */
+export function crossLedgerBlockers(
+  target: { platform: string; accountId: string; id: string },
+  options: { excludeScope?: string } = {},
+): CrossLedgerBlocker[] {
+  const dir = statePath('ledgers')
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return []
+  }
+  const blockers: CrossLedgerBlocker[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const file = join(dir, name)
+    const stored = loadJson<Ledger>(file)
+    if (!stored) continue
+    check(
+      stored.version === 1 &&
+        typeof stored.scope === 'string' &&
+        stored.entries !== null &&
+        typeof stored.entries === 'object' &&
+        !Array.isArray(stored.entries),
+      `账本文件损坏：${file}`,
+    )
+    if (options.excludeScope !== undefined && stored.scope === options.excludeScope) continue
+    const attributed = stored.target
+    if (attributed !== undefined) {
+      check(
+        attributed !== null &&
+          typeof attributed === 'object' &&
+          typeof attributed.platform === 'string' &&
+          typeof attributed.accountId === 'string',
+        `账本目标归属损坏：${file}`,
+      )
+      if (attributed.platform !== target.platform || attributed.accountId !== target.accountId) continue
+    }
+    for (const [key, entry] of Object.entries(stored.entries)) {
+      check(entry !== null && typeof entry === 'object' && entry.sourceId === key, `账本条目标识不一致：${file} ${key}`)
+      check(
+        entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'checking' || entry.state === 'suppressed',
+        `账本条目状态非法：${file} ${key}`,
+      )
+      if (entry.state !== 'pending') continue
+      if (!entry.targetRef || entry.targetRef.id !== target.id) continue
+      blockers.push({
+        scope: stored.scope,
+        sourceId: entry.sourceId,
+        state: entry.state,
+        outcome: outcomeOf(entry),
+        reason: typeof entry.reason === 'string' ? entry.reason : '',
+        unattributed: attributed === undefined,
+      })
+    }
+  }
+  return blockers
 }
 
 export function countByState(ledger: Ledger): Record<EntryState, number> {

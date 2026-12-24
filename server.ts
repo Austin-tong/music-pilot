@@ -455,8 +455,8 @@ const PAGE = `<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const labels = { soda: '汽水音乐', netease: '网易云音乐', qq: 'QQ 音乐' };
-const stateText = { present: '目标已有', done: '已同步过', ready: '可新增', pending: '待确认（上次写入结果不明）', suppressed: '已抑制（不再补写）', uncertain: '存疑（不写入）', unmatched: '目标找不到', unresolved: '未搜索' };
-const stateClass = { present: 'ok', done: 'ok', ready: 'ok', pending: 'warn', suppressed: 'warn', uncertain: 'bad', unmatched: 'bad', unresolved: 'muted' };
+const stateText = { present: '目标已有', done: '已同步过', ready: '可新增', pending: '待确认（上次写入结果不明）', suppressed: '已抑制（不再补写）', uncertain: '存疑（不写入）', unmatched: '目标找不到', unresolved: '未搜索', blocked: '跨源拦截（另一来源写入结果未知）' };
+const stateClass = { present: 'ok', done: 'ok', ready: 'ok', pending: 'warn', suppressed: 'warn', uncertain: 'bad', unmatched: 'bad', unresolved: 'muted', blocked: 'warn' };
 
 async function api(path, options = {}) {
   const res = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });

@@ -60,6 +60,7 @@
 回归覆盖：`selftest.ts` 由 34 个场景扩到 **40 个场景**（新增 `watch-outage-recovery`、`watch-dry-run-no-pollution`、`watch-search-auth-isolation`、`watch-write-auth-isolation`、`keepalive-account-mismatch`、`web-sync-updates-library`；仿真器新增 `unavailablePaths`（503）与 `neteaseAccountAfterRefresh`（刷到别人账号）故障注入），**40/40 通过、1121 项断言**。
 
 并发与状态收口一轮再新增 6 个场景：`keepalive-concurrent-login-cas`、`watch-dry-run-readonly`、`watch-target-account-switch`、`watch-rejected-no-pending-block`、`library-concurrent-merge`、`auth-platform-attribution`（仿真器新增 `onRequest` 请求钩子）；与 `main` 合并后共 **48/48 通过、1345 项断言**。
+终轮再新增 3 个场景：`cross-source-unknown-no-resend`（同一目标曲目的写后未知跨来源拦截，整轮只发 1 次写入）、`watch-account-switch-no-cursor-drift`（建计划前 / 写前换号均零写入、不推进旧账号游标，切回旧账号后补齐）、`watch-search-limit-cursor`（`--search-limit` 预算截断未搜索的曲目不写入游标，调大上限后补齐）；现共 **51/51 通过、1408 项断言**。
 
 ---
 
@@ -277,7 +278,7 @@ bash verify.sh          # 语法闸门 + 类型检查 + 离线回环自测 + 六
 node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```
 
-只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**48/48 场景通过，共 1345 项断言**。
+只连本机 `127.0.0.1` 仿真器，**不碰真实账号、不写任何真实收藏**。当前结果：**51/51 场景通过，共 1408 项断言**。
 
 | 场景 | 覆盖 |
 | --- | --- |
@@ -333,11 +334,11 @@ node selftest.ts        # 只跑自测；报告写入 MUSICPILOT_SELFTEST_REPORT
 ```bash
 npm ci
 npx tsc --noEmit        # 类型检查
-bash verify.sh          # 语法闸门 + 类型检查 + 48 场景自测 + 六向入口自检 + 仓库自检
+bash verify.sh          # 语法闸门 + 类型检查 + 51 场景自测 + 六向入口自检 + 仓库自检
 ```
 
 - **CI**（`.github/workflows/ci.yml`，PR 与 `main` push 自动触发）：
-  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（48 场景 / 1345 断言 + 六向预览）。
+  - job `verify`（Node 24）：`npm ci` → `npx tsc --noEmit` → `bash verify.sh`（51 场景 / 1408 断言 + 六向预览）。
   - job `formal-tla`（Temurin 21 + `tla2tools.jar` v1.7.4，SHA256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`）：在 `formal/` 跑三条核心配置——`Sync-ci.cfg`（strict-hypothesis / 常规上游，校验 I2 I3 I4 I5）、`Race-ci-web.cfg`（web 单进程，校验 Reopen + I1）、`Race-ci-published.cfg`（published 正常锁，校验 Reopen + I1），均须 0 违例；单 worker 全图合计约 3 秒，故每次 PR 必跑。
   - 完整图 `Sync.cfg` / `Race.cfg` 的 `I1`、`I2Contract` 为已知基线违例，只用于人工复验，不作为 CI 门禁。
 - **发版**（`.github/workflows/release.yml`，推送 `v*` tag 触发）：复跑 `npm ci` + `tsc --noEmit` + `verify.sh`，打包排除 `.git` / `node_modules` / `state` / `selftest-report.json` 的源码压缩包并生成 `SHA256SUMS`，发布 GitHub Release。

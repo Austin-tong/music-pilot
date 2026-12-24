@@ -3807,6 +3807,269 @@ const authPlatformAttribution: Scenario = {
   },
 }
 
+// ───────────────────────── 场景：写后未知不得跨来源重发 ─────────────────────────
+const crossSourceUnknownNoResend: Scenario = {
+  name: 'cross-source-unknown-no-resend',
+  title: '同一目标曲目的写后未知必须跨来源拦截：汽水→网易云结果未知后，QQ→网易云不得对同一目标再发一次写入',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    // 汽水与 QQ 同时喜欢同一首歌，网易云还没有：两个来源都会盯上同一个目标曲目。
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'qq', ['A'])
+    setFavs(emu, 'netease', [])
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+    const sodaA = idFor('soda', 'A')
+    const qqA = idFor('qq', 'A')
+    const neteaseA = idFor('netease', 'A')
+    const cursorFile = join(ctx.dir, 'watch-cursors.json')
+    const cursorsOf = (): Record<string, string[]> => {
+      if (!existsSync(cursorFile)) return {}
+      const parsed = JSON.parse(readFileSync(cursorFile, 'utf8')) as Json
+      return (parsed.cursors ?? {}) as Record<string, string[]>
+    }
+    let armed = false
+    emu.onRequest = (info) => {
+      // 汽水→网易云的首次 /like：写入已生效但只回 200 {}（结果未知），
+      // 同时让接下来几次 /likelist 读不到这首（模拟列表缓存延迟），逼出 QQ→网易云的搜索与候选。
+      if (armed || info.platform !== 'netease' || info.method !== 'POST' || !info.path.includes('/like')) return
+      armed = true
+      emu.faults.writeAckEmptyObject = true
+      emu.faults.neteaseLikelistStaleIds = [neteaseA]
+      emu.faults.neteaseLikelistStaleTimes = 3
+    }
+    try {
+      ctx.resetStats()
+      const first = await ctx.cli(['watch', '--once', '--json'])
+      ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
+      const round = first.json?.rounds?.[0]
+      ctx.eq(ctx.now().writeAttempts, 1, `整轮只能发出 1 次写入请求（实际 ${ctx.now().writeAttempts}）`)
+      ctx.eq(ctx.now().writes, 1, '只有汽水→网易云那一次写入生效')
+      ctx.eq(
+        emu.state.netease.favorites.filter((track) => track.id === neteaseA).length,
+        1,
+        '网易云里该曲只能有 1 份（不得跨来源重复添加）',
+      )
+      ctx.eq(directionOf(round, 'soda', 'netease')?.status, 'failed', '汽水→网易云结果未知必须中止')
+      const qqDir = directionOf(round, 'qq', 'netease')
+      ctx.eq(qqDir?.written, 0, 'QQ→网易云不得写入')
+      ctx.check(
+        typeof qqDir?.message === 'string' && qqDir.message.includes('跨源拦截'),
+        `QQ→网易云必须被跨来源拦截（实际 ${String(qqDir?.message)}）`,
+      )
+      const qqEntry = ctx.entry(qqA)
+      ctx.check(
+        qqEntry === undefined || Number(qqEntry.attempts ?? 0) === 0,
+        `QQ 源不得留下任何写入尝试记录（实际 ${JSON.stringify(qqEntry)}）`,
+      )
+      ctx.eq(ctx.entry(sodaA)?.state, 'pending', '汽水源必须留 pending（写入结果未知）')
+      const alerts = (round?.alerts ?? []) as string[]
+      ctx.check(
+        alerts.some((item) => item.includes('未完成决策')),
+        `必须告警未完成决策（实际 ${JSON.stringify(alerts)}）`,
+      )
+      const cursors = cursorsOf()
+      ctx.check(
+        !(cursors['soda:1001->netease:2001'] ?? []).includes(sodaA),
+        `中止的方向不得推进游标（实际 ${JSON.stringify(cursors['soda:1001->netease:2001'])}）`,
+      )
+      ctx.check(
+        !(cursors['qq:3001->netease:2001'] ?? []).includes(qqA),
+        `被跨源拦截的曲目不得记入游标（实际 ${JSON.stringify(cursors['qq:3001->netease:2001'])}）`,
+      )
+    } finally {
+      emu.onRequest = null
+      emu.faults.writeAckEmptyObject = false
+      emu.faults.neteaseLikelistStaleIds = []
+      emu.faults.neteaseLikelistStaleTimes = 0
+    }
+    // 第二轮：故障已清除、列表也已刷新，仍然不得再发任何写入（既不跨来源重发，也不重复添加）。
+    ctx.resetStats()
+    const second = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writeAttempts, 0, `第二轮不得再发任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+    ctx.eq(ctx.now().writes, 0, '第二轮零写入')
+    ctx.eq(
+      emu.state.netease.favorites.filter((track) => track.id === neteaseA).length,
+      1,
+      '两轮之后网易云里该曲仍然只有 1 份',
+    )
+    assertNoDestructive(ctx, '跨来源未知拦截')
+    ctx.note('汽水→网易云写入已生效但回 200 {}（结果未知）后，同轮 QQ→网易云对同一目标曲目被跨来源拦截：整轮只有 1 次写入请求')
+  },
+}
+// ───────────────────────── 场景：轮内换号不得把新账号的写入记到旧账号游标 ─────────────────────────
+const watchAccountSwitchNoCursorDrift: Scenario = {
+  name: 'watch-account-switch-no-cursor-drift',
+  title: '轮内换号必须零写入且不推进旧账号游标：建计划前换号与写前换号都要中止，切回旧账号后必须补齐',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    // 只登录汽水与网易云：把方向收敛成一条，避免其他方向干扰计数。
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'soda', ['A'])
+    setCatalog(emu, 'netease', ['A'])
+    const sodaA = idFor('soda', 'A')
+    const neteaseA = idFor('netease', 'A')
+    const libraryFile = join(ctx.dir, 'library.json')
+    const cursorFile = join(ctx.dir, 'watch-cursors.json')
+    const keyA = 'soda:1001->netease:2001'
+    const cursorsOf = (): Record<string, string[]> => {
+      if (!existsSync(cursorFile)) return {}
+      const parsed = JSON.parse(readFileSync(cursorFile, 'utf8')) as Json
+      return (parsed.cursors ?? {}) as Record<string, string[]>
+    }
+    const libraryHasNetease = (): boolean => {
+      if (!existsSync(libraryFile)) return false
+      const lib = JSON.parse(readFileSync(libraryFile, 'utf8')) as Json
+      return ((lib.tracks ?? []) as Json[]).some((track) => track?.platforms?.netease !== undefined)
+    }
+    const switchToB = (): void => {
+      emu.state.netease.accountId = '9299'
+      writeSession(ctx.dir, 'netease', '9299')
+    }
+    const assertNoDrift = (round: Json, where: string): void => {
+      const dir = directionOf(round, 'soda', 'netease')
+      ctx.check(dir?.status !== 'synced', `${where}：换号后该方向绝不能算同步完成（实际 ${String(dir?.status)}）`)
+      ctx.eq(dir?.written, 0, `${where}：不得写入`)
+      ctx.eq(ctx.now().writeAttempts, 0, `${where}：不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+      ctx.eq(ctx.now().writes, 0, `${where}：零写入`)
+      ctx.eq(emu.state.netease.favorites.length, 0, `${where}：网易云不得被写入`)
+      const settled = Object.values(cursorsOf()).flat()
+      ctx.check(!settled.includes(sodaA), `${where}：任何方向的游标都不得记入这首（实际 ${JSON.stringify(settled)}）`)
+      ctx.check(!(cursorsOf()[keyA] ?? []).includes(sodaA), `${where}：旧账号游标不得推进`)
+      ctx.check(!libraryHasNetease(), `${where}：本地库不得出现网易云记录`)
+    }
+    // 阶段一：计划已按快照账号 A 生成，搜索阶段换号 → 锁内写前复核会话必须拒绝写入。
+    emu.onRequest = (info) => {
+      if (info.platform === 'netease' && info.path.includes('/cloudsearch')) switchToB()
+    }
+    try {
+      ctx.resetStats()
+      const first = await ctx.cli(['watch', '--once', '--json'])
+      ctx.eq(first.code, 0, `阶段一巡检应成功（stderr：${first.stderr.trim()}）`)
+      const round = first.json?.rounds?.[0]
+      assertNoDrift(round, '写前换号')
+      const message = String(directionOf(round, 'soda', 'netease')?.message ?? '')
+      ctx.check(message.includes('切换'), `阶段一必须说明换号中止（实际 ${message}）`)
+    } finally {
+      emu.onRequest = null
+      emu.state.netease.accountId = '2001'
+      ctx.session('netease', '2001')
+    }
+    // 阶段二：快照仍是 A，但建计划读账号时已经换成 B → 期望账号绑定必须中止该方向。
+    // 网易云快照读取自带一次「读后复核」验号（/likelist 之后的第 1 次 /user/account），
+    // 所以第 2 次 /user/account 才是建计划阶段读账号：在那里换号。
+    let likelistSeen = false
+    let accountAfterLikelist = 0
+    let switched = false
+    emu.onRequest = (info) => {
+      if (switched || info.platform !== 'netease') return
+      if (info.path.includes('/likelist')) {
+        likelistSeen = true
+        return
+      }
+      if (likelistSeen && info.path.includes('/user/account')) {
+        accountAfterLikelist += 1
+        if (accountAfterLikelist >= 2) {
+          switched = true
+          switchToB()
+        }
+      }
+    }
+    try {
+      ctx.resetStats()
+      const second = await ctx.cli(['watch', '--once', '--json'])
+      ctx.eq(second.code, 0, `阶段二巡检应成功（stderr：${second.stderr.trim()}）`)
+      const round = second.json?.rounds?.[0]
+      assertNoDrift(round, '建计划前换号')
+      const message = String(directionOf(round, 'soda', 'netease')?.message ?? '')
+      ctx.check(message.includes('切换'), `阶段二必须说明换号中止（实际 ${message}）`)
+    } finally {
+      emu.onRequest = null
+      emu.state.netease.accountId = '2001'
+      ctx.session('netease', '2001')
+    }
+    // 阶段三：切回旧账号 A，必须真的补齐（证明前两轮没有把游标推进）。
+    ctx.resetStats()
+    const third = await ctx.cli(['watch', '--once', '--json'])
+    ctx.eq(third.code, 0, `阶段三巡检应成功（stderr：${third.stderr.trim()}）`)
+    const round = third.json?.rounds?.[0]
+    ctx.eq(directionOf(round, 'soda', 'netease')?.status, 'synced', '切回旧账号后必须补齐')
+    ctx.eq(ctx.now().writes, 1, '切回旧账号后必须真的写入 1 首')
+    ctx.check(
+      emu.state.netease.favorites.some((track) => track.id === neteaseA),
+      '旧账号 A 必须被写入',
+    )
+    ctx.check((cursorsOf()[keyA] ?? []).includes(sodaA), '补齐后旧账号游标才推进')
+    assertNoDestructive(ctx, '轮内换号')
+    ctx.note('写前换号与建计划前换号都零写入、不推进旧游标、不入库；切回旧账号后照常补齐')
+  },
+}
+// ───────────────────────── 场景：因 --search-limit 预算截断未搜索的曲目不得推进游标 ─────────────────────────
+const watchSearchLimitCursor: Scenario = {
+  name: 'watch-search-limit-cursor',
+  title: '因 --search-limit 预算截断未搜索的曲目不得推进游标：首轮只写 1 首，调大上限后必须补齐剩余曲目',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A', 'B'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'soda', ['A', 'B'])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    const sodaA = idFor('soda', 'A')
+    const sodaB = idFor('soda', 'B')
+    const cursorFile = join(ctx.dir, 'watch-cursors.json')
+    const key = 'soda:1001->netease:2001'
+    const cursorsOf = (): Record<string, string[]> => {
+      if (!existsSync(cursorFile)) return {}
+      const parsed = JSON.parse(readFileSync(cursorFile, 'utf8')) as Json
+      return (parsed.cursors ?? {}) as Record<string, string[]>
+    }
+    ctx.resetStats()
+    const first = await ctx.cli(['watch', '--once', '--search-limit', '1', '--json'])
+    ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
+    const round = first.json?.rounds?.[0]
+    ctx.eq(ctx.now().writes, 1, `首轮只允许写入 1 首（实际 ${ctx.now().writes}）`)
+    ctx.eq(emu.state.netease.favorites.length, 1, '网易云首轮只能有 1 首')
+    ctx.eq(directionOf(round, 'soda', 'netease')?.status, 'synced', '首轮方向应正常完成')
+    const settled1 = (cursorsOf()[key] ?? []).filter((id) => id === sodaA || id === sodaB)
+    ctx.eq(settled1.length, 1, `首轮游标只能记 1 首已处理的源曲目（实际 ${JSON.stringify(settled1)}）`)
+    const missing = settled1[0] === sodaA ? sodaB : sodaA
+    ctx.check(!(cursorsOf()[key] ?? []).includes(missing), '因预算截断未搜索的那首绝不能记入游标')
+    const alerts = (round?.alerts ?? []) as string[]
+    ctx.check(
+      alerts.some((item) => item.includes('未完成决策')),
+      `必须告警未完成决策（实际 ${JSON.stringify(alerts)}）`,
+    )
+    // 第二轮：调大上限，必须真的搜索并补齐剩下那首。
+    ctx.resetStats()
+    const second = await ctx.cli(['watch', '--once', '--search-limit', '2', '--json'])
+    ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
+    ctx.eq(ctx.now().writes, 1, `第二轮必须补齐剩余 1 首（实际 ${ctx.now().writes}）`)
+    ctx.eq(emu.state.netease.favorites.length, 2, '网易云必须两首都有')
+    ctx.check(hasPath(ctx.now().paths, '/cloudsearch'), '第二轮必须真的搜索（不得零搜索零写入）')
+    const settled2 = cursorsOf()[key] ?? []
+    ctx.check(settled2.includes(sodaA) && settled2.includes(sodaB), `两首都必须记入游标（实际 ${JSON.stringify(settled2)}）`)
+    // 第三轮：无变化，零写入零请求。
+    ctx.resetStats()
+    const third = await ctx.cli(['watch', '--once', '--search-limit', '2', '--json'])
+    ctx.eq(third.code, 0, `第三轮巡检应成功（stderr：${third.stderr.trim()}）`)
+    ctx.eq(ctx.now().writeAttempts, 0, `第三轮不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+    ctx.eq(ctx.now().writes, 0, '第三轮零写入')
+    ctx.eq(directionOf(third.json?.rounds?.[0], 'soda', 'netease')?.status, 'skipped', '第三轮方向应跳过')
+    assertNoDestructive(ctx, '搜索预算截断')
+    ctx.note('--search-limit 1 只写 1 首且游标只记这 1 首；调大到 2 后补齐剩余 1 首；第三轮零写入')
+  },
+}
 const SCENARIOS: Scenario[] = [
   sixDirections,
   sodaInterception,
@@ -3856,6 +4119,9 @@ const SCENARIOS: Scenario[] = [
   watchRejectedNoPendingBlock,
   libraryConcurrentMerge,
   authPlatformAttribution,
+  crossSourceUnknownNoResend,
+  watchAccountSwitchNoCursorDrift,
+  watchSearchLimitCursor,
 ]
 
 // ───────────────────────── 执行 ─────────────────────────
