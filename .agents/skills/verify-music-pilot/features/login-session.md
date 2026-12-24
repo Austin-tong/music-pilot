@@ -4,18 +4,18 @@
 
 ## Sub-features
 
-- **终端扫码登录**：`node cli.ts login <平台>` 打印 ASCII 二维码并写 `state/qr/<平台>.png`，轮询到 `confirmed` 后落盘会话并联网验号，打印「登录成功：<平台> 账号 <id>」。源码：`cli.ts:cmdLogin`、`login.ts:startQr` / `pollQr` / `saveSession` / `requireSession`、`qqr.ts`、`qrcode.ts`、`adapters.ts`（`account()` 验号）。
-- **二维码时效与轮询**（`login.ts:122-134`）：TTL 网易云 3 分钟（180000ms）、QQ 4 分钟（240000ms）、汽水 5 分钟（300000ms）；轮询间隔网易云 3s、QQ 3s、汽水 6s；汽水限流冷却 `SODA_RATE_LIMIT_COOLDOWN_MS = 5000`。超时即 `expired`，必须重新出码。
-- **网页扫码登录**：控制台 `POST /api/login/start` 返回 `{ok,id,platform,image,url,expiresAt,message,pollIntervalMs}`，`POST /api/login/poll {id}` 返回 `status: waiting|scanned|confirmed|expired|failed` 与 `retryAfterMs` / `cooling`；每次 start 新开一个 `randomBytes(12)` 的 id 存进 `handles`，`pruneHandles()` 清过期句柄——**一次只跟踪一个平台的扫码**。源码：`server.ts:216-262`；控制台页面不是独立文件，而是 `server.ts:327` 起的 `PAGE` 常量（`GET /` 与 `GET /index.html` 都返回它，`server.ts:159`），三个登录按钮的句柄是 `data-login="soda|netease|qq"`（`server.ts:381-383`）。
-- **会话状态查看**：`node cli.ts status [平台] [--json] [--probe]`（`--probe` 联网复核账号）与 `GET /api/status?probe=1`。**`--probe` 只在本次输出里写 `row.note`，绝不落盘 `expired`**（`cli.ts:155-192`）。源码：`cli.ts:cmdStatus`、`login.ts:loadSession` / `sessionIdentity`、`keepalive.ts:sessionLiveness`。`--probe` 没写进 `cli.ts:30` 的用法文本，但 `cli.ts:174` 读 `flags.probe`，可以直接用。
-- **保活与过期标记**：watch 每轮调 `keepaliveAll`；网易云走桥 `/login/refresh` 把新 Cookie 原子写回 `state/sessions/netease.json` 并记 `lastRefreshedAt`；QQ 只读探活 `/api/qq/login/status` 记 `lastVerifiedAt`；汽水低频探活 `/luna/pc/me`。鉴权失效或账号漂移一律 `AuthFailure`，会话标 `expired` + `expiredReason`（落盘只发生在保活/正式轮次里）。源码：`keepalive.ts:keepalivePlatform` / `keepaliveAll` / `sessionLiveness` / `keepaliveIntervalMs`、`login.ts:patchSessionCas`、`watch.ts`（每轮保活）。
-- **汽水设备身份复用**：`state/soda-device.json`（0600）跨二维码与重启复用同一 `device_id`/`install_id`；扫码被限流（`error_code=7`）进入 5 秒冷却而非无限重试。源码：`login.ts:sodaDeviceFile` / `loadSodaDeviceIdentity` / `SODA_RATE_LIMIT_COOLDOWN_MS`。
+- **终端扫码登录**：`node src/cli.ts login <平台>` 打印 ASCII 二维码并写 `state/qr/<平台>.png`，轮询到 `confirmed` 后落盘会话并联网验号，打印「登录成功：<平台> 账号 <id>」。源码：`src/cli.ts:cmdLogin`、`src/platforms/login.ts:startQr` / `pollQr` / `saveSession` / `requireSession`、`src/platforms/qqr.ts`、`src/platforms/qrcode.ts`、`src/platforms/adapters.ts`（`account()` 验号）。
+- **二维码时效与轮询**（`src/platforms/login.ts:122-134`）：TTL 网易云 3 分钟（180000ms）、QQ 4 分钟（240000ms）、汽水 5 分钟（300000ms）；轮询间隔网易云 3s、QQ 3s、汽水 6s；汽水限流冷却 `SODA_RATE_LIMIT_COOLDOWN_MS = 5000`。超时即 `expired`，必须重新出码。
+- **网页扫码登录**：控制台 `POST /api/login/start` 返回 `{ok,id,platform,image,url,expiresAt,message,pollIntervalMs}`，`POST /api/login/poll {id}` 返回 `status: waiting|scanned|confirmed|expired|failed` 与 `retryAfterMs` / `cooling`；每次 start 新开一个 `randomBytes(12)` 的 id 存进 `handles`，`pruneHandles()` 清过期句柄——**一次只跟踪一个平台的扫码**。源码：`src/server.ts:216-262`；控制台页面不是独立文件，而是 `src/server.ts:327` 起的 `PAGE` 常量（`GET /` 与 `GET /index.html` 都返回它，`src/server.ts:159`），三个登录按钮的句柄是 `data-login="soda|netease|qq"`（`src/server.ts:381-383`）。
+- **会话状态查看**：`node src/cli.ts status [平台] [--json] [--probe]`（`--probe` 联网复核账号）与 `GET /api/status?probe=1`。**`--probe` 只在本次输出里写 `row.note`，绝不落盘 `expired`**（`src/cli.ts:155-192`）。源码：`src/cli.ts:cmdStatus`、`src/platforms/login.ts:loadSession` / `sessionIdentity`、`src/platforms/keepalive.ts:sessionLiveness`。`--probe` 没写进 `src/cli.ts:30` 的用法文本，但 `src/cli.ts:174` 读 `flags.probe`，可以直接用。
+- **保活与过期标记**：watch 每轮调 `keepaliveAll`；网易云走桥 `/login/refresh` 把新 Cookie 原子写回 `state/sessions/netease.json` 并记 `lastRefreshedAt`；QQ 只读探活 `/api/qq/login/status` 记 `lastVerifiedAt`；汽水低频探活 `/luna/pc/me`。鉴权失效或账号漂移一律 `AuthFailure`，会话标 `expired` + `expiredReason`（落盘只发生在保活/正式轮次里）。源码：`src/platforms/keepalive.ts:keepalivePlatform` / `keepaliveAll` / `sessionLiveness` / `keepaliveIntervalMs`、`src/platforms/login.ts:patchSessionCas`、`src/watch/watch.ts`（每轮保活）。
+- **汽水设备身份复用**：`state/soda-device.json`（0600）跨二维码与重启复用同一 `device_id`/`install_id`；扫码被限流（`error_code=7`）进入 5 秒冷却而非无限重试。源码：`src/platforms/login.ts:sodaDeviceFile` / `loadSodaDeviceIdentity` / `SODA_RATE_LIMIT_COOLDOWN_MS`。
 
 ## How to get to it (user POV)
 
-- 终端：`node cli.ts login netease`，手机网易云 App 扫码确认，终端从「等待扫码」变成「登录成功：网易云音乐 账号 1493686850」。
+- 终端：`node src/cli.ts login netease`，手机网易云 App 扫码确认，终端从「等待扫码」变成「登录成功：网易云音乐 账号 1493686850」。
 - 网页：打开 `http://127.0.0.1:8730/`，点「登录汽水/网易云/QQ」，页面显示二维码，扫完页面变成已登录并显示账号。
-- 状态：`node cli.ts status` 一屏看三个平台的登录与保活状态；加 `--probe` 会联网复核账号（只影响本次输出，不改会话文件）。
+- 状态：`node src/cli.ts status` 一屏看三个平台的登录与保活状态；加 `--probe` 会联网复核账号（只影响本次输出，不改会话文件）。
 - 保活：用户平时不用管；`watch` 常驻时每 6 小时（`MUSICPILOT_KEEPALIVE_INTERVAL_MS`）自动做一轮，失效时状态变「已过期需重登」。
 
 ## Driving it with Music Pilot CLI 与本地控制台接口
@@ -39,15 +39,15 @@ save_json 00-qq-search-precheck.json curl -sS --noproxy '*' -m 15 \
 驱动命令（`tee` 会吞退出码，用 `run` / `save_json`）：
 
 ```bash
-run 01-login-netease.txt   node cli.ts login netease          # 逐平台：netease / qq / soda
-run 02-status-probe.json   node cli.ts status netease --probe
-run 03-status.json         node cli.ts status --json
+run 01-login-netease.txt   node src/cli.ts login netease          # 逐平台：netease / qq / soda
+run 02-status-probe.json   node src/cli.ts status netease --probe
+run 03-status.json         node src/cli.ts status --json
 save_json 04-login-start.json curl -sS --noproxy '*' -X POST http://127.0.0.1:8730/api/login/start \
   -H 'content-type: application/json' -d '{"platform":"qq"}'
 save_json 05-login-poll.json  curl -sS --noproxy '*' -X POST http://127.0.0.1:8730/api/login/poll \
   -H 'content-type: application/json' -d '{"id":"<上一步返回的 id>"}'
-MUSICPILOT_KEEPALIVE_INTERVAL_MS=0 run 06-keepalive-round.json node cli.ts watch --once --json   # 真实轮次，含保活
-run 07-doctor-after.json   node cli.ts doctor --json
+MUSICPILOT_KEEPALIVE_INTERVAL_MS=0 run 06-keepalive-round.json node src/cli.ts watch --once --json   # 真实轮次，含保活
+run 07-doctor-after.json   node src/cli.ts doctor --json
 run 08-state-perms.txt ls -l state/sessions state/soda-device.json
 ```
 

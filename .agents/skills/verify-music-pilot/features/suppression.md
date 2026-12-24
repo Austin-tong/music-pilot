@@ -4,14 +4,14 @@
 
 ## Sub-features
 
-- **首次查无 → `checking`**：`confirmed` 条目在目标列表首次查不到时 `markChecking`，本轮**不补写、不抑制**。源码：`ledger.ts:markChecking`、`engine.ts`。
-- **观察窗口**：`MUSICPILOT_CHECKING_WINDOW_MS`（默认 120000ms）内保持 `checking` 不动，给用户反悔时间。源码：`engine.ts`。
-- **窗口后按 ID 独立回读**：用 `target.has` 单独回读该曲目；回读失败保持 `checking`；仍不在库则 `bumpCheckingMiss`，`misses` 累加到 `CHECKING_MISS_LIMIT = 2` 转 `suppressed`，**转抑制时 `checkingSince` 会被清除**（`ledger.ts:465`）。源码：`ledger.ts:bumpCheckingMiss` / `CHECKING_MISS_LIMIT`、`engine.ts`。
-- **`suppressed` 后零写入**：重复执行仍是 `suppressed`、`written: []`、零尝试。源码：`ledger.ts:decideWrite` / `canResend`。
-- **重新喜欢自愈**：目标列表再次见到该曲目 → `restoreConfirmed`，计划条目 `state: "done"`、原因写「目标「我喜欢」再次见到该曲目：suppressed 恢复为 confirmed（不补写）」，零写入。源码：`ledger.ts:restoreConfirmed`、`engine.ts`。
-- **落盘时机**：这些状态只在 `sync`（发出第一条写入前）落盘；预览只在内存里算，看不到迁移。源码：`engine.ts:sync`。
-- **防误写护栏**：`assertNoDestructiveEntry`、`aliasBlocker`、`crossLedgerBlockers`——同曲目被其它方向占用或别名冲突时拒绝写入。源码：`ledger.ts`。
-- **账本定位**：账本文件是 `state/ledgers/<scope>.json`，`scope` 是 `store.ts:scopeOf` 算出的 32 位 sha256（不是 `<源>2<目标>.json`），从 `preview` / `sync` 的 `--json` 输出里读 `plan.scope`。源码：`store.ts:52-57`、`engine.ts:342`。
+- **首次查无 → `checking`**：`confirmed` 条目在目标列表首次查不到时 `markChecking`，本轮**不补写、不抑制**。源码：`src/core/ledger.ts:markChecking`、`src/core/engine.ts`。
+- **观察窗口**：`MUSICPILOT_CHECKING_WINDOW_MS`（默认 120000ms）内保持 `checking` 不动，给用户反悔时间。源码：`src/core/engine.ts`。
+- **窗口后按 ID 独立回读**：用 `target.has` 单独回读该曲目；回读失败保持 `checking`；仍不在库则 `bumpCheckingMiss`，`misses` 累加到 `CHECKING_MISS_LIMIT = 2` 转 `suppressed`，**转抑制时 `checkingSince` 会被清除**（`src/core/ledger.ts:465`）。源码：`src/core/ledger.ts:bumpCheckingMiss` / `CHECKING_MISS_LIMIT`、`src/core/engine.ts`。
+- **`suppressed` 后零写入**：重复执行仍是 `suppressed`、`written: []`、零尝试。源码：`src/core/ledger.ts:decideWrite` / `canResend`。
+- **重新喜欢自愈**：目标列表再次见到该曲目 → `restoreConfirmed`，计划条目 `state: "done"`、原因写「目标「我喜欢」再次见到该曲目：suppressed 恢复为 confirmed（不补写）」，零写入。源码：`src/core/ledger.ts:restoreConfirmed`、`src/core/engine.ts`。
+- **落盘时机**：这些状态只在 `sync`（发出第一条写入前）落盘；预览只在内存里算，看不到迁移。源码：`src/core/engine.ts:sync`。
+- **防误写护栏**：`assertNoDestructiveEntry`、`aliasBlocker`、`crossLedgerBlockers`——同曲目被其它方向占用或别名冲突时拒绝写入。源码：`src/core/ledger.ts`。
+- **账本定位**：账本文件是 `state/ledgers/<scope>.json`，`scope` 是 `src/core/store.ts:scopeOf` 算出的 32 位 sha256（不是 `<源>2<目标>.json`），从 `preview` / `sync` 的 `--json` 输出里读 `plan.scope`。源码：`src/core/store.ts:52-57`、`src/core/engine.ts:342`。
 
 ## How to get to it (user POV)
 
@@ -37,12 +37,12 @@ save_json 01-unlike.json curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/ap
 save_json 01b-likecheck.json curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/api/qq/song/like/check \
   -H 'content-type: application/json' -d '{"ids":["'"$TARGET_ID"'"]}'
 # 2) 删后第一次同步：应 checking，不补写
-MUSICPILOT_CHECKING_WINDOW_MS=2000 run 02-run-checking.json node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+MUSICPILOT_CHECKING_WINDOW_MS=2000 run 02-run-checking.json node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 # 3) 窗口过后再跑：应 suppressed，零写入
 sleep 3
-MUSICPILOT_CHECKING_WINDOW_MS=2000 run 03-run-suppressed.json node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+MUSICPILOT_CHECKING_WINDOW_MS=2000 run 03-run-suppressed.json node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 # 4) 稳定性：再跑一次仍 suppressed
-MUSICPILOT_CHECKING_WINDOW_MS=2000 run 04-run-suppressed-again.json node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+MUSICPILOT_CHECKING_WINDOW_MS=2000 run 04-run-suppressed-again.json node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 # 账本快照：文件名用 plan.scope，不用方向名
 SCOPE="$(node -e 'const j=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(j.plan?.scope??"")' "$RUN_DIR/03-run-suppressed.json")"
 [ -n "$SCOPE" ] || { echo "plan.scope 缺失：不能按方向名猜账本文件" >&2; exit 1; }
@@ -51,14 +51,14 @@ cp "state/ledgers/$SCOPE.json" "$RUN_DIR/05-ledger-suppressed.json"
 # 5) 目标重新喜欢 → 自愈
 save_json 06-relike.json curl -sS --noproxy '*' -X POST http://127.0.0.1:3300/api/qq/song/like -H 'content-type: application/json' \
   -d '{"accountId":"'"$QQ_ACCOUNT_ID"'","accountToken":"'"$QQ_ACCOUNT_TOKEN"'","like":true,"track":{"source":"qq","id":"'"$TARGET_ID"'"}}'
-MUSICPILOT_CHECKING_WINDOW_MS=2000 run 07-run-healed.json node cli.ts sync netease qq --only "$SRC_ID" --yes --json
+MUSICPILOT_CHECKING_WINDOW_MS=2000 run 07-run-healed.json node src/cli.ts sync netease qq --only "$SRC_ID" --yes --json
 cp "state/ledgers/$SCOPE.json" "$RUN_DIR/08-ledger-healed.json"
 ```
 
 观察点：
 
 - **删后第一次**：`written: []`，条目 `state: "checking"`，平台条数不回弹（没有补写）。
-- **窗口后**：`state: "suppressed"`、`written: []`；账本该条目 `misses` 达到上限（`CHECKING_MISS_LIMIT = 2`），且 **`checkingSince` 已被清除**（`ledger.ts:465`）——不要指望抑制后还能从账本里读出观察起点。
+- **窗口后**：`state: "suppressed"`、`written: []`；账本该条目 `misses` 达到上限（`CHECKING_MISS_LIMIT = 2`），且 **`checkingSince` 已被清除**（`src/core/ledger.ts:465`）——不要指望抑制后还能从账本里读出观察起点。
 - **稳定性**：再跑一次仍 `suppressed`、零写入、零尝试。
 - **回读失败不误判**：临时停掉目标桥再跑一轮，应保持 `checking`，不得直接变 `suppressed`。
 - **自愈**：重新喜欢后 `state: "done"`、原因含「suppressed 恢复为 confirmed（不补写）」、`written: []`；账本条目回 `confirmed`。

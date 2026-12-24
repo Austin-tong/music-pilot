@@ -4,11 +4,11 @@
 
 ## Sub-features
 
-- **读配置（只回掩码）**：`GET /api/llm/config` 走 `publicLlmConfig`，只返回掩码后的 apiKey 与 `hasKey`，不回明文。源码：`llm-config.ts:publicLlmConfig` / `maskLlmKey`、`server.ts`。
-- **保存多 Provider**：`POST /api/llm/config`，body `{version:1, enabled, activeId, providers:[{id,name,protocol:'openai-compatible',baseUrl,apiKey,model,timeoutMs,maxRetries}]}`。校验：最多 20 套、Provider ID 不可重复、启用时必须选生效 Provider、apiKey 只允许可打印 ASCII、`timeoutMs` 1–120000、`maxRetries` 0–5、Base URL 归一化。落盘 `state/llm.json`：目录 0700，临时文件 `wx` 0600 + fsync + rename 原子替换。源码：`llm-config.ts:parseConfig` / `parseProvider` / `saveLlmConfig` / `loadLlmConfig`、`store.ts:statePath`。
-- **连通性测试**：`POST /api/llm/test`；`body.provider` 省略时测当前生效配置（`resolveLlmConfig()`），给了就测这份未保存的 Provider（`llmProbeProvider`，密钥未改时复用已保存的）。成功 200，失败 502 `{ok:false,error}`；只发一条合成消息，不读用户歌单。源码：`llm-config.ts:llmProbeProvider` / `resolveLlmConfig`、`matcher.ts`、`server.ts`。
-- **生效优先级**：本地启用的 Provider 优先；环境变量 `MUSICPILOT_LLM_BASE_URL` / `MUSICPILOT_LLM_API_KEY` / `MUSICPILOT_LLM_MODEL` 三项全齐才回退，缺一项等于没有 LLM。源码：`llm-config.ts:resolveLlmConfig`。
-- **预设与默认值**：`LLM_PRESETS` = custom / minimax-cn（`https://api.minimaxi.com/v1`，`MiniMax-M2.7`）/ lm-studio（`http://127.0.0.1:1234/v1`）/ openai（`https://api.openai.com/v1`，`gpt-4o-mini`）；`LLM_DEFAULTS = { timeoutMs: 20000, maxRetries: 1 }`。源码：`llm-config.ts`。
+- **读配置（只回掩码）**：`GET /api/llm/config` 走 `publicLlmConfig`，只返回掩码后的 apiKey 与 `hasKey`，不回明文。源码：`src/core/llm-config.ts:publicLlmConfig` / `maskLlmKey`、`src/server.ts`。
+- **保存多 Provider**：`POST /api/llm/config`，body `{version:1, enabled, activeId, providers:[{id,name,protocol:'openai-compatible',baseUrl,apiKey,model,timeoutMs,maxRetries}]}`。校验：最多 20 套、Provider ID 不可重复、启用时必须选生效 Provider、apiKey 只允许可打印 ASCII、`timeoutMs` 1–120000、`maxRetries` 0–5、Base URL 归一化。落盘 `state/llm.json`：目录 0700，临时文件 `wx` 0600 + fsync + rename 原子替换。源码：`src/core/llm-config.ts:parseConfig` / `parseProvider` / `saveLlmConfig` / `loadLlmConfig`、`src/core/store.ts:statePath`。
+- **连通性测试**：`POST /api/llm/test`；`body.provider` 省略时测当前生效配置（`resolveLlmConfig()`），给了就测这份未保存的 Provider（`llmProbeProvider`，密钥未改时复用已保存的）。成功 200，失败 502 `{ok:false,error}`；只发一条合成消息，不读用户歌单。源码：`src/core/llm-config.ts:llmProbeProvider` / `resolveLlmConfig`、`src/core/matcher.ts`、`src/server.ts`。
+- **生效优先级**：本地启用的 Provider 优先；环境变量 `MUSICPILOT_LLM_BASE_URL` / `MUSICPILOT_LLM_API_KEY` / `MUSICPILOT_LLM_MODEL` 三项全齐才回退，缺一项等于没有 LLM。源码：`src/core/llm-config.ts:resolveLlmConfig`。
+- **预设与默认值**：`LLM_PRESETS` = custom / minimax-cn（`https://api.minimaxi.com/v1`，`MiniMax-M2.7`）/ lm-studio（`http://127.0.0.1:1234/v1`）/ openai（`https://api.openai.com/v1`，`gpt-4o-mini`）；`LLM_DEFAULTS = { timeoutMs: 20000, maxRetries: 1 }`。源码：`src/core/llm-config.ts`。
 
 ## How to get to it (user POV)
 

@@ -4,19 +4,19 @@
 
 ## Sub-features
 
-- **单向预览**：`node cli.ts preview <源> <目标> [--json] [--only <源ID>…] [--search-limit N]` 与 `POST /api/preview {from,to,resolve,searchLimit}`。源码：`cli.ts:cmdPreview`、`engine.ts:buildPlan` / `preview`、`server.ts`。
-- **六向总览**：`node cli.ts preview-all [--json]`、`POST /api/preview-all`；`node cli.ts directions` 列出六个方向。源码：`engine.ts:previewAll`、`cli.ts`。
-- **无 LLM 匹配**：同名多候选 → `uncertain`（附 `reason`），目标平台搜不到同一录音（零候选）→ `unmatched`（`engine.ts:578`），绝不猜一个写。源码：`matcher.ts`（规则分支）、`engine.ts`（计划状态）。
-- **有 LLM 匹配**：LLM 只能从**真实候选**里选一个 → `ready`；超时、401、非法 JSON、幻觉 ID 一律回落 `uncertain`，零写入。源码：`matcher.ts`、`llm-config.ts:resolveLlmConfig`。
-- **汽水选单（源侧前置）**：汽水作源时先解析「我喜欢」来源——系统判据可用就用系统收藏；探测 fatal（鉴权失效、网络/协议异常、空响应、残缺包络）一律**中止且零写入，绝不回退旧选择**；只有平台明确回业务码 `1001`（无系统收藏）才用人工确认记录，且要求该歌单仍在本人歌单里、指纹 `id|ownerId|name` 未变，否则拒绝。两者都不成立时 `resolveSodaSelection` 抛 `Failure`（预览/同步都零写入中止），**绝不凭歌单名或 `is_favorite` 自动选中疑似自建歌单**。只读查看：`node cli.ts select soda --list`、`GET /api/soda/state`（回 `{logged, account, probe, candidates, selection}`）。确认/清除（**写本地状态** `state/selections/soda.json`，需先备份）：`node cli.ts select soda --confirm-system`、`--playlist <歌单ID> --confirm [--i-verified]`（命中疑似自建判据必须显式 `--i-verified`）、`--clear`；接口 `POST /api/soda/select {kind:'system'}` / `{kind:'playlist',id,verified}` / `{clear:true}`。选单参与账本作用域（`scopeOf([源, 源账号, selectionKey, 目标, 目标账号, 'system'])`，`engine.ts:376`）：**换选单就换 `plan.scope`、换账本文件**。源码：`soda-select.ts:resolveSodaSelection` / `probeSodaSystemFavorites` / `confirmSodaPlaylist` / `saveSodaSelection` / `clearSodaSelection` / `selectionKey`、`engine.ts:316-324`、`server.ts:190-215`、`cli.ts:255-290`。
+- **单向预览**：`node src/cli.ts preview <源> <目标> [--json] [--only <源ID>…] [--search-limit N]` 与 `POST /api/preview {from,to,resolve,searchLimit}`。源码：`src/cli.ts:cmdPreview`、`src/core/engine.ts:buildPlan` / `preview`、`src/server.ts`。
+- **六向总览**：`node src/cli.ts preview-all [--json]`、`POST /api/preview-all`；`node src/cli.ts directions` 列出六个方向。源码：`src/core/engine.ts:previewAll`、`src/cli.ts`。
+- **无 LLM 匹配**：同名多候选 → `uncertain`（附 `reason`），目标平台搜不到同一录音（零候选）→ `unmatched`（`src/core/engine.ts:578`），绝不猜一个写。源码：`src/core/matcher.ts`（规则分支）、`src/core/engine.ts`（计划状态）。
+- **有 LLM 匹配**：LLM 只能从**真实候选**里选一个 → `ready`；超时、401、非法 JSON、幻觉 ID 一律回落 `uncertain`，零写入。源码：`src/core/matcher.ts`、`src/core/llm-config.ts:resolveLlmConfig`。
+- **汽水选单（源侧前置）**：汽水作源时先解析「我喜欢」来源——系统判据可用就用系统收藏；探测 fatal（鉴权失效、网络/协议异常、空响应、残缺包络）一律**中止且零写入，绝不回退旧选择**；只有平台明确回业务码 `1001`（无系统收藏）才用人工确认记录，且要求该歌单仍在本人歌单里、指纹 `id|ownerId|name` 未变，否则拒绝。两者都不成立时 `resolveSodaSelection` 抛 `Failure`（预览/同步都零写入中止），**绝不凭歌单名或 `is_favorite` 自动选中疑似自建歌单**。只读查看：`node src/cli.ts select soda --list`、`GET /api/soda/state`（回 `{logged, account, probe, candidates, selection}`）。确认/清除（**写本地状态** `state/selections/soda.json`，需先备份）：`node src/cli.ts select soda --confirm-system`、`--playlist <歌单ID> --confirm [--i-verified]`（命中疑似自建判据必须显式 `--i-verified`）、`--clear`；接口 `POST /api/soda/select {kind:'system'}` / `{kind:'playlist',id,verified}` / `{clear:true}`。选单参与账本作用域（`scopeOf([源, 源账号, selectionKey, 目标, 目标账号, 'system'])`，`src/core/engine.ts:376`）：**换选单就换 `plan.scope`、换账本文件**。源码：`src/platforms/soda-select.ts:resolveSodaSelection` / `probeSodaSystemFavorites` / `confirmSodaPlaylist` / `saveSodaSelection` / `clearSodaSelection` / `selectionKey`、`src/core/engine.ts:316-324`、`src/server.ts:190-215`、`src/cli.ts:255-290`。
 - **预览零副作用**：`buildPlan` 只读；`suppressions` / `checkings` / `restores` 只在内存里算，由 `sync` 在发出第一条写入前统一落盘；预览不写 `state/library.json`、不推进 `state/watch-cursors.json`、不改账本。
 - **搜索预算与节流**：`--search-limit`、节流 `MUSICPILOT_SEARCH_DELAY_MS`（默认 700ms）、405/429 退避重试 `MUSICPILOT_SEARCH_RETRY_LIMIT`（默认 3）；预算耗尽记 `truncated` 与 `budgetSkipped`（条目 `unresolved`）。
-- **计划状态集合**：`present / done / ready / pending / checking / suppressed / uncertain / unmatched / unresolved / blocked`。源码：`engine.ts`（计划条目）、`ledger.ts`（`EntryState`）。
+- **计划状态集合**：`present / done / ready / pending / checking / suppressed / uncertain / unmatched / unresolved / blocked`。源码：`src/core/engine.ts`（计划条目）、`src/core/ledger.ts`（`EntryState`）。
 - **目标 ID 的读法**：计划条目里目标平台 ID 是 `item.target.id`（`item.ref.id` 是写入引用，QQ 另有 `ref.qqId` / `ref.songType`）；账本是 `entry.targetRef.id`；喜欢库是 `tracks[].platforms.<平台>.trackId`。**没有 `targetId` 这个字段**。
 
 ## How to get to it (user POV)
 
-- 终端：`node cli.ts preview netease qq`，看到「待写入 N 首 / 不确定 M 首 / 已在目标 K 首」和逐首原因；`--json` 给出完整计划。
+- 终端：`node src/cli.ts preview netease qq`，看到「待写入 N 首 / 不确定 M 首 / 已在目标 K 首」和逐首原因；`--json` 给出完整计划。
 - 页面：打开 `http://127.0.0.1:8730/`，选一个方向看清单；不确定的条目会写明原因（如「同名多候选」「目标搜不到」）。
 - 预览不改任何平台数据，用户可以放心反复跑。
 
@@ -31,18 +31,18 @@ Preconditions:
 驱动命令（`tee` 会吞退出码，统一用 `run`；平台响应先过 `redact` 再落盘）：
 
 ```bash
-run 02-directions.txt node cli.ts directions
-run 03-preview-netease2qq.json node cli.ts preview netease qq --json
-run 04-preview-qq2netease.json node cli.ts preview qq netease --json
-run 05-preview-all.json       node cli.ts preview-all --json
-run 06-preview-only.json      node cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
+run 02-directions.txt node src/cli.ts directions
+run 03-preview-netease2qq.json node src/cli.ts preview netease qq --json
+run 04-preview-qq2netease.json node src/cli.ts preview qq netease --json
+run 05-preview-all.json       node src/cli.ts preview-all --json
+run 06-preview-only.json      node src/cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
 run 07-state-hashes-before.txt sha256sum state/ledgers/*.json state/library.json state/watch-cursors.json
 
 # 关掉 LLM（只改 enabled，保留 providers；管道直传，不把密钥落到证据文件）
 node -e 'const c=require("./state/llm.json");c.enabled=false;process.stdout.write(JSON.stringify(c))' \
   | curl -sS --noproxy '*' -X POST http://127.0.0.1:8730/api/llm/config -H 'content-type: application/json' --data-binary @- \
   | redact > "$RUN_DIR/08-llm-off.json"; echo "exit=${PIPESTATUS[1]}"
-run 09-preview-only-nollm.json node cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
+run 09-preview-only-nollm.json node src/cli.ts preview netease qq --only "$SRC_ID" --search-limit 8 --json
 # 把 LLM 指向必然失败的地址再跑（应回落 uncertain，零写入）
 # 恢复：把 enabled 改回 true（activeId 保持原值），或用 state-restore.sh
 ```
@@ -78,7 +78,7 @@ save_json 13-llm-config-after.json curl -sS --noproxy '*' http://127.0.0.1:8730/
 - 预览**不落盘** `checking` / `suppressed`：删歌后的状态迁移在预览里看不到，必须跑 `sync --yes`（见 `suppression.md`）。
 - 预览也不推进游标：游标只在 `watch` 正式轮里按**已决项**推进（见 `watch-library.md`），预览与 `watch --dry-run` 都不动 `state/watch-cursors.json`。
 - 汽水写入需要 `QISHUI_SIGNER_URL`，本机没有：预览不受影响，`sync` 会拒绝写入。
-- 汽水作源时若报「未确认汽水「我喜欢」来源，已零写入中止」：这是选单护栏，不是缺陷——先 `node cli.ts select soda --list` 看系统判据与候选，再 `--confirm-system` 或 `--playlist <ID> --confirm`（疑似自建要加 `--i-verified`）。确认/清除会写 `state/selections/soda.json`，属于本地状态写入，必须先 `state-backup.sh`、收尾 `state-restore.sh`；换选单会换 `plan.scope`，旧账本不会自动迁移。
+- 汽水作源时若报「未确认汽水「我喜欢」来源，已零写入中止」：这是选单护栏，不是缺陷——先 `node src/cli.ts select soda --list` 看系统判据与候选，再 `--confirm-system` 或 `--playlist <ID> --confirm`（疑似自建要加 `--i-verified`）。确认/清除会写 `state/selections/soda.json`，属于本地状态写入，必须先 `state-backup.sh`、收尾 `state-restore.sh`；换选单会换 `plan.scope`，旧账本不会自动迁移。
 - LLM 只允许从真实候选里选；`item.target.id` 不在候选列表里就是幻觉，判 `changed`。
 - `uncertain` / `unmatched` 不是失败：它们是「不猜、不写」的预期结果，别把大量 `uncertain` 直接当成缺陷。
 - `tee` 会把左边命令的退出码变成 0：预览命令虽然不写平台数据，也要用 `run` 包装才能在报告里写下真实退出码。

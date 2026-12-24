@@ -1,7 +1,7 @@
 // QQ 音乐扫码登录：ptlogin2 二维码 → graph.qq.com 授权 → musicu.fcg 换音乐票据。
 // 全流程只用 QQ 自己的公开登录域，逐跳校验主机名，手动处理跳转，不跟随任意外链。
 import { randomUUID } from 'node:crypto'
-import { Failure, check } from './core.ts'
+import { Failure, check } from '../core/core.ts'
 
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'

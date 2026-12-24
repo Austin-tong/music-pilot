@@ -2,8 +2,8 @@
 // 硬规则：绝不凭歌单名或 is_favorite 自动选中疑似自建歌单；
 // 系统判据不成立且没有人工确认记录时，一律拒绝并零写入。
 import type { HttpClient } from './httpc.ts'
-import { Failure, check, numericId, text, type Platform, type Track } from './core.ts'
-import { loadJson, saveJson, scopeOf, selectionFile, withScopeLock } from './store.ts'
+import { Failure, check, numericId, text, type Platform, type Track } from '../core/core.ts'
+import { loadJson, saveJson, scopeOf, selectionFile, withScopeLock } from '../core/store.ts'
 import { parseTrack, type Account } from './adapters.ts'
 
 export type SodaSelection =
@@ -202,8 +202,8 @@ export const SELECT_REFUSAL = [
   '未确认汽水「我喜欢」来源，已零写入中止。',
   '系统判据不可用时，本工具绝不凭歌单名或 is_favorite 自动选中疑似自建歌单。',
   '请二选一后重试：',
-  '  1) 确认使用系统「我喜欢」：node cli.ts select soda --confirm-system',
-  '  2) 人工核对某个本人歌单后确认：node cli.ts select soda --playlist <歌单ID> --confirm',
+  '  1) 确认使用系统「我喜欢」：npm run cli -- select soda --confirm-system',
+  '  2) 人工核对某个本人歌单后确认：npm run cli -- select soda --playlist <歌单ID> --confirm',
 ].join('\n')
 
 /**

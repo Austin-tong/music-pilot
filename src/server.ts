@@ -2,12 +2,12 @@
 // 只监听 127.0.0.1；拒绝非本机 Host 与跨站 Origin，避免浏览器里的其他页面借本机接口写收藏。
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
-import { AuthFailure } from './httpc.ts'
-import { DIRECTIONS, Failure, PLATFORMS, isPlatform, platformLabel, type Platform } from './core.ts'
-import { encode, toSvg } from './qrcode.ts'
-import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './login.ts'
-import { adapterFor } from './adapters.ts'
-import { sodaClient } from './platforms.ts'
+import { AuthFailure } from './platforms/httpc.ts'
+import { DIRECTIONS, Failure, PLATFORMS, isPlatform, platformLabel, type Platform } from './core/core.ts'
+import { encode, toSvg } from './platforms/qrcode.ts'
+import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './platforms/login.ts'
+import { adapterFor } from './platforms/adapters.ts'
+import { sodaClient } from './platforms/platforms.ts'
 import {
   clearSodaSelection,
   confirmSodaPlaylist,
@@ -16,12 +16,12 @@ import {
   probeSodaSystemFavorites,
   saveSodaSelection,
   selectionLabel,
-} from './soda-select.ts'
-import { preview, previewAll, sync } from './engine.ts'
-import { librarySummary, openLibrary, updateLibraryFromReport } from './library.ts'
-import { sessionLiveness } from './keepalive.ts'
-import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './llm-config.ts'
-import { probeLlm } from './matcher.ts'
+} from './platforms/soda-select.ts'
+import { preview, previewAll, sync } from './core/engine.ts'
+import { librarySummary, openLibrary, updateLibraryFromReport } from './watch/library.ts'
+import { sessionLiveness } from './platforms/keepalive.ts'
+import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './core/llm-config.ts'
+import { probeLlm } from './core/matcher.ts'
 
 const MAX_BODY = 64 * 1024
 const handles = new Map<string, { handle: QrHandle; startedAt: number }>()
@@ -369,7 +369,7 @@ const PAGE = `<!doctype html>
 
 <section>
   <h2>本地喜欢库与登录态保活</h2>
-  <div class="muted">只读展示：统一本地喜欢库（state/library.json）概要与各平台会话存活、上次保活时间。后台自动监听请用 node cli.ts watch。</div>
+  <div class="muted">只读展示：统一本地喜欢库（state/library.json）概要与各平台会话存活、上次保活时间。后台自动监听请用 npm run cli -- watch。</div>
   <div class="row" style="margin-top:8px"><button id="watchRefresh">刷新（只读本地状态）</button><span id="watchNote" class="muted"></span></div>
   <div id="libraryInfo" class="muted"></div>
   <table id="livenessTable"><thead><tr><th>平台</th><th>会话</th><th>上次保活</th><th>说明</th></tr></thead><tbody></tbody></table>

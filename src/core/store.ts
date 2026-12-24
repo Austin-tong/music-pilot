@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Failure, sha256 } from './core.ts'
 
-export const ROOT = dirname(fileURLToPath(import.meta.url))
+// Both src/core and dist/core are two levels below the repository root.
+export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const STATE = process.env.MUSICPILOT_STATE ?? join(ROOT, 'state')
 
 export function statePath(...parts: string[]): string {

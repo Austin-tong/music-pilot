@@ -9,8 +9,8 @@
 //   2) 只有该方向本轮健康且完整跑完（未中止、未抛错）才推进；中止/失败/鉴权失效一律不推进，
 //      下一轮必须补齐此前没同步到该目标的曲目。
 //   3) --dry-run 绝不推进、绝不落盘（预览不得污染后续正式执行）。
-import { Failure, type Platform } from './core.ts'
-import { loadJson, saveJson, scopeOf, statePath, withScopeLock } from './store.ts'
+import { Failure, type Platform } from '../core/core.ts'
+import { loadJson, saveJson, scopeOf, statePath, withScopeLock } from '../core/store.ts'
 
 export type WatchCursors = {
   version: 1

@@ -9,7 +9,7 @@
 ## 测试结果
 
 - [ ] `npm ci && npx tsc --noEmit` 通过
-- [ ] `bash verify.sh` 通过（21/21 场景、544 项断言、六向入口、仓库自检）
+- [ ] `npm run verify` 通过（记录场景和断言数，含编译产物冒烟与仓库自检）
 - [ ] 如触及 `formal/` 或核心状态机：TLC 核心配置（`Sync-ci.cfg`、`Race-ci-web.cfg`、`Race-ci-published.cfg`）0 违例
 
 实测输出摘要：
@@ -21,7 +21,7 @@
 ## 是否触及核心状态机 / TLA+ 对齐
 
 - [ ] 否
-- [ ] 是：涉及 `engine.ts` / `ledger.ts` / `store.ts` / `adapters.ts` / `soda-select.ts` / `httpc.ts` / `formal/**`
+- [ ] 是：涉及 `src/core/engine.ts` / `src/core/ledger.ts` / `src/core/store.ts` / `src/platforms/adapters.ts` / `src/platforms/soda-select.ts` / `src/platforms/httpc.ts` / `formal/**`
   - 对应不变量（I1–I5 / Reopen / I2Contract）与模型改动：
   - 完整图（`Sync.cfg` / `Race.cfg`）是否复跑、结论：
 

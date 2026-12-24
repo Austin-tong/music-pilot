@@ -14,7 +14,7 @@ Init == /\ mode \in Modes /\ plan \in Plans
 Same == UNCHANGED <<mode,plan>>
 At(i,a,b) == pc[i]=a /\ pc'=[pc EXCEPT ![i]=b]
 Move(i,a,b) == At(i,a,b) /\ UNCHANGED <<disk,accepted,file,view>> /\ Same
-\* store.ts:110-117. An exclusive create publishes a pathname BEFORE its PID.
+\* src/core/store.ts:acquireLock. An exclusive create publishes a pathname BEFORE its PID.
 Create(i) == /\ (~Lock \/ file=0) /\ At(i,"plan","created")
              /\ file'=(IF Lock THEN i ELSE 0) /\ UNCHANGED <<disk,accepted,view>> /\ Same
 PublishPID(i) == Move(i,"created","open")
@@ -33,7 +33,7 @@ Open(i) == /\ At(i,"open","target") /\ view'=[view EXCEPT ![i]=disk]
            /\ UNCHANGED <<disk,accepted,file>> /\ Same
 Target(i) == Move(i,"target","source")
 Source(i) == Move(i,"source","dispatch")
-\* engine.ts:415-433 pending plans must not even call has for a final entry.
+\* src/core/engine.ts (pending dispatch): pending plans must not even call has for a final entry.
 Dispatch(i) == Move(i,"dispatch", IF plan="ready" THEN (IF view[i]="empty" THEN "begin" ELSE "skip")
                     ELSE IF Recheck /\ view[i] \in {"confirmed","suppressed"} THEN "skip" ELSE "has")
 Has(i) == Move(i,"has",IF accepted>0 /\ plan#"suppressed" THEN "confirm" ELSE

@@ -2,7 +2,7 @@
 // 统一入口 startQr / pollQr，CLI 与本地网页共用。
 import { createHash, randomBytes } from 'node:crypto'
 import { HttpClient } from './httpc.ts'
-import { Failure, check, type Platform } from './core.ts'
+import { Failure, check, type Platform } from '../core/core.ts'
 import {
   SODA_API,
   SODA_PASSPORT_UA,
@@ -20,7 +20,7 @@ import {
   type SodaPassportSession,
 } from './platforms.ts'
 import { checkQqQr, createQqQr } from './qqr.ts'
-import { fileMode, loadJson, saveJson, sessionFile, statePath, withScopeLock } from './store.ts'
+import { fileMode, loadJson, saveJson, sessionFile, statePath, withScopeLock } from '../core/store.ts'
 
 export type QrStatus = 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'failed'
 
@@ -702,6 +702,6 @@ export function loadSession(platform: Platform): StoredSession | null {
 
 export function requireSession(platform: Platform): StoredSession {
   const session = loadSession(platform)
-  check(session, `${platform} 尚未登录，请先执行：node cli.ts login ${platform}`)
+  check(session, `${platform} 尚未登录，请先执行：npm run cli -- login ${platform}`)
   return session
 }

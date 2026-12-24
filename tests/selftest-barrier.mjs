@@ -1,5 +1,5 @@
 // 自测专用屏障：让某个 CLI 子进程在指定时刻停住，等父进程放行，用来复现跨来源并发窗口。
-// 只在自测的并发回归场景里通过 NODE_OPTIONS=--import=./selftest-barrier.mjs 注入，生产路径不加载。
+// 只在自测的并发回归场景里通过 NODE_OPTIONS=--import=./tests/selftest-barrier.mjs 注入，生产路径不加载。
 //
 // 停住点（MUSICPILOT_BARRIER_FN）：
 //   rename（默认）：正在把账本文件 rename 到位（目标路径含 /ledgers），且目标级锁文件已经存在

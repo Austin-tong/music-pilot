@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, readlinkSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { AuthFailure, HttpClient, type Signer } from './httpc.ts'
-import { Failure, check, type Platform } from './core.ts'
+import { Failure, check, type Platform } from '../core/core.ts'
 
 export const SODA_API = process.env.MUSICPILOT_SODA_BASE ?? 'https://api.qishui.com'
 /**

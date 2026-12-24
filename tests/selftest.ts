@@ -34,7 +34,7 @@ import { Emulator, type EmuTrack, type PlatformName, type Stats } from './emulat
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Json = any
 
-const ROOT = dirname(fileURLToPath(import.meta.url))
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 // 进程内（in-process）场景会经 store.ts 落盘（例如汽水扫码的设备身份）：状态目录必须与仓库默认 state/
 // 以及外部 MUSICPILOT_STATE 彻底隔离，绝不读写真实状态文件，也让只读副本（chmod a-w）能跑通全部场景。
 // store.ts 在首次加载时读取该环境变量，所以必须在任何 store.ts / login.ts 被动态 import 之前设置；
@@ -183,7 +183,7 @@ async function probeLock(dir: string, scope: string, timeoutMs: number): Promise
     probe,
     [
       `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
-      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'src/core/store.ts'))})`,
       `try { const handle = await acquireLock(${JSON.stringify(scope)}, { timeoutMs: ${timeoutMs} }); handle.release(); console.log('ACQUIRED') }`,
       `catch (error) { console.log('REFUSED') }`,
       '',
@@ -234,7 +234,7 @@ function cliEnv(dir: string, base: string, extraEnv: Record<string, string> = {}
 }
 
 async function runCli(dir: string, base: string, args: string[], extraEnv: Record<string, string> = {}): Promise<Run> {
-  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), ...args], { cwd: ROOT, env: cliEnv(dir, base, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [join(ROOT, 'src/cli.ts'), ...args], { cwd: ROOT, env: cliEnv(dir, base, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (chunk) => {
@@ -940,7 +940,7 @@ const localWeb: Scenario = {
     let child: ReturnType<typeof spawn> | null = null
     for (let attempt = 0; attempt < 5 && port === 0; attempt += 1) {
       const candidate = 18000 + Math.floor(Math.random() * 2000)
-      const proc = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', String(candidate)], {
+      const proc = spawn(process.execPath, [join(ROOT, 'src/cli.ts'), 'serve', '--port', String(candidate)], {
         cwd: ROOT,
         env: {
           ...process.env,
@@ -1615,7 +1615,7 @@ const attemptsZeroContract: Scenario = {
 
     // 文档与代码契约必须字面一致。
     const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-    const ledgerSource = readFileSync(join(ROOT, 'ledger.ts'), 'utf8')
+    const ledgerSource = readFileSync(join(ROOT, 'src/core/ledger.ts'), 'utf8')
     ctx.check(readme.includes('attempts === 0'), 'README 必须写明 attempts === 0 的首次写入契约')
     ctx.check(readme.includes("lastOutcome === 'rejected'"), 'README 必须写明只有 rejected 才允许重发')
     ctx.check(ledgerSource.includes('attempts === 0'), 'ledger.ts 注释必须写明 attempts === 0 的首次写入契约')
@@ -1640,7 +1640,7 @@ const neteaseUnikeyHyphen: Scenario = {
   name: 'netease-unikey-hyphen',
   title: '网易云带连字符 UUID unikey 必须被接受（回归）；非法 unikey 仍被拒',
   async run(ctx) {
-    const { isNeteaseUnikey } = await import('./login.ts')
+    const { isNeteaseUnikey } = await import('../src/platforms/login.ts')
     ctx.check(isNeteaseUnikey(REAL_NETEASE_UNIKEY), `带连字符的真实 UUID unikey ${REAL_NETEASE_UNIKEY} 不得被门禁拒绝`)
     ctx.check(isNeteaseUnikey('a42623d531f44ff4b302a7f8de94bd4f'), '纯字母数字 unikey 仍应通过')
     ctx.check(isNeteaseUnikey('unikey_with-under_score'), '含下划线的 unikey 应通过')
@@ -1676,7 +1676,7 @@ const neteaseUnikeyHyphen: Scenario = {
       [
         `process.env.MUSICPILOT_NETEASE_BASE = ${JSON.stringify(base)}`,
         `process.env.MUSICPILOT_TRUST_BRIDGE = 'off'`,
-        `const { startQr } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const { startQr } = await import(${JSON.stringify(join(ROOT, 'src/platforms/login.ts'))})`,
         `const handle = await startQr('netease')`,
         `console.log(JSON.stringify({ platform: handle.platform, key: handle.key, hasImage: typeof handle.image === 'string' }))`,
       ].join('\n'),
@@ -1752,7 +1752,7 @@ const sodaRateLimitCooldown: Scenario = {
         `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base)}`,
         `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base)}`,
         `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
-        `const { startQr, pollQr, QR_POLL_INTERVAL_MS, SODA_RATE_LIMIT_COOLDOWN_MS } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
+        `const { startQr, pollQr, QR_POLL_INTERVAL_MS, SODA_RATE_LIMIT_COOLDOWN_MS } = await import(${JSON.stringify(join(ROOT, 'src/platforms/login.ts'))})`,
         `const handle = await startQr('soda')`,
         `const polls = []`,
         `for (let i = 0; i < 3; i += 1) {`,
@@ -1902,8 +1902,8 @@ const sodaDeviceIdentity: Scenario = {
         `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base)}`,
         `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base)}`,
         `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
-        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
-        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'src/platforms/login.ts'))})`,
+        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'src/core/store.ts'))})`,
         `const identity = (handle) => {`,
         `  const session = handle.soda.session`,
         `  return { device_id: session.device_id, install_id: session.install_id, ms_token: session.ms_token, verify_portrait_id: session.verify_portrait_id, token: session.token }`,
@@ -2050,8 +2050,8 @@ const sodaDeviceIdentity: Scenario = {
         `process.env.MUSICPILOT_SODA_BASE = ${JSON.stringify(base2)}`,
         `process.env.MUSICPILOT_SODA_SEARCH_BASE = ${JSON.stringify(base2)}`,
         `delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE`,
-        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'login.ts'))})`,
-        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+        `const { startQr, pollQr, sodaDeviceFile } = await import(${JSON.stringify(join(ROOT, 'src/platforms/login.ts'))})`,
+        `const { fileMode, loadJson } = await import(${JSON.stringify(join(ROOT, 'src/core/store.ts'))})`,
         `const { existsSync } = await import('node:fs')`,
         `const handle = await startQr('soda')`,
         `const poll = await pollQr(handle)`,
@@ -2166,7 +2166,7 @@ const sodaDeviceIdentity: Scenario = {
     ctx.eq(after.inProcess, before.inProcess, '本场景的探测子进程不得改写进程内状态目录')
 
     // ── 回归（单元级）：生成器产出必须 100% 通过严格校验，非法样本必须全被拒 ──
-    const { isSodaDeviceIdentity, newSodaDeviceIdentity } = await import('./platforms.ts')
+    const { isSodaDeviceIdentity, newSodaDeviceIdentity } = await import('../src/platforms/platforms.ts')
     let accepted = 0
     for (let i = 0; i < 200; i += 1) {
       if (isSodaDeviceIdentity(newSodaDeviceIdentity())) accepted += 1
@@ -2200,7 +2200,7 @@ const sodaQrProtocol: Scenario = {
     process.env.MUSICPILOT_SODA_BASE = api
     delete process.env.MUSICPILOT_SODA_PASSPORT_BRIDGE
     try {
-      const { startQr, pollQr } = await import('./login.ts')
+      const { startQr, pollQr } = await import('../src/platforms/login.ts')
       let qr: Record<string, string> = { qrcode: png, qrcode_index_url: qrUrl }
       let state: Record<string, unknown> = { status: 3, redirect_url: `${api}/finish?ticket=redact-me` }
       let nextHop = '/done'
@@ -2561,7 +2561,7 @@ function llmTrack(id: string, title: string, album: string, ms = 215_000): EmuTr
 }
 
 function startTestConsole(ctx: Ctx, env: Record<string, string>) {
-  const child = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', '0'], {
+  const child = spawn(process.execPath, [join(ROOT, 'src/cli.ts'), 'serve', '--port', '0'], {
     cwd: ROOT,
     env: cliEnv(ctx.dir, ctx.base, env),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -3044,7 +3044,7 @@ async function holdScopeLock(dir: string, scope: string): Promise<{ release: () 
     probe,
     [
       `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
-      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `const { acquireLock } = await import(${JSON.stringify(join(ROOT, 'src/core/store.ts'))})`,
       `const { existsSync } = await import('node:fs')`,
       `const handle = await acquireLock(${JSON.stringify(scope)}, { timeoutMs: 10_000 })`,
       `console.log('ACQUIRED')`,
@@ -3209,8 +3209,8 @@ async function probeLedgerAtomic(dir: string, scope: string, sourceId: string): 
     [
       `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
       `const { readFileSync } = await import('node:fs')`,
-      `const { openLedger, markChecking, bumpCheckingMiss, ledgerSaveStats, CHECKING_MISS_LIMIT } = await import(${JSON.stringify(join(ROOT, 'ledger.ts'))})`,
-      `const { ledgerFile } = await import(${JSON.stringify(join(ROOT, 'store.ts'))})`,
+      `const { openLedger, markChecking, bumpCheckingMiss, ledgerSaveStats, CHECKING_MISS_LIMIT } = await import(${JSON.stringify(join(ROOT, 'src/core/ledger.ts'))})`,
+      `const { ledgerFile } = await import(${JSON.stringify(join(ROOT, 'src/core/store.ts'))})`,
       `const file = ledgerFile(${JSON.stringify(scope)})`,
       `const readDisk = () => JSON.parse(readFileSync(file, 'utf8'))`,
       `const illegal = (ledger) => Object.values(ledger.entries ?? {}).filter((entry) => entry.state === 'checking' && (entry.misses ?? 1) >= CHECKING_MISS_LIMIT).length`,
@@ -3951,7 +3951,7 @@ const webSyncUpdatesLibrary: Scenario = {
     let child: ReturnType<typeof spawn> | null = null
     for (let attempt = 0; attempt < 5 && port === 0; attempt += 1) {
       const candidate = 20000 + Math.floor(Math.random() * 2000)
-      const proc = spawn(process.execPath, [join(ROOT, 'cli.ts'), 'serve', '--port', String(candidate)], {
+      const proc = spawn(process.execPath, [join(ROOT, 'src/cli.ts'), 'serve', '--port', String(candidate)], {
         cwd: ROOT,
         env: {
           ...process.env,
@@ -4554,7 +4554,7 @@ const crossSourceConcurrentWrite: Scenario = {
     const neteaseA = idFor('netease', 'A')
 
     // 目标级锁的锁键与 engine.ts 一致：只按「目标平台 + 目标账号」算，不含来源。
-    const { scopeOf } = await import('./store.ts')
+    const { scopeOf } = await import('../src/core/store.ts')
     const targetLock = scopeOf(['target-write', 'netease', '2001'])
     const locksDir = join(ctx.dir, 'locks')
     const ledgersDir = join(ctx.dir, 'ledgers')
@@ -4587,7 +4587,7 @@ const crossSourceConcurrentWrite: Scenario = {
         const first = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], {
           MUSICPILOT_BARRIER_LOCK: targetLock,
           MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
-          NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
+          NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./tests/selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
         })
         const pausedDeadline = Date.now() + 15_000
         while (!existsSync(pausedFile) && Date.now() < pausedDeadline) {
@@ -4676,7 +4676,7 @@ const crossSourceSnapshotGap: Scenario = {
     const neteaseA = idFor('netease', 'A')
 
     // 目标级锁的锁键与 engine.ts 一致：只按「目标平台 + 目标账号」算，不含来源。
-    const { scopeOf } = await import('./store.ts')
+    const { scopeOf } = await import('../src/core/store.ts')
     const targetLock = scopeOf(['target-write', 'netease', '2001'])
     const ledgersDir = join(ctx.dir, 'ledgers')
     const locksDir = join(ctx.dir, 'locks')
@@ -4713,7 +4713,7 @@ const crossSourceSnapshotGap: Scenario = {
         MUSICPILOT_BARRIER_PAUSED: aPaused,
         MUSICPILOT_BARRIER_GO: aGo,
         MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
-        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
+        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./tests/selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
       })
       await waitFor(aPaused, 'A 必须停在账本落盘前')
 
@@ -4724,7 +4724,7 @@ const crossSourceSnapshotGap: Scenario = {
         MUSICPILOT_BARRIER_PAUSED: bPaused,
         MUSICPILOT_BARRIER_GO: bGo,
         MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
-        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
+        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./tests/selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
       })
       await waitFor(bPaused, 'B 必须停在打开自己账本之前')
 
@@ -4764,7 +4764,7 @@ const watchCursorConcurrentMerge: Scenario = {
   name: 'watch-cursor-concurrent-merge',
   title: '两路并发更新不同方向的游标：锁内重读合并 + 0600 原子写，state/watch-cursors.json 零丢失',
   async run(ctx) {
-    const { advanceCursor, cursorFile, cursorKey, openCursors, saveCursors } = await import('./watch-cursor.ts')
+    const { advanceCursor, cursorFile, cursorKey, openCursors, saveCursors } = await import('../src/watch/watch-cursor.ts')
     rmSync(cursorFile(), { force: true })
 
     // 两路各自拿着「只有自己方向」的内存游标并发落盘：整本覆写的旧实现里，后写者会抹掉先写者的方向。
@@ -5012,7 +5012,7 @@ async function probeConcurrentFavorites(dir: string, base: string, times: number
       `process.env.MUSICPILOT_STATE = ${JSON.stringify(dir)}`,
       `process.env.MUSICPILOT_NETEASE_BASE = ${JSON.stringify(base)}`,
       `process.env.MUSICPILOT_TRUST_BRIDGE = 'off'`,
-      `const { adapterFor } = await import(${JSON.stringify(join(ROOT, 'adapters.ts'))})`,
+      `const { adapterFor } = await import(${JSON.stringify(join(ROOT, 'src/platforms/adapters.ts'))})`,
       `const adapter = adapterFor('netease', { cookie: 'MUSIC_U=emu-selftest' })`,
       `const realNow = Date.now`,
       `Date.now = () => 1767000000000`,

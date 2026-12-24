@@ -11,13 +11,13 @@
 //   - --dry-run 绝不写本地喜欢库、绝不推进任何「已见」/方向游标（预览不得污染正式执行）；
 //   - 鉴权失效必须带平台归属：只暂停并标记「这一家」过期，绝不连坐其他健康方向。
 // 任何写入仍然只会「新增收藏」，绝不删除（I1–I5 不变量全部由 engine.ts 保证）。
-import { authPlatformOf, isAuthFailure } from './httpc.ts'
-import { DIRECTIONS, PLATFORMS, check, platformLabel, type Platform, type Track } from './core.ts'
-import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } from './login.ts'
-import { adapterFor } from './adapters.ts'
-import { sodaRequireSigner } from './platforms.ts'
-import { buildPlan, planSummary, reportSummary, settledSourceIds, sync, type PlanOptions } from './engine.ts'
-import { keepaliveAll, keepaliveLine, type KeepaliveResult } from './keepalive.ts'
+import { authPlatformOf, isAuthFailure } from '../platforms/httpc.ts'
+import { DIRECTIONS, PLATFORMS, check, platformLabel, type Platform, type Track } from '../core/core.ts'
+import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } from '../platforms/login.ts'
+import { adapterFor } from '../platforms/adapters.ts'
+import { sodaRequireSigner } from '../platforms/platforms.ts'
+import { buildPlan, planSummary, reportSummary, settledSourceIds, sync, type PlanOptions } from '../core/engine.ts'
+import { keepaliveAll, keepaliveLine, type KeepaliveResult } from '../platforms/keepalive.ts'
 import {
   countFresh,
   librarySummary,
@@ -139,7 +139,7 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
   for (const item of keepalive) {
     log(`保活 · ${keepaliveLine(item)}`)
     if (!item.logged) continue
-    if (item.expired) alerts.push(`${item.label} 会话已过期，需重新扫码：node cli.ts login ${item.platform}`)
+    if (item.expired) alerts.push(`${item.label} 会话已过期，需重新扫码：npm run cli -- login ${item.platform}`)
     else if (!item.ok) alerts.push(`${item.label} 保活失败（临时异常）：${item.message}`)
   }
   const sessions = new Map<Platform, StoredSession>()

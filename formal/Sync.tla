@@ -165,7 +165,7 @@ Unsettled == x.entry="pending" \/ (WriteInFlight /\ x.tries>=1)
 \* 「两路各持自己的作用域锁、扫描与发布不原子」的真实交错，也是历史双 pending 的来源。
 \* 若像旧版那样禁止共存（~Unsettled），Begin / RecordAttempt / Send 三处门禁都会空转：
 \* 删掉 ~peer.pending 也 0 违例，重发路径的跨源保护就无从证明。
-\* 实现侧由目标级锁（engine.ts 的 acquireScopeLock(scopeOf(['target-write', ...]))）把
+\* 实现侧由目标级锁（src/core/engine.ts 的 acquireScopeLock(scopeOf(['target-write', ...]))）把
 \* 「跨源扫描 + 发布 pending + 写请求 + 写后结账」压成原子；门禁是锁内仍必须成立的第二道防线。
 PeerRace == /\ ~peer.pending
             /\ ~x.sent

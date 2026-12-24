@@ -12,7 +12,7 @@ Music Pilot（`musicpilot-cli`）的真机端到端验收地图。每个文件�
 
 ## 驱动约定
 
-- **首选 CLI**：`node cli.ts … --json`，输出可落证据；页面行为用控制台 HTTP 接口复核，确需看渲染再用真实浏览器截图。
+- **首选 CLI**：`node src/cli.ts … --json`，输出可落证据；页面行为用控制台 HTTP 接口复核，确需看渲染再用真实浏览器截图。
 - **环境变量固定**：`MUSICPILOT_NETEASE_BASE=http://127.0.0.1:3000`、`MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`、`MUSICPILOT_TRUST_BRIDGE=enforce`；curl 打本机一律 `--noproxy '*'`。
 - **只读优先**：先跑只读路径（`status --probe`、`preview`、`watch --dry-run`），确认判据成立后再决定要不要写入。
 - **写入必授权、必复原**：写入前确认授权，写入后立刻按 `features/restore.md` 复原（多曲、跨方向逐首删并回读），并在报告里给出复原结果。
@@ -43,19 +43,19 @@ Music Pilot（`musicpilot-cli`）的真机端到端验收地图。每个文件�
 
 | 口径 | 正确说法 | 源码 |
 | --- | --- | --- |
-| 账本文件名 | `state/ledgers/<scope>.json`，`scope` 是 32 位 sha256（**不是** `<源>2<目标>.json`），从 `--json` 输出的 `plan.scope` 取 | `store.ts:52-57`、`engine.ts:342` |
-| 目标平台 ID | 计划条目 `item.target.id`（写入引用 `item.ref.id`，QQ 另有 `ref.qqId`/`songType`）；账本 `entry.targetRef.id`；喜欢库 `tracks[].platforms.<平台>.trackId`。**没有 `targetId` 字段** | `engine.ts`、`ledger.ts:254`、`library.ts:26-55` |
-| `report.written` | 是**源**曲目 ID，不是目标 ID | `engine.ts:896`/`983` |
-| 零候选 | `unmatched`；同名多候选才是 `uncertain` | `engine.ts:578` |
-| 网页同步 | `POST /api/sync` 只有 `confirm`/`from`/`to`/`searchLimit`，**不支持 `--only`**；单曲验收只能走 CLI | `server.ts:286-297` |
-| `status --probe` | 只在本次输出写 `row.note`，**不落盘 `expired`** | `cli.ts:155-192` |
-| 抑制后账本 | 转 `suppressed` 时 `checkingSince` 被清除 | `ledger.ts:465` |
-| 游标推进 | 按**已决项**推进（`unmatched`/`uncertain` 也算已决）；只有 `budgetSkipped`/`unresolved`/`blocked` 不记入；`aborted` 与账号漂移整方向不推进；全已覆盖 `skipped` 不动游标 | `watch.ts:307-357`、`engine.ts:1024-1028` |
-| QQ 喜欢列表 | 固定 ID `qq-liked:201` | `adapters.ts:651` |
-| 网易云歌单 ID | 动态发现：`/user/playlist` 里 `specialType=5` 且 `userId ?? creator.userId` 等于当前 uid；不写死本机 ID | `adapters.ts:398-455` |
-| 网易云回读 | `/playlist/track/all` 按实际 `songs.length` 递增 `offset` 读到空页并去重；空页带 `more:true` 或整页无新曲目即分页异常中止 | `adapters.ts:476-524` |
-| 扫码时效 | TTL 网易云 3 分钟 / QQ 4 分钟 / 汽水 5 分钟；轮询 3s / 3s / 6s；汽水限流冷却 5s | `login.ts:122-134` |
-| 汽水选单 | 源侧前置：系统判据可用→系统收藏；fatal 一律中止零写入不回退；仅业务码 `1001`（无系统收藏）才用人工确认记录（歌单仍在本人列表 + 指纹未变）；`select soda --list` / `GET /api/soda/state` 只读，`--confirm-system` / `--playlist <ID> --confirm [--i-verified]` / `--clear` 与 `POST /api/soda/select` 写 `state/selections/soda.json`；换选单换 `plan.scope` | `soda-select.ts:213-260`、`engine.ts:316-324,376`、`server.ts:190-215` |
+| 账本文件名 | `state/ledgers/<scope>.json`，`scope` 是 32 位 sha256（**不是** `<源>2<目标>.json`），从 `--json` 输出的 `plan.scope` 取 | `src/core/store.ts:52-57`、`src/core/engine.ts:342` |
+| 目标平台 ID | 计划条目 `item.target.id`（写入引用 `item.ref.id`，QQ 另有 `ref.qqId`/`songType`）；账本 `entry.targetRef.id`；喜欢库 `tracks[].platforms.<平台>.trackId`。**没有 `targetId` 字段** | `src/core/engine.ts`、`src/core/ledger.ts:254`、`src/watch/library.ts:26-55` |
+| `report.written` | 是**源**曲目 ID，不是目标 ID | `src/core/engine.ts:896`/`983` |
+| 零候选 | `unmatched`；同名多候选才是 `uncertain` | `src/core/engine.ts:578` |
+| 网页同步 | `POST /api/sync` 只有 `confirm`/`from`/`to`/`searchLimit`，**不支持 `--only`**；单曲验收只能走 CLI | `src/server.ts:286-297` |
+| `status --probe` | 只在本次输出写 `row.note`，**不落盘 `expired`** | `src/cli.ts:155-192` |
+| 抑制后账本 | 转 `suppressed` 时 `checkingSince` 被清除 | `src/core/ledger.ts:465` |
+| 游标推进 | 按**已决项**推进（`unmatched`/`uncertain` 也算已决）；只有 `budgetSkipped`/`unresolved`/`blocked` 不记入；`aborted` 与账号漂移整方向不推进；全已覆盖 `skipped` 不动游标 | `src/watch/watch.ts:307-357`、`src/core/engine.ts:1024-1028` |
+| QQ 喜欢列表 | 固定 ID `qq-liked:201` | `src/platforms/adapters.ts:651` |
+| 网易云歌单 ID | 动态发现：`/user/playlist` 里 `specialType=5` 且 `userId ?? creator.userId` 等于当前 uid；不写死本机 ID | `src/platforms/adapters.ts:398-455` |
+| 网易云回读 | `/playlist/track/all` 按实际 `songs.length` 递增 `offset` 读到空页并去重；空页带 `more:true` 或整页无新曲目即分页异常中止 | `src/platforms/adapters.ts:476-524` |
+| 扫码时效 | TTL 网易云 3 分钟 / QQ 4 分钟 / 汽水 5 分钟；轮询 3s / 3s / 6s；汽水限流冷却 5s | `src/platforms/login.ts:122-134` |
+| 汽水选单 | 源侧前置：系统判据可用→系统收藏；fatal 一律中止零写入不回退；仅业务码 `1001`（无系统收藏）才用人工确认记录（歌单仍在本人列表 + 指纹未变）；`select soda --list` / `GET /api/soda/state` 只读，`--confirm-system` / `--playlist <ID> --confirm [--i-verified]` / `--clear` 与 `POST /api/soda/select` 写 `state/selections/soda.json`；换选单换 `plan.scope` | `src/platforms/soda-select.ts:213-260`、`src/core/engine.ts:316-324,376`、`src/server.ts:190-215` |
 
 ## 功能列表
 

@@ -194,7 +194,7 @@ bash .agents/skills/verify-music-pilot/bin/state-backup.sh "$RUN_DIR"
 
 - `cmd | tee` 会把退出码变成 0：空 `--only`（退出 1）、`sync` 不带 `--yes`（退出 2）、HTTP 400/502 都要看真实退出码或落盘的 HTTP 状态码。判据命令一律用 `run` / `save_json`（两者都不经过管道，退出码是真的）。
 - 网易云分页：空页却 `more: true`、或整页没有新曲目，都是分页异常（`netease_liked_ids` 以退出码 17 中止），不能当「读完了」；只读 `limit=500&offset=0` 一页会把「还在库」误判成「已删」。
-- 网易云歌单 ID 必须动态发现并校验归属（`specialType=5` 且 `userId ?? creator.userId` 等于当前 uid），不要写死本机 2278085550。`cred_netease_liked_pid` 按 `more` 翻页（每页 `limit=50`、上限 500 页，与引擎 `adapters.ts` 一致），`offset` 按**实际返回的 `list.length`** 递增（上游返回短页时不会跳过条目）：歌单超过 50 个时也能找到；翻页中「空页却 `more: true`」判分页异常（退出码 17），找不到或归属不符即失败，绝不退化成第一页的结果。
+- 网易云歌单 ID 必须动态发现并校验归属（`specialType=5` 且 `userId ?? creator.userId` 等于当前 uid），不要写死本机 2278085550。`cred_netease_liked_pid` 按 `more` 翻页（每页 `limit=50`、上限 500 页，与引擎 `src/platforms/adapters.ts` 一致），`offset` 按**实际返回的 `list.length`** 递增（上游返回短页时不会跳过条目）：歌单超过 50 个时也能找到；翻页中「空页却 `more: true`」判分页异常（退出码 17），找不到或归属不符即失败，绝不退化成第一页的结果。
 - QQ 喜欢列表 ID 固定 `qq-liked:201`（桥内 `QQ_LIKED_PLAYLIST_ID`，写接口用 `dirId: 201`）；`/api/qq/playlist/tracks` 未登录回 401 且 `loggedIn: false`。
 - QQ `POST /api/qq/song/like/check` 的 `ids` 必须是 **mid**（`/^[a-zA-Z0-9]{1,64}$/`，≤100 个），响应是 `{success:true, liked:{<mid>: boolean}}`；`POST /api/qq/song/like` 的 `accountId`/`accountToken` 与桥内 Cookie 不一致会回 409。
 - 凭证只走环境变量（`curl -H "Cookie: $NETEASE_COOKIE"`），不要 `set -x`；会话文件只记字段名与 sha256。
