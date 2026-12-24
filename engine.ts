@@ -37,6 +37,7 @@ import {
   confirm,
   countByState,
   crossLedgerBlockers,
+  crossLedgerConfirmations,
   decideWrite,
   describeRef,
   entryOf,
@@ -274,6 +275,16 @@ function crossLedgerReason(targetId: string, blockers: CrossLedgerBlocker[]): st
   const legacy = first.unattributed ? '（该账本缺少目标账号归属，按目标曲目保守匹配）' : ''
   const others = blockers.length > 1 ? `等 ${blockers.length} 条未结记录` : ''
   return `另一来源账本（作用域 ${first.scope.slice(0, 8)}…，源曲目 ${first.sourceId}）对同一目标曲目 ${targetId} 存在未结的 pending 记录（${outcome}）${others}${legacy}：结果未知，跨来源一律拦截，本轮零写入、不重发`
+}
+
+/**
+ * 跨来源「本轮期间已确认」命中的统一文案：另一个来源在等锁期间已经写入并确认，本来源零写入跳过。
+ */
+function crossConfirmedReason(targetId: string, hits: CrossLedgerBlocker[]): string {
+  const first = hits[0]!
+  const legacy = first.unattributed ? '（该账本缺少目标账号归属，按目标曲目保守匹配）' : ''
+  const others = hits.length > 1 ? `等 ${hits.length} 条确认记录` : ''
+  return `另一来源账本（作用域 ${first.scope.slice(0, 8)}…，源曲目 ${first.sourceId}）在本轮期间已对同一目标曲目 ${targetId} 写入并确认${others}${legacy}：目标已存在，本来源不再重复写入（零写入）`
 }
 
 function assertSessionAccount(sessionAccountId: string | undefined, account: Account): void {
@@ -974,6 +985,17 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
       )
       if (cross.length > 0) {
         report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(ref.id, cross) })
+        continue
+      }
+      // 锁内写前复核（第二道）：等锁期间别的来源可能已经对同一目标曲目写入并确认（confirmed）。
+      // 只拦「本轮计划生成之后」才变成 confirmed 的记录（plan.now 为界）：历史上早已确认、
+      // 之后被用户移出的曲目仍允许按计划补写，绝不在这里误拦。
+      const confirmedElsewhere = crossLedgerConfirmations(
+        { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
+        { excludeScope: plan.scope, since: plan.now },
+      )
+      if (confirmedElsewhere.length > 0) {
+        report.skipped.push({ sourceId, state: 'present', reason: crossConfirmedReason(ref.id, confirmedElsewhere) })
         continue
       }
       const decision = decideWrite(ledger, sourceId, ref)

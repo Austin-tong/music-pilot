@@ -4544,15 +4544,11 @@ const crossSourceResendBlocked: Scenario = {
 // ───────────────────────── 场景：跨来源并发写（目标级锁） ─────────────────────────
 const crossSourceConcurrentWrite: Scenario = {
   name: 'cross-source-concurrent-write',
-  title: '两个来源并发写同一目标曲目：目标级锁让「跨源扫描 + 发布 pending + 写请求 + 写后结账」整段原子，整轮只发 1 次写入',
+  title: '两个来源并发写同一目标曲目：目标级锁 + 锁内跨源复核（未结 pending 与本轮新增 confirmed）让整轮只发 1 次写入',
   async run(ctx) {
     const { emu } = ctx
     seedAccounts(emu)
     ctx.sessions()
-    setFavs(emu, 'soda', ['A'])
-    setFavs(emu, 'qq', ['A'])
-    setFavs(emu, 'netease', [])
-    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
     const sodaA = idFor('soda', 'A')
     const qqA = idFor('qq', 'A')
     const neteaseA = idFor('netease', 'A')
@@ -4560,64 +4556,111 @@ const crossSourceConcurrentWrite: Scenario = {
     // 目标级锁的锁键与 engine.ts 一致：只按「目标平台 + 目标账号」算，不含来源。
     const { scopeOf } = await import('./store.ts')
     const targetLock = scopeOf(['target-write', 'netease', '2001'])
+    const locksDir = join(ctx.dir, 'locks')
+    const ledgersDir = join(ctx.dir, 'ledgers')
     const pausedFile = join(ctx.dir, 'barrier-paused')
     const goFile = join(ctx.dir, 'barrier-go')
-    rmSync(pausedFile, { force: true })
-    rmSync(goFile, { force: true })
 
-    // A 的写入结果未知（200 空对象）：账本停在 pending，B 必须被跨源门禁挡住，而不是靠幂等。
-    ctx.resetStats()
-    emu.faults.writeAckEmptyObject = true
-    try {
-      // A：走到「跨源账本已扫过、自己的 pending 尚未发布」那一刻被屏障停住（此时已持目标锁）。
-      const first = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], {
-        MUSICPILOT_BARRIER_LOCK: targetLock,
-        MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
-        NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
-      })
-      const pausedDeadline = Date.now() + 15_000
-      while (!existsSync(pausedFile) && Date.now() < pausedDeadline) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    // 两种结局都要覆盖：A 停在 pending（结果未知）与 A 正常写入并确认（confirmed）。
+    // 第二种结局里，B 的旧 ready 计划进锁后必须看到「本轮期间新增的 confirmed」，而不是只查 peer pending。
+    const cases: Array<{ label: string; ackEmptyObject: boolean }> = [
+      { label: 'A 的写入结果未知（200 空对象，停在 pending）', ackEmptyObject: true },
+      { label: 'A 正常写入并确认（confirmed）', ackEmptyObject: false },
+    ]
+
+    for (const item of cases) {
+      // 每个用例都从干净状态开始：账本、锁文件、目标收藏与统计全部清零。
+      for (const folder of [ledgersDir, locksDir]) {
+        if (!existsSync(folder)) continue
+        for (const name of readdirSync(folder)) rmSync(join(folder, name), { force: true })
       }
-      ctx.check(existsSync(pausedFile), 'A 必须停在账本落盘前（屏障未生效，场景无法判定竞态）')
-
-      // B：并发跑另一来源。A 持目标锁期间 B 必须被挡在门外——零写入、不发布自己的 pending。
-      // 给 B 留 5 秒窗口：没有目标锁时它足够走完「计划 → 扫描 → 发布 → 写」，一旦发出写请求就是缺陷。
-      const second = ctx.cli(['sync', 'qq', 'netease', '--yes', '--json'])
-      const windowDeadline = Date.now() + 5_000
-      while (ctx.now().writeAttempts === 0 && Date.now() < windowDeadline) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 100))
-      }
-      ctx.eq(ctx.now().writeAttempts, 0, `A 持目标锁期间，B 不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
-      ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `A 持目标锁期间不得有写入请求（paths：${ctx.now().paths.join(' | ')}）`)
-
-      // 放行 A，两个方向各自跑完。
-      writeFileSync(goFile, '')
-      const [a, b] = await Promise.all([first, second])
-
-      ctx.eq(ctx.now().writeAttempts, 1, `两个来源合计只能发出 1 次写入请求（实际 ${ctx.now().writeAttempts}）`)
-      ctx.eq(ctx.now().writes, 1, `目标平台只能被写入 1 次（实际 ${ctx.now().writes}）`)
-      ctx.eq(emu.state.netease.favorites.filter((track) => track.id === neteaseA).length, 1, '网易云里该曲目只能有 1 份')
-
-      // 写入的必须是 A；B 被跨源门禁拦下并说明原因，自己不留任何账本条目。
-      ctx.eq(ctx.entry(sodaA)?.state, 'pending', 'A 的账本必须停在 pending（结果未知）')
-      ctx.eq(ctx.entry(sodaA)?.attempts, 1, 'A 只登记 1 次尝试')
-      ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'unknown', 'A 的结局必须是「结果未知」')
-      ctx.eq(ctx.entry(qqA), undefined, 'B 不得为本来源留下任何账本条目')
-      ctx.eq(b.code, 0, `B 被拦截时不得中止（stderr：${b.stderr.trim()}）`)
-      const blocked = (b.json?.skipped ?? []) as Json[]
-      ctx.check(
-        blocked.some((item) => item.sourceId === qqA && String(item.reason).includes('跨来源一律拦截')),
-        `B 必须说明被跨来源拦截（实际 ${JSON.stringify(blocked)}）`,
-      )
-      ctx.check(a.code !== 0, `A 的写入结果未知时应中止并返回非 0（实际 ${a.code}）`)
-      assertNoDestructive(ctx, '跨来源并发写')
-    } finally {
-      emu.faults.writeAckEmptyObject = false
       rmSync(pausedFile, { force: true })
       rmSync(goFile, { force: true })
+      setFavs(emu, 'soda', ['A'])
+      setFavs(emu, 'qq', ['A'])
+      setFavs(emu, 'netease', [])
+      for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A'])
+      ctx.resetStats()
+      emu.faults.writeAckEmptyObject = item.ackEmptyObject
+      try {
+        // A：走到「跨源账本已扫过、自己的 pending 尚未发布」那一刻被屏障停住（此时已持目标锁）。
+        const first = ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'], {
+          MUSICPILOT_BARRIER_LOCK: targetLock,
+          MUSICPILOT_BARRIER_TIMEOUT_MS: '20000',
+          NODE_OPTIONS: [process.env.NODE_OPTIONS ?? '', '--import=./selftest-barrier.mjs'].filter((part) => part.length > 0).join(' '),
+        })
+        const pausedDeadline = Date.now() + 15_000
+        while (!existsSync(pausedFile) && Date.now() < pausedDeadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50))
+        }
+        ctx.check(existsSync(pausedFile), `${item.label}：A 必须停在账本落盘前（屏障未生效，场景无法判定竞态）`)
+
+        // B：并发跑另一来源。先等 B 完成计划并进入自己的作用域锁（出现新的锁文件即证明计划已生成），
+        // 这样放行 A 时 B 的计划一定早于 A 的写入，锁内复核才是在判定「本轮期间新增的确认」。
+        // 依据：buildPlan 全程只读、不加任何锁，B 的第一个锁文件就是它自己的作用域锁。
+        const locksBefore = new Set(existsSync(locksDir) ? readdirSync(locksDir) : [])
+        const second = ctx.cli(['sync', 'qq', 'netease', '--yes', '--json'])
+        const plannedDeadline = Date.now() + 15_000
+        let planned = false
+        while (Date.now() < plannedDeadline) {
+          const names = existsSync(locksDir) ? readdirSync(locksDir) : []
+          if (names.some((name) => !locksBefore.has(name))) {
+            planned = true
+            break
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 50))
+        }
+        ctx.check(planned, `${item.label}：B 必须完成计划并进入写阶段临界区（时序不可判定，场景无法判定竞态）`)
+
+        // A 持目标锁期间 B 必须被挡在门外——零写入、不发布自己的 pending。
+        // 给 B 留 5 秒窗口：没有目标锁时它足够走完「扫描 → 发布 → 写」，一旦发出写请求就是缺陷。
+        const windowDeadline = Date.now() + 5_000
+        while (ctx.now().writeAttempts === 0 && Date.now() < windowDeadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 100))
+        }
+        ctx.eq(ctx.now().writeAttempts, 0, `${item.label}：A 持目标锁期间，B 不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
+        ctx.check(!hasPath(ctx.now().paths, 'POST /like'), `${item.label}：A 持目标锁期间不得有写入请求（paths：${ctx.now().paths.join(' | ')}）`)
+
+        // 放行 A，两个方向各自跑完。
+        writeFileSync(goFile, '')
+        const [a, b] = await Promise.all([first, second])
+
+        ctx.eq(ctx.now().writeAttempts, 1, `${item.label}：两个来源合计只能发出 1 次写入请求（实际 ${ctx.now().writeAttempts}）`)
+        ctx.eq(ctx.now().writes, 1, `${item.label}：目标平台只能被写入 1 次（实际 ${ctx.now().writes}）`)
+        ctx.eq(emu.state.netease.favorites.filter((track) => track.id === neteaseA).length, 1, `${item.label}：网易云里该曲目只能有 1 份`)
+
+        // 写入的必须是 A；B 自己不留任何账本条目，也不得中止。
+        ctx.eq(ctx.entry(qqA), undefined, `${item.label}：B 不得为本来源留下任何账本条目`)
+        ctx.eq(b.code, 0, `${item.label}：B 被拦截时不得中止（stderr：${b.stderr.trim()}）`)
+        const skipped = (b.json?.skipped ?? []) as Json[]
+        if (item.ackEmptyObject) {
+          // A 停在 pending：跨来源 pending 门禁拦截（第一道）。
+          ctx.eq(ctx.entry(sodaA)?.state, 'pending', `${item.label}：A 的账本必须停在 pending（结果未知）`)
+          ctx.eq(ctx.entry(sodaA)?.attempts, 1, `${item.label}：A 只登记 1 次尝试`)
+          ctx.eq(ctx.entry(sodaA)?.lastOutcome, 'unknown', `${item.label}：A 的结局必须是「结果未知」`)
+          ctx.check(
+            skipped.some((hit) => hit.sourceId === qqA && String(hit.reason).includes('跨来源一律拦截')),
+            `${item.label}：B 必须说明被跨来源拦截（实际 ${JSON.stringify(skipped)}）`,
+          )
+          ctx.check(a.code !== 0, `${item.label}：A 的写入结果未知时应中止并返回非 0（实际 ${a.code}）`)
+        } else {
+          // A 已确认：锁内第二道复核必须看到「本轮期间新增的 confirmed」，直接跳过发包（零写入）。
+          ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', `${item.label}：A 的账本必须是 confirmed`)
+          ctx.eq(ctx.entry(sodaA)?.attempts, 1, `${item.label}：A 只登记 1 次尝试`)
+          ctx.check(
+            skipped.some((hit) => hit.sourceId === qqA && hit.state === 'present' && String(hit.reason).includes('本轮期间')),
+            `${item.label}：B 必须说明目标已由另一来源在本轮期间写入并确认（实际 ${JSON.stringify(skipped)}）`,
+          )
+          ctx.eq(a.code, 0, `${item.label}：A 正常写入时不得中止（stderr：${a.stderr.trim()}）`)
+        }
+        assertNoDestructive(ctx, `跨来源并发写（${item.label}）`)
+      } finally {
+        emu.faults.writeAckEmptyObject = false
+        rmSync(pausedFile, { force: true })
+        rmSync(goFile, { force: true })
+      }
     }
-    ctx.note('目标级锁把「跨源扫描 + 发布 pending + 写 + 结账」压成原子：两个来源并发只发 1 次写入（对齐 formal/Sync.tla 的 I6 与三条动作断言）')
+    ctx.note('目标级锁把「跨源扫描 + 发布 pending + 写 + 结账」压成原子，锁内再复核跨源 pending 与本轮新增的 confirmed：两种结局下并发都只发 1 次写入（对齐 formal/Sync.tla 的 I6 与三条动作断言）')
   },
 }
 // ───────────────────────── 场景：游标并发合并写 ─────────────────────────
