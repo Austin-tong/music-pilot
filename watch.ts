@@ -378,7 +378,7 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
   if (!dryRun) {
     // 每一处写入都已在文件锁内原子落盘；这里只重新读一次磁盘最新状态用于摘要（绝不整份覆写）。
     library = openLibrary()
-    if (cursorsDirty && cursorsWritable) saveCursors(cursors, clock())
+    if (cursorsDirty && cursorsWritable) await saveCursors(cursors, clock())
   }
   return {
     startedAt,

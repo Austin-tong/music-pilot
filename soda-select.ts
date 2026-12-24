@@ -3,7 +3,7 @@
 // 系统判据不成立且没有人工确认记录时，一律拒绝并零写入。
 import type { HttpClient } from './httpc.ts'
 import { Failure, check, numericId, text, type Platform, type Track } from './core.ts'
-import { loadJson, saveJson, selectionFile } from './store.ts'
+import { loadJson, saveJson, scopeOf, selectionFile, withScopeLock } from './store.ts'
 import { parseTrack, type Account } from './adapters.ts'
 
 export type SodaSelection =
@@ -108,7 +108,15 @@ export function loadSodaSelection(accountId: string): StoredSelection | null {
   return stored
 }
 
-export function saveSodaSelection(account: Account, selection: SodaSelection, fingerprint?: string): StoredSelection {
+/**
+ * 落盘人工确认记录：整本读—改—写必须持锁（AGENTS.md 规则 3：所有状态文件落盘均持锁）。
+ * 锁键只取选单本身，不与任何同步作用域嵌套，调用方不得在持锁时再取别的锁。
+ */
+export async function saveSodaSelection(
+  account: Account,
+  selection: SodaSelection,
+  fingerprint?: string,
+): Promise<StoredSelection> {
   const record: StoredSelection = {
     platform: 'soda',
     accountId: account.id,
@@ -116,12 +124,17 @@ export function saveSodaSelection(account: Account, selection: SodaSelection, fi
     ...(selection.kind === 'playlist' ? { playlistId: selection.id, name: selection.name, fingerprint } : {}),
     confirmedAt: Date.now(),
   }
-  saveJson(selectionFile(), record)
-  return record
+  return withScopeLock(scopeOf(['soda-selection']), async () => {
+    saveJson(selectionFile(), record)
+    return record
+  })
 }
 
-export function clearSodaSelection(): void {
-  saveJson(selectionFile(), null)
+/** 清除人工确认记录：同样持锁落盘（0600 原子写）。 */
+export async function clearSodaSelection(): Promise<void> {
+  await withScopeLock(scopeOf(['soda-selection']), async () => {
+    saveJson(selectionFile(), null)
+  })
 }
 
 /**
@@ -233,7 +246,7 @@ export async function confirmSodaPlaylist(
     check(options.verified, `歌单「${candidate.name}」命中疑似自建判据（${candidate.reasons.join('；')}）。若你已人工核对它确实是你的「我喜欢」，请加 --i-verified 重新确认。`)
   }
   const selection: SodaSelection = { kind: 'playlist', id: candidate.id, name: candidate.name, confirmedAt: Date.now() }
-  saveSodaSelection(account, selection, fingerprintOf(candidate))
+  await saveSodaSelection(account, selection, fingerprintOf(candidate))
   return selection
 }
 

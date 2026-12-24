@@ -169,8 +169,8 @@ export async function acquireLock(scope: string, options: { timeoutMs?: number }
 
 const inProcessQueues = new Map<string, Promise<unknown>>()
 
-async function withFileLock<T>(scope: string, job: () => Promise<T>): Promise<T> {
-  const lock = await acquireLock(scope)
+async function withFileLock<T>(scope: string, job: () => Promise<T>, options: { timeoutMs?: number } = {}): Promise<T> {
+  const lock = await acquireLock(scope, options)
   try {
     return await job()
   } finally {
@@ -182,11 +182,11 @@ async function withFileLock<T>(scope: string, job: () => Promise<T>): Promise<T>
  * 同一作用域（scope）串行化：进程内队列 + 跨进程文件锁。
  * 保证任意时刻至多一个 sync 在执行；拿锁之后调用方必须重新 openLedger，禁止两个请求同时读旧账本并发写。
  */
-export function withScopeLock<T>(scope: string, job: () => Promise<T>): Promise<T> {
+export function withScopeLock<T>(scope: string, job: () => Promise<T>, options: { timeoutMs?: number } = {}): Promise<T> {
   const previous = inProcessQueues.get(scope) ?? Promise.resolve()
   const next = previous.then(
-    () => withFileLock(scope, job),
-    () => withFileLock(scope, job),
+    () => withFileLock(scope, job, options),
+    () => withFileLock(scope, job, options),
   )
   inProcessQueues.set(
     scope,
@@ -196,4 +196,36 @@ export function withScopeLock<T>(scope: string, job: () => Promise<T>): Promise<
     ),
   )
   return next
+}
+
+/**
+ * 与 withScopeLock 同一套「进程内队列 + 跨进程文件锁」，但把锁以句柄形式交给调用方，
+ * 便于把一段既有循环整体包进临界区而不必重排成回调。调用方必须在 finally 里 release()。
+ */
+export async function acquireScopeLock(scope: string, options: { timeoutMs?: number } = {}): Promise<() => void> {
+  const previous = inProcessQueues.get(scope) ?? Promise.resolve()
+  let releaseQueue: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => {
+    releaseQueue = resolve
+  })
+  inProcessQueues.set(scope, gate)
+  await previous.catch(() => undefined)
+  let lock: { release: () => void }
+  try {
+    lock = await acquireLock(scope, options)
+  } catch (error) {
+    // 拿不到文件锁（超时等）：必须放行队列，否则同一进程里排队的下一个请求会永远等下去。
+    releaseQueue()
+    throw error
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    try {
+      lock.release()
+    } finally {
+      releaseQueue()
+    }
+  }
 }

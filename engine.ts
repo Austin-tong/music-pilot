@@ -6,9 +6,17 @@
 //             I3 无任何删除动作 + 目标被移出转 suppressed（跨源编号也不得绕过）；
 //             I4 读取失败/残缺包络/探测失败即零写入；
 //             I5 作用域含双方账号与选单，写入与回读前都复核账号（计划账号一路透传到适配器）。
-import { RateLimitedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
+import { RateLimitedFailure, UncertainFailure, authPlatformOf, isAuthFailure } from './httpc.ts'
 import { DIRECTIONS, Failure, artistKeys, check, norm, sameRecording, type Platform, type Track } from './core.ts'
-import { adapterFor, type Account, type Adapter, type Found, type Snapshot, type WriteRef } from './adapters.ts'
+import {
+  adapterFor,
+  writeToTarget,
+  type Account,
+  type Adapter,
+  type Found,
+  type Snapshot,
+  type WriteRef,
+} from './adapters.ts'
 import { chooseCandidate, matchPool, matcherConfig, type MatchCandidate } from './matcher.ts'
 import { requireSession } from './login.ts'
 import { sodaClient } from './platforms.ts'
@@ -29,6 +37,7 @@ import {
   confirm,
   countByState,
   crossLedgerBlockers,
+  crossLedgerConfirmations,
   decideWrite,
   describeRef,
   entryOf,
@@ -42,7 +51,13 @@ import {
   type CrossLedgerBlocker,
   type Ledger,
 } from './ledger.ts'
-import { scopeOf, withScopeLock } from './store.ts'
+import { acquireScopeLock, scopeOf, withScopeLock } from './store.ts'
+
+/**
+ * 目标级锁（跨来源互斥）的最长等待：目标锁要等别的来源把整轮写完（首轮可能写上几分钟），
+ * 等待上限给 30 分钟；超时即抛 Failure 拒绝继续，绝不降级成无锁写入。
+ */
+const TARGET_LOCK_TIMEOUT_MS = 30 * 60_000
 
 /** 「累计到阈值的可靠缺失」的统一文案：计划阶段与锁内落盘必须完全一致（落盘 misses 与文案同源）。 */
 function secondMissReason(misses: number): string {
@@ -120,6 +135,11 @@ export type Plan = {
   budgetSkipped: string[]
   /** 计划生成时刻与本轮 checking 观察窗口：锁内复核按同一时钟判断「仍是同一轮且窗口已过」。 */
   now: number
+  /**
+   * 发起目标快照读取的时刻：锁内跨来源 confirmed 复核的时间界线。
+   * 必须早于读目标快照——读空快照之后、计划生成之前由并发来源完成的写入，仍算本轮新增。
+   */
+  targetSnapshotStartedAt: number
   checkingWindowMs: number
 }
 
@@ -262,6 +282,16 @@ function crossLedgerReason(targetId: string, blockers: CrossLedgerBlocker[]): st
   return `另一来源账本（作用域 ${first.scope.slice(0, 8)}…，源曲目 ${first.sourceId}）对同一目标曲目 ${targetId} 存在未结的 pending 记录（${outcome}）${others}${legacy}：结果未知，跨来源一律拦截，本轮零写入、不重发`
 }
 
+/**
+ * 跨来源「本轮期间已确认」命中的统一文案：另一个来源在等锁期间已经写入并确认，本来源零写入跳过。
+ */
+function crossConfirmedReason(targetId: string, hits: CrossLedgerBlocker[]): string {
+  const first = hits[0]!
+  const legacy = first.unattributed ? '（该账本缺少目标账号归属，按目标曲目保守匹配）' : ''
+  const others = hits.length > 1 ? `等 ${hits.length} 条确认记录` : ''
+  return `另一来源账本（作用域 ${first.scope.slice(0, 8)}…，源曲目 ${first.sourceId}）在本轮期间已对同一目标曲目 ${targetId} 写入并确认${others}${legacy}：目标已存在，本来源不再重复写入（零写入）`
+}
+
 function assertSessionAccount(sessionAccountId: string | undefined, account: Account): void {
   if (sessionAccountId) {
     check(
@@ -336,6 +366,10 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
   assertSessionAccount(targetSession.accountId, targetAccount)
 
   const sourceRead = await readSource(from, source, sourceAccount, sourceSession.cookie)
+  // 跨来源 confirmed 复核的时间界线必须早于「读目标快照」：读空快照之后才由并发来源完成的
+  // 写入，必须仍算本轮新增（锁内一律跳过，零写入）。调用方注入的 now（如 watch 轮起点）更早，
+  // 同样满足「早于读快照」。
+  const targetSnapshotStartedAt = options.now ?? Date.now()
   const targetSnapshot = await target.favorites()
   check(targetSnapshot.account.id === targetAccount.id, '目标账号在读取期间发生变化，读取中止')
 
@@ -660,6 +694,7 @@ export async function buildPlan(from: Platform, to: Platform, options: PlanOptio
     truncated,
     budgetSkipped,
     now,
+    targetSnapshotStartedAt,
     checkingWindowMs,
   }
 }
@@ -818,186 +853,235 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
     report.authFailure = { platform: authPlatformOf(error), message: describe(error) }
   }
 
-  for (let index = 0; index < plan.items.length; index += 1) {
-    const item = plan.items[index]!
-    const sourceId = item.source.id
-    if (item.state === 'pending') {
-      // pending 记录可能属于另一个源编号（同一目标曲目的别名）：只能回读，绝不绕过门禁直接写。
-      const entryId = item.aliasOf ?? sourceId
-      const isAlias = entryId !== sourceId
-      const entry = entryOf(ledger, entryId)
-      check(entry, `计划与账本不一致：缺少 ${entryId} 的 pending 记录`)
-      // 计划是在拿锁之前生成的快照：等锁期间另一个同步可能已经把这条记录写完并确认（或被抑制）。
-      // 此时必须以锁内重新打开的账本为准：零写入、不重复 confirm，更不能把已确认的记录当成 pending 重发（I1/I2）。
-      if (entry.state === 'confirmed') {
-        report.skipped.push({
-          sourceId,
-          state: 'present',
-          reason: `计划快照已过期：${entryId} 在等锁期间已由并发的同步写入并确认，本轮零写入`,
-        })
-        continue
-      }
-      if (entry.state === 'suppressed') {
-        report.skipped.push({
-          sourceId,
-          state: 'suppressed',
-          reason: `计划快照已过期：${entryId} 已被用户移出目标并抑制，本轮零写入`,
-        })
-        continue
-      }
-      // I2：先回读，绝不盲写。
-      let present: boolean
-      try {
-        present = await target.has(entry.targetRef, expected)
-      } catch (error) {
-        noteAuth(error)
-        report.pending.push(entryId)
-        markAborted(`回读目标平台失败，${entryId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
-        break
-      }
-      if (present) {
-        confirm(ledger, entryId, '重启回读确认：目标平台已收藏该曲目（未重发写入）')
-        report.confirmedByReadback.push(entryId)
-        if (isAlias) {
+  // 目标级串行化（跨来源互斥）：锁键只按「目标平台 + 目标账号」算，不含来源。
+  // 跨源扫描、本方 pending 发布、写请求、写后结账必须整段原子——否则「汽水→网易云」与「QQ→网易云」
+  // 各持自己的作用域锁，两路都能扫到「对方还没有 pending」，对同一目标曲目各发一次写入。
+  // 加锁顺序固定为「作用域锁 → 目标锁」，任何路径都不得在持目标锁时再去取作用域锁（防死锁）。
+  const targetScope = scopeOf(['target-write', plan.to, plan.targetAccount.id])
+  const releaseTargetLock = await acquireScopeLock(targetScope, { timeoutMs: TARGET_LOCK_TIMEOUT_MS })
+  try {
+    for (let index = 0; index < plan.items.length; index += 1) {
+      const item = plan.items[index]!
+      const sourceId = item.source.id
+      if (item.state === 'pending') {
+        // pending 记录可能属于另一个源编号（同一目标曲目的别名）：只能回读，绝不绕过门禁直接写。
+        const entryId = item.aliasOf ?? sourceId
+        const isAlias = entryId !== sourceId
+        const entry = entryOf(ledger, entryId)
+        check(entry, `计划与账本不一致：缺少 ${entryId} 的 pending 记录`)
+        // 计划是在拿锁之前生成的快照：等锁期间另一个同步可能已经把这条记录写完并确认（或被抑制）。
+        // 此时必须以锁内重新打开的账本为准：零写入、不重复 confirm，更不能把已确认的记录当成 pending 重发（I1/I2）。
+        if (entry.state === 'confirmed') {
           report.skipped.push({
             sourceId,
             state: 'present',
-            reason: `目标曲目已由源 ${entryId} 写入并回读确认，本源编号不再重复写入`,
+            reason: `计划快照已过期：${entryId} 在等锁期间已由并发的同步写入并确认，本轮零写入`,
           })
+          continue
         }
-        continue
-      }
-      if (isAlias) {
-        // 别名 pending 且回读查无：结果未知，绝不绕过门禁补写（否则可能把用户已移出的曲目写回）。
-        report.pending.push(entryId)
-        report.skipped.push({
-          sourceId,
-          state: 'pending',
-          reason: `另一源编号 ${entryId} 对同一目标曲目存在未确认写入且回读查无：结果未知，保持 pending 等待人工核对，未发出写入`,
-        })
-        continue
-      }
-      if (!canResend(entry)) {
+        if (entry.state === 'suppressed') {
+          report.skipped.push({
+            sourceId,
+            state: 'suppressed',
+            reason: `计划快照已过期：${entryId} 已被用户移出目标并抑制，本轮零写入`,
+          })
+          continue
+        }
+        // I2：先回读，绝不盲写。
+        let present: boolean
+        try {
+          present = await target.has(entry.targetRef, expected)
+        } catch (error) {
+          noteAuth(error)
+          report.pending.push(entryId)
+          markAborted(`回读目标平台失败，${entryId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
+          break
+        }
+        if (present) {
+          confirm(ledger, entryId, '重启回读确认：目标平台已收藏该曲目（未重发写入）')
+          report.confirmedByReadback.push(entryId)
+          if (isAlias) {
+            report.skipped.push({
+              sourceId,
+              state: 'present',
+              reason: `目标曲目已由源 ${entryId} 写入并回读确认，本源编号不再重复写入`,
+            })
+          }
+          continue
+        }
+        if (isAlias) {
+          // 别名 pending 且回读查无：结果未知，绝不绕过门禁补写（否则可能把用户已移出的曲目写回）。
+          report.pending.push(entryId)
+          report.skipped.push({
+            sourceId,
+            state: 'pending',
+            reason: `另一源编号 ${entryId} 对同一目标曲目存在未确认写入且回读查无：结果未知，保持 pending 等待人工核对，未发出写入`,
+          })
+          continue
+        }
+        if (!canResend(entry)) {
+          report.pending.push(sourceId)
+          report.skipped.push({
+            sourceId,
+            state: 'pending',
+            reason:
+              outcomeOf(entry) === 'unknown'
+                ? '上一次写入结果未知（响应丢失或超时），回读查无不代表未送达：保持 pending 等待人工核对，未发出写入（避免把用户手动移出的曲目写回）'
+                : `已达重试上限 ${MAX_ATTEMPTS}，保持 pending 等待人工核对，未发出写入`,
+          })
+          continue
+        }
+        // 跨来源门禁同样约束重发：别的来源对同一目标曲目还有未结的 pending（结果未知）时，
+        // 本来源即使自己那一次是明确未落库，也绝不能再发第二次写——否则另一来源那次未知写入可能已经生效，
+        // 盲目补写会把用户已手动移出的曲目重新写回（对齐 formal/Sync.tla 的 I6）。
+        const crossResend = crossLedgerBlockers(
+          { platform: plan.to, accountId: plan.targetAccount.id, id: entry.targetRef.id },
+          { excludeScope: plan.scope },
+        )
+        if (crossResend.length > 0) {
+          report.pending.push(sourceId)
+          report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(entry.targetRef.id, crossResend) })
+          continue
+        }
+        recordAttempt(ledger, sourceId, `回读确认目标未收藏，使用同一目标凭据 ${describeRef(entry.targetRef)} 重发一次`)
+        const resendOutcome = await writeToTarget(target, entry.targetRef, expected)
+        if (resendOutcome.kind === 'confirmed') {
+          confirm(ledger, sourceId, '同凭据重发成功')
+          report.written.push(sourceId)
+          continue
+        }
+        noteAuth(resendOutcome.error)
         report.pending.push(sourceId)
-        report.skipped.push({
-          sourceId,
-          state: 'pending',
-          reason:
-            outcomeOf(entry) === 'unknown'
-              ? '上一次写入结果未知（响应丢失或超时），回读查无不代表未送达：保持 pending 等待人工核对，未发出写入（避免把用户手动移出的曲目写回）'
-              : `已达重试上限 ${MAX_ATTEMPTS}，保持 pending 等待人工核对，未发出写入`,
-        })
-        continue
-      }
-      recordAttempt(ledger, sourceId, `回读确认目标未收藏，使用同一目标凭据 ${describeRef(entry.targetRef)} 重发一次`)
-      try {
-        await target.add(entry.targetRef, expected)
-        confirm(ledger, sourceId, '同凭据重发成功')
-        report.written.push(sourceId)
-      } catch (error) {
-        noteAuth(error)
-        report.pending.push(sourceId)
-        if (error instanceof RejectedFailure) {
-          // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
-          report.rejected.push(sourceId)
-          markRejected(ledger, sourceId, `重发被平台明确拒绝（未落库）：${describe(error)}`)
-          markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(error)}`, index + 1)
-        } else {
-          // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
-          // 一律冻结 pending、绝不调 markRejected、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
-          markAborted(`重发写入结果未知（结果不明），${sourceId} 保持 pending 且不再重发，需人工核对：${describe(error)}`, index + 1)
+        switch (resendOutcome.kind) {
+          case 'not_sent_rejected':
+            // 只有「明确未落库」（写请求未发出，或平台明确拒绝且未执行）才允许后续用同一凭据再重发一次。
+            report.rejected.push(sourceId)
+            markRejected(ledger, sourceId, {
+              ...resendOutcome,
+              reason: `重发被平台明确拒绝（未落库）：${describe(resendOutcome.error)}`,
+            })
+            markAborted(`重发被平台明确拒绝，${sourceId} 保持 pending：${describe(resendOutcome.error)}`, index + 1)
+            break
+          case 'sent_unknown':
+            // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
+            // 一律冻结 pending、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
+            // 类型层已经不允许把 sent_unknown 传给 markRejected（它只接受 not_sent_rejected）。
+            markAborted(`重发写入结果未知（结果不明），${sourceId} 保持 pending 且不再重发，需人工核对：${describe(resendOutcome.error)}`, index + 1)
+            break
+          default:
+            assertNever(resendOutcome)
         }
         break
       }
-      continue
-    }
 
-    if (item.state === 'suppressed' && notSuppressed.has(sourceId)) {
-      // 锁内复核后并未抑制（等锁期间已恢复 confirmed，或累计缺失仍未达阈值）：计划里的抑制条目已过期，
-      // 绝不能再报成抑制（上面的状态迁移循环已如实记录结果）。
-      continue
-    }
+      if (item.state === 'suppressed' && notSuppressed.has(sourceId)) {
+        // 锁内复核后并未抑制（等锁期间已恢复 confirmed，或累计缺失仍未达阈值）：计划里的抑制条目已过期，
+        // 绝不能再报成抑制（上面的状态迁移循环已如实记录结果）。
+        continue
+      }
 
-    if (item.state !== 'ready') {
-      report.skipped.push({ sourceId, state: item.state, reason: item.reason })
-      continue
-    }
+      if (item.state !== 'ready') {
+        report.skipped.push({ sourceId, state: item.state, reason: item.reason })
+        continue
+      }
 
-    const ref = item.ref
-    check(ref, `计划条目 ${sourceId} 缺少写入凭据，拒绝继续`)
-    // 锁内写前复核：等锁期间别的来源可能已对同一目标曲目发过写入且结果未知。
-    // 跨来源一律拦截（零写入、不登记 pending、不重发）。
-    const cross = crossLedgerBlockers(
-      { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
-      { excludeScope: plan.scope },
-    )
-    if (cross.length > 0) {
-      report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(ref.id, cross) })
-      continue
-    }
-    const decision = decideWrite(ledger, sourceId, ref)
-    if (decision.action === 'skip') {
-      report.skipped.push({ sourceId, state: item.state, reason: decision.reason })
-      continue
-    }
-    if (decision.action === 'recover') {
-      // 计划与账本出现分歧时按 pending 处理：先回读，不发新请求。
-      report.pending.push(sourceId)
-      report.skipped.push({ sourceId, state: 'pending', reason: '账本出现未确认记录，本轮改为回读确认，未发出写入' })
-      continue
-    }
-    if (decision.action === 'gate') {
-      // 目标维度门禁：另一个源编号对同一目标曲目处于 pending —— 只能回读确认，绝不绕过直接写。
-      const alias = decision.entry
-      let present: boolean
-      try {
-        present = await target.has(alias.targetRef, expected)
-      } catch (error) {
-        noteAuth(error)
+      const ref = item.ref
+      check(ref, `计划条目 ${sourceId} 缺少写入凭据，拒绝继续`)
+      // 锁内写前复核：等锁期间别的来源可能已对同一目标曲目发过写入且结果未知。
+      // 跨来源一律拦截（零写入、不登记 pending、不重发）。
+      const cross = crossLedgerBlockers(
+        { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
+        { excludeScope: plan.scope },
+      )
+      if (cross.length > 0) {
+        report.skipped.push({ sourceId, state: 'blocked', reason: crossLedgerReason(ref.id, cross) })
+        continue
+      }
+      // 锁内写前复核（第二道）：等锁期间别的来源可能已经对同一目标曲目写入并确认（confirmed）。
+      // 时间界线取「发起目标快照读取之前」（plan.targetSnapshotStartedAt）：读空快照之后才由
+      // 并发来源完成的确认一律算本轮新增（零写入）；历史上早已确认、之后被用户移出的曲目
+      // 仍允许按计划补写，绝不在这里误拦。
+      const confirmedElsewhere = crossLedgerConfirmations(
+        { platform: plan.to, accountId: plan.targetAccount.id, id: ref.id },
+        { excludeScope: plan.scope, since: plan.targetSnapshotStartedAt },
+      )
+      if (confirmedElsewhere.length > 0) {
+        report.skipped.push({ sourceId, state: 'present', reason: crossConfirmedReason(ref.id, confirmedElsewhere) })
+        continue
+      }
+      const decision = decideWrite(ledger, sourceId, ref)
+      if (decision.action === 'skip') {
+        report.skipped.push({ sourceId, state: item.state, reason: decision.reason })
+        continue
+      }
+      if (decision.action === 'recover') {
+        // 计划与账本出现分歧时按 pending 处理：先回读，不发新请求。
+        report.pending.push(sourceId)
+        report.skipped.push({ sourceId, state: 'pending', reason: '账本出现未确认记录，本轮改为回读确认，未发出写入' })
+        continue
+      }
+      if (decision.action === 'gate') {
+        // 目标维度门禁：另一个源编号对同一目标曲目处于 pending —— 只能回读确认，绝不绕过直接写。
+        const alias = decision.entry
+        let present: boolean
+        try {
+          present = await target.has(alias.targetRef, expected)
+        } catch (error) {
+          noteAuth(error)
+          report.pending.push(alias.sourceId)
+          markAborted(`回读目标平台失败，${alias.sourceId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
+          break
+        }
+        if (present) {
+          confirm(ledger, alias.sourceId, '回读确认：目标平台已收藏该曲目（未重发写入）')
+          report.confirmedByReadback.push(alias.sourceId)
+          report.skipped.push({
+            sourceId,
+            state: 'present',
+            reason: `目标曲目已由源 ${alias.sourceId} 写入并回读确认，本源编号不再重复写入`,
+          })
+          continue
+        }
         report.pending.push(alias.sourceId)
-        markAborted(`回读目标平台失败，${alias.sourceId} 保持 pending 且未发出任何写入：${describe(error)}`, index + 1)
-        break
-      }
-      if (present) {
-        confirm(ledger, alias.sourceId, '回读确认：目标平台已收藏该曲目（未重发写入）')
-        report.confirmedByReadback.push(alias.sourceId)
         report.skipped.push({
           sourceId,
-          state: 'present',
-          reason: `目标曲目已由源 ${alias.sourceId} 写入并回读确认，本源编号不再重复写入`,
+          state: 'pending',
+          reason: `${decision.reason}（回读查无，结果未知，保持 pending 等待人工核对，未发出写入）`,
         })
         continue
       }
-      report.pending.push(alias.sourceId)
-      report.skipped.push({
-        sourceId,
-        state: 'pending',
-        reason: `${decision.reason}（回读查无，结果未知，保持 pending 等待人工核对，未发出写入）`,
-      })
-      continue
-    }
-    recordAttempt(ledger, sourceId, '首次写入请求已登记')
-    try {
-      await target.add(ref, expected)
-      confirm(ledger, sourceId, '写入成功')
-      report.written.push(sourceId)
-    } catch (error) {
-      noteAuth(error)
+      recordAttempt(ledger, sourceId, '首次写入请求已登记')
+      const writeOutcome = await writeToTarget(target, ref, expected)
+      if (writeOutcome.kind === 'confirmed') {
+        confirm(ledger, sourceId, '写入成功')
+        report.written.push(sourceId)
+        continue
+      }
+      noteAuth(writeOutcome.error)
       report.pending.push(sourceId)
-      if (error instanceof RejectedFailure) {
-        // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。
-        // 只有这一类才允许后续在回读查无后用同一凭据重发一次。
-        report.rejected.push(sourceId)
-        markRejected(ledger, sourceId, `平台明确拒绝（未落库）：${describe(error)}`)
-        markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(error)}`, index + 1)
-      } else {
-        // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
-        // 一律冻结 pending、绝不调 markRejected、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
-        const kind = error instanceof UncertainFailure ? '写入结果未知（结果不明）' : '写入未获确认（结果不明）'
-        markAborted(`${kind}，${sourceId} 保持 pending 且不再重发，需人工核对：${describe(error)}`, index + 1)
+      switch (writeOutcome.kind) {
+        case 'not_sent_rejected':
+          // 明确未落库：写请求尚未发出，或平台明确拒绝且未执行（4xx / 401 / 明确拒绝业务码）。
+          // 只有这一类才允许后续在回读查无后用同一凭据重发一次。
+          report.rejected.push(sourceId)
+          markRejected(ledger, sourceId, { ...writeOutcome, reason: `平台明确拒绝（未落库）：${describe(writeOutcome.error)}` })
+          markAborted(`写入被平台明确拒绝，${sourceId} 保持 pending，本轮中止：${describe(writeOutcome.error)}`, index + 1)
+          break
+        case 'sent_unknown': {
+          // 写请求已发出但结果未知（200 {} 残缺包络、丢响应、超时、5xx、写后查号 401/AuthFailure 等）：
+          // 一律冻结 pending、绝不重发——否则会把用户手动移出的曲目重新写回（I1/I2）。
+          // 类型层已经不允许把 sent_unknown 传给 markRejected（它只接受 not_sent_rejected）。
+          const kind = writeOutcome.error instanceof UncertainFailure ? '写入结果未知（结果不明）' : '写入未获确认（结果不明）'
+          markAborted(`${kind}，${sourceId} 保持 pending 且不再重发，需人工核对：${describe(writeOutcome.error)}`, index + 1)
+          break
+        }
+        default:
+          assertNever(writeOutcome)
       }
       break
     }
+  } finally {
+    releaseTargetLock()
   }
 
   for (const sourceId of report.skipped.filter((entry) => entry.state === 'suppressed').map((entry) => entry.sourceId)) {
@@ -1014,6 +1098,11 @@ async function runSync(plan: Plan, source: Adapter, target: Adapter, ledger: Led
 function describe(error: unknown): string {
   if (error instanceof Failure) return error.message
   return error instanceof Error ? error.message : String(error)
+}
+
+/** 穷尽判别联合的编译期闸门：新增写入结局而漏改分支时，这里会直接变成编译错误。 */
+function assertNever(value: never): never {
+  throw new Failure(`未处理的写入结局：${JSON.stringify(value)}`)
 }
 
 /**

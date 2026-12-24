@@ -162,7 +162,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   }
   if (method === 'POST' && path === '/api/llm/config') {
     requireJson(req)
-    return send(res, 200, llmConfigView(saveLlmConfig(await readBody(req))))
+    return send(res, 200, llmConfigView(await saveLlmConfig(await readBody(req))))
   }
   if (method === 'POST' && path === '/api/llm/test') {
     requireJson(req)
@@ -195,7 +195,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     const session = loadSession('soda')
     if (!session) throw new Failure('汽水尚未登录')
     if (body.clear === true) {
-      clearSodaSelection()
+      await clearSodaSelection()
       return send(res, 200, { ok: true, message: '已清除汽水选单确认记录' })
     }
     const client = sodaClient(session.cookie)
@@ -203,7 +203,7 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
     if (body.kind === 'system') {
       const probe = await probeSodaSystemFavorites(client, account)
       if (!probe.ok) throw new Failure(`系统「我喜欢」判据不可用（${probe.reason}），拒绝确认；未做任何写入。`)
-      saveSodaSelection(account, { kind: 'system', label: '系统「我喜欢」收藏' })
+      await saveSodaSelection(account, { kind: 'system', label: '系统「我喜欢」收藏' })
       return send(res, 200, { ok: true, message: '已确认使用系统「我喜欢」收藏' })
     }
     if (body.kind === 'playlist') {

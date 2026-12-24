@@ -29,7 +29,7 @@
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Failure, check } from './core.ts'
-import type { WriteRef } from './adapters.ts'
+import type { NotSentRejected, WriteRef } from './adapters.ts'
 import { ledgerFile, loadJson, saveJson, statePath } from './store.ts'
 
 export type EntryState = 'pending' | 'confirmed' | 'checking' | 'suppressed'
@@ -151,7 +151,7 @@ export function entryOf(ledger: Ledger, sourceId: string): LedgerEntry | undefin
   return ledger.entries[sourceId]
 }
 
-/** 跨来源账本扫描命中的未结记录：另一本账本（另一个来源）对同一目标曲目还有 pending。 */
+/** 跨来源账本扫描命中的记录：另一本账本（另一个来源）对同一目标曲目还有未结 pending，或（传入 confirmedSince 时）本轮期间新增的 confirmed。 */
 export type CrossLedgerBlocker = {
   scope: string
   sourceId: string
@@ -173,10 +173,14 @@ export type CrossLedgerBlocker = {
  *
  * 归属缺失的旧账本按目标曲目 ID 保守匹配（宁可拦下、绝不跨源重发）。
  * 账本文件损坏一律抛 Failure（调用方零写入）。
+ *
+ * 传入 confirmedSince 时额外带出「该时刻之后才变成 confirmed」的记录（见 crossLedgerConfirmations）：
+ * 另一个来源在本轮期间已经写入并确认的曲目，第二个来源绝不能再发一次写请求。
+ * 不传时行为与从前完全一致：只收未结 pending。
  */
 export function crossLedgerBlockers(
   target: { platform: string; accountId: string; id: string },
-  options: { excludeScope?: string } = {},
+  options: { excludeScope?: string; confirmedSince?: number } = {},
 ): CrossLedgerBlocker[] {
   const dir = statePath('ledgers')
   let names: string[]
@@ -217,7 +221,16 @@ export function crossLedgerBlockers(
         entry.state === 'pending' || entry.state === 'confirmed' || entry.state === 'checking' || entry.state === 'suppressed',
         `账本条目状态非法：${file} ${key}`,
       )
-      if (entry.state !== 'pending') continue
+      if (entry.state !== 'pending') {
+        // 可选扩展：把「本轮计划生成之后才变成 confirmed」的记录一并带出（confirmedSince 为界）。
+        // 历史上早已确认、之后被用户移出的曲目不在此列，仍允许按计划补写。
+        const fresh =
+          options.confirmedSince !== undefined &&
+          entry.state === 'confirmed' &&
+          typeof entry.updatedAt === 'number' &&
+          entry.updatedAt >= options.confirmedSince
+        if (!fresh) continue
+      }
       if (!entry.targetRef || entry.targetRef.id !== target.id) continue
       blockers.push({
         scope: stored.scope,
@@ -230,6 +243,22 @@ export function crossLedgerBlockers(
     }
   }
   return blockers
+}
+
+/**
+ * 跨来源账本里「在 since 之后才变成 confirmed」的同一目标曲目记录。
+ *
+ * 另一个来源在本轮期间（等目标锁期间）已经写入并确认时，第二个来源绝不能再发一次写请求（I1）；
+ * 只认 since 之后新增的确认：历史上早已确认、之后被用户移出的曲目仍允许按计划补写。
+ * updatedAt 缺失或不是数字（旧账本）一律按「不是本轮新增」处理。
+ */
+export function crossLedgerConfirmations(
+  target: { platform: string; accountId: string; id: string },
+  options: { excludeScope?: string; since: number },
+): CrossLedgerBlocker[] {
+  return crossLedgerBlockers(target, { excludeScope: options.excludeScope, confirmedSince: options.since }).filter(
+    (hit) => hit.state === 'confirmed',
+  )
 }
 
 export function countByState(ledger: Ledger): Record<EntryState, number> {
@@ -378,13 +407,16 @@ export function canResend(entry: LedgerEntry): boolean {
  * 明确未落库后调用：只有这种结局才允许后续在回读查无后用同一凭据重发一次。
  * 只能用于「写请求尚未发出」与「平台明确拒绝且未执行」两类；
  * 写请求已发出后的任何异常（200 {} 残缺包络、写后查号 401/AuthFailure 等）绝不允许调用它。
+ *
+ * 入参类型只接受判别联合里的 not_sent_rejected（adapters.ts 的 NotSentRejected）：
+ * 把 sent_unknown 传进来是编译错误——写后未知从此在类型层就进不了「明确未落库」这条账本迁移。
  */
-export function markRejected(ledger: Ledger, sourceId: string, reason: string): LedgerEntry {
+export function markRejected(ledger: Ledger, sourceId: string, outcome: NotSentRejected): LedgerEntry {
   const entry = ledger.entries[sourceId]
   check(entry, `账本缺少曲目 ${sourceId} 的记录`)
   check(entry.state === 'pending', `曲目 ${sourceId} 不处于 pending，拒绝标记结局`)
   entry.lastOutcome = 'rejected'
-  entry.reason = reason
+  entry.reason = outcome.reason
   entry.updatedAt = Date.now()
   saveLedger(ledger)
   return entry

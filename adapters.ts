@@ -51,6 +51,45 @@ export interface Adapter {
   has(ref: WriteRef, expected?: ExpectedAccounts): Promise<boolean>
 }
 
+/**
+ * 目标写入结果的严格判别联合：写后未知在类型层就与「明确未落库」互斥。
+ * - confirmed          平台明确确认成功；
+ * - not_sent_rejected  明确未落库（写请求尚未发出，或平台明确拒绝且未执行）——只有这一类允许后续同凭据重发一次；
+ * - sent_unknown       写请求已发出但结果未知（丢响应 / 超时 / 5xx / 200 {} 残缺包络 / 写后查号失败）——绝不重发、绝不记为未落库。
+ *
+ * 判别键 kind 让 TypeScript 在编译期就拒绝把 sent_unknown 传给只接受 NotSentRejected 的 markRejected：
+ * 「写后未知被误记 rejected」从此是编译错误，而不是靠调用点自觉（对齐 formal/Sync.tla 的 I6 跨来源拦截与 I2）。
+ */
+export type WriteOutcome =
+  | { kind: 'confirmed' }
+  | { kind: 'not_sent_rejected'; reason: string; error: unknown }
+  | { kind: 'sent_unknown'; reason: string; error: unknown }
+
+/** 明确未落库：markRejected 的唯一合法入参类型。 */
+export type NotSentRejected = Extract<WriteOutcome, { kind: 'not_sent_rejected' }>
+/** 写后未知：一律冻结 pending，绝不允许进 markRejected。 */
+export type SentUnknown = Extract<WriteOutcome, { kind: 'sent_unknown' }>
+
+/**
+ * 把 add 抛出的错误收口成判别联合。
+ * 只有平台/桥明确给出的「未执行」证据（RejectedFailure 及其子类 AuthRejectedFailure）才算未落库；
+ * 其余一切（UncertainFailure、丢响应、超时、5xx、200 {} 残缺包络、写后查号失败）一律写后未知。
+ */
+export function writeFailureOutcome(error: unknown): NotSentRejected | SentUnknown {
+  const reason = error instanceof Error ? error.message : String(error)
+  return error instanceof RejectedFailure ? { kind: 'not_sent_rejected', reason, error } : { kind: 'sent_unknown', reason, error }
+}
+
+/** 目标写入的唯一入口：把 add 的抛错收口成判别联合，调用方只能按 kind 分支处理（穷尽即编译期保证）。 */
+export async function writeToTarget(adapter: Adapter, ref: WriteRef, expected?: ExpectedAccounts): Promise<WriteOutcome> {
+  try {
+    await adapter.add(ref, expected)
+    return { kind: 'confirmed' }
+  } catch (error) {
+    return writeFailureOutcome(error)
+  }
+}
+
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }

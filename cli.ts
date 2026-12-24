@@ -252,7 +252,7 @@ async function cmdSelect(positional: string[], flags: Record<string, string | bo
   const account = await adapter.account()
 
   if (flags.clear === true) {
-    clearSodaSelection()
+    await clearSodaSelection()
     process.stdout.write('已清除汽水选单确认记录。\n')
     return
   }
@@ -276,7 +276,7 @@ async function cmdSelect(positional: string[], flags: Record<string, string | bo
     if (!probe.ok) {
       fail(`系统「我喜欢」判据不可用（${probe.reason}），拒绝确认；未做任何写入。请改用 --playlist <ID> --confirm 人工确认。`)
     }
-    const selection = saveSodaSelection(account, { kind: 'system', label: '系统「我喜欢」收藏' })
+    const selection = await saveSodaSelection(account, { kind: 'system', label: '系统「我喜欢」收藏' })
     process.stdout.write(`已确认使用${selectionLabel({ kind: 'system', label: '系统「我喜欢」收藏' })}（记录时间 ${new Date(selection.confirmedAt).toISOString()}）。\n`)
     return
   }
