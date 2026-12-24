@@ -1,7 +1,7 @@
 // 三平台适配器：账号识别、「我喜欢」完整快照、搜索、写入、按 ID 回读。
 // 硬规则：任何残缺响应（partial / 缺字段 / 空对象）、分页中断、鉴权失效都抛 Failure，
 //         调用方据此零写入中止；写入与回读前必须复核「计划阶段认定的账号」，不一致立即抛 AuthFailure。
-import { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure, type HttpClient } from './httpc.ts'
+import { AuthFailure, AuthRejectedFailure, RejectedFailure, UncertainFailure, authPlatformOf, isAuthFailure, type HttpClient, type Query } from './httpc.ts'
 import { Failure, check, numericId, platformLabel, qqMid, text, type Platform, type Track } from './core.ts'
 import { jsonBody, neteaseClient, qqClient, sodaClient, sodaSearchClient } from './platforms.ts'
 
@@ -396,6 +396,26 @@ class SodaAdapter implements Adapter {
 
 // ───────────────────────── 网易云 ─────────────────────────
 
+/** 「喜欢的音乐」歌单在 /user/playlist 里的 specialType。 */
+const LIKED_PLAYLIST_SPECIAL_TYPE = 5
+/** /user/playlist 每页条数。 */
+const USER_PLAYLIST_PAGE = 50
+/** /playlist/track/all 每页条数（桥按 offset/limit 切片，默认 1000，这里取更保守的 500）。 */
+const PLAYLIST_TRACK_PAGE = 500
+
+/** 上一次发出的防缓存 timestamp（模块级：并发请求共享，保证严格递增、互不重复）。 */
+let lastFreshTimestamp = 0
+
+/**
+ * 防缓存 timestamp：必须严格唯一——同毫秒内的并发请求会拿到相同的 Date.now()，
+ * 相同 URL 会命中桥的同一份 apicache 缓存，等于没防缓存。这里取 max(当前毫秒, 上次 + 1)，
+ * 并发 64 次也保证每个 timestamp 都不重复。
+ */
+function freshTimestamp(): number {
+  lastFreshTimestamp = Math.max(Date.now(), lastFreshTimestamp + 1)
+  return lastFreshTimestamp
+}
+
 class NeteaseAdapter implements Adapter {
   readonly platform = 'netease' as const
   private readonly client: HttpClient
@@ -413,12 +433,105 @@ class NeteaseAdapter implements Adapter {
     return { platform: 'netease', id: numericId(account.id, '网易云账号 ID'), name: text(profile.nickname) }
   }
 
+  /**
+   * 防缓存读：本地 api-enhanced 桥对所有 200 响应挂了 2 分钟 apicache（server.js），
+   * 缓存键是 hostname + 完整 URL + cookies——同一 URL 复读必然拿到同一份旧 body，
+   * 于是写入后立刻回读「我喜欢」会读到写入前的列表（实测写入已进歌单、/likelist 仍滞后）。
+   * 唯一 timestamp 参数让缓存键每次都不同，x-apicache-force-fetch 头让桥直接绕过缓存。
+   */
+  private freshGet(path: string, query: Query): Promise<unknown> {
+    return this.client.get(path, { ...query, timestamp: freshTimestamp() }, { 'x-apicache-force-fetch': 'true' })
+  }
+
+  /** /likelist 的 ID 列表（防缓存读；残缺包络一律抛 Failure，绝不返回空列表）。 */
+  private async likelistIds(uid: string, what: string): Promise<string[]> {
+    const list = neteaseEnvelope(await this.freshGet('/likelist', { uid }), what, false, ['ids'])
+    const ids = arr(list.ids, `${what} ID 列表`).map((value) => numericId(value, '网易云曲目 ID'))
+    check(new Set(ids).size === ids.length, `${what} 出现重复曲目，读取中止`)
+    return ids
+  }
+
+  /**
+   * 「喜欢的音乐」歌单（/user/playlist 里 specialType=5 的那条）的全部曲目 ID，防缓存读。
+   * /likelist 查无时用它交叉确认：写入已生效但 /likelist 尚未刷新时，歌单往往已经能看到。
+   * 严格 fail-closed：partial、缺字段、找不到歌单、歌单缺所属账号 ID、歌单不属于当前账号、
+   * 分页没有前进（整页都是已读过的曲目）、空页却声明还有更多、401/503 一律抛 Failure（调用方零写入），
+   * 绝不当作空列表或「查无」。
+   * 注意：/user/playlist 声明的 trackCount 不能当完整性判据——真机实测声明 559 首而
+   * /playlist/track/all 实际只返回 551 首（部分曲目不可见），拿它卡条数会让真实读取全部中止。
+   * 完整性靠「读到空页才算读完 + 整页无新曲目即中止」保证（真机已验证 offset 越界回 200 + songs: []）。
+   */
+  private async likedPlaylistIds(uid: string): Promise<string[]> {
+    let playlistId: string | undefined
+    for (let offset = 0; offset < MAX_PAGES * USER_PLAYLIST_PAGE; offset += USER_PLAYLIST_PAGE) {
+      const record = neteaseEnvelope(
+        await this.freshGet('/user/playlist', { uid, limit: USER_PLAYLIST_PAGE, offset }),
+        '网易云用户歌单',
+        true,
+        ['playlist'],
+      )
+      const page = arr(record.playlist, '网易云用户歌单 playlist')
+      for (const item of page) {
+        const entry = obj(item, '网易云用户歌单条目')
+        if (Number(entry.specialType) !== LIKED_PLAYLIST_SPECIAL_TYPE) continue
+        // 归属校验不许跳过：userId（或 creator.userId）缺失就中止，绝不把「没校验」当成「校验通过」。
+        const creator = entry.creator === undefined || entry.creator === null ? undefined : obj(entry.creator, '网易云用户歌单条目 creator')
+        const owner = entry.userId ?? creator?.userId
+        check(owner !== undefined && owner !== null, '网易云「喜欢的音乐」歌单缺少所属账号 ID（userId），无法确认归属，读取中止')
+        check(numericId(owner, '网易云歌单所属账号 ID') === uid, '网易云「喜欢的音乐」歌单不属于当前账号，读取中止')
+        playlistId = numericId(entry.id, '网易云歌单 ID')
+        break
+      }
+      if (playlistId !== undefined || record.more !== true) break
+      check(page.length > 0, '网易云用户歌单分页返回空页却声明还有更多，读取中止')
+    }
+    check(playlistId !== undefined, '网易云用户歌单里找不到「喜欢的音乐」（specialType=5），读取中止')
+
+    const ids: string[] = []
+    const seen = new Set<string>()
+    let offset = 0
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const record = neteaseEnvelope(
+        await this.freshGet('/playlist/track/all', { id: playlistId, limit: PLAYLIST_TRACK_PAGE, offset }),
+        '网易云「喜欢的音乐」歌单曲目',
+        true,
+        ['songs'],
+      )
+      const songs = arr(record.songs, '网易云「喜欢的音乐」歌单曲目 songs')
+      // 读到空页才算读完：不把「短页」当结尾，避免服务端/代理压小页长时静默截断。
+      // 但空页却声明 more=true 属于分页不前进/截断异常，必须中止（真机空页不带 more）。
+      if (songs.length === 0) {
+        check(record.more !== true, '网易云「喜欢的音乐」歌单分页返回空页却声明还有更多，读取中止')
+        break
+      }
+      let added = 0
+      for (const song of songs) {
+        const id = numericId(obj(song, '网易云「喜欢的音乐」歌单曲目').id, '网易云曲目 ID')
+        if (seen.has(id)) continue
+        seen.add(id)
+        ids.push(id)
+        added += 1
+      }
+      // 按实际返回条数前进：服务端把页长压得比请求小时也不会漏读。
+      offset += songs.length
+      // 整页都是已读过的曲目 = 分页没有前进（重复页），继续读只会空转，立即中止。
+      check(added > 0, '网易云「喜欢的音乐」歌单分页没有前进（重复页），读取中止')
+      check(page < MAX_PAGES - 1, '网易云「喜欢的音乐」歌单分页超过上限，读取中止')
+    }
+    return ids
+  }
+
   async favorites(): Promise<Snapshot> {
     const before = await this.account()
-    const list = neteaseEnvelope(await this.client.get('/likelist', { uid: before.id }), '网易云「我喜欢」', false, ['ids'])
-    const ids = arr(list.ids, '网易云「我喜欢」ID 列表').map((value) => numericId(value, '网易云曲目 ID'))
+    const ids = await this.likelistIds(before.id, '网易云「我喜欢」')
+    // /likelist 写入后可能滞后：用「喜欢的音乐」歌单交叉确认，取并集（去重）。
+    // 歌单读取失败一律抛 Failure（零写入），绝不把残缺响应当成空列表。
     const unique = new Set(ids)
-    check(unique.size === ids.length, '网易云「我喜欢」出现重复曲目，读取中止')
+    for (const id of await this.likedPlaylistIds(before.id)) {
+      if (unique.has(id)) continue
+      unique.add(id)
+      ids.push(id)
+    }
     const tracks: Track[] = []
     for (let offset = 0; offset < ids.length; offset += 100) {
       const batch = new Set(ids.slice(offset, offset + 100))
@@ -485,8 +598,11 @@ class NeteaseAdapter implements Adapter {
   async has(ref: WriteRef, expected?: ExpectedAccounts): Promise<boolean> {
     const account = await this.account()
     assertAccount('netease', account, expected, '回读')
-    const list = neteaseEnvelope(await this.client.get('/likelist', { uid: account.id }), '网易云「我喜欢」回读', false, ['ids'])
-    return arr(list.ids, '网易云「我喜欢」回读 ID 列表').some((value) => String(value) === ref.id)
+    const ids = await this.likelistIds(account.id, '网易云「我喜欢」回读')
+    if (ids.some((id) => id === ref.id)) return true
+    // /likelist 查无：可能只是列表滞后，用「喜欢的音乐」歌单交叉确认；
+    // 歌单也查无才算不在库，读取失败一律抛 Failure（绝不当作查无）。
+    return (await this.likedPlaylistIds(account.id)).some((id) => id === ref.id)
   }
 }
 

@@ -25,6 +25,11 @@ export type SodaPlaylist = {
 
 export type PlatformName = 'soda' | 'netease' | 'qq'
 
+/** 仿真器里网易云「喜欢的音乐」歌单（specialType=5）的固定 ID。 */
+export const EMU_LIKED_PLAYLIST_ID = '2278085550'
+/** 仿真器里一个普通自建歌单（非「喜欢的音乐」，用来确认适配器只认 specialType=5）。 */
+export const EMU_OTHER_PLAYLIST_ID = '2278085551'
+
 export type PlatformState = {
   accountId: string
   nickname: string
@@ -102,6 +107,27 @@ export type Faults = {
   /** 网易云 /likelist 缓存延迟：接下来 N 次读取里隐藏这些曲目 ID（模拟写入后列表尚未刷新）。 */
   neteaseLikelistStaleIds: string[]
   neteaseLikelistStaleTimes: number
+  /**
+   * 网易云「喜欢的音乐」歌单缓存延迟：接下来 N 趟歌单读取（每趟以一次 /user/playlist 请求开始）
+   * 里隐藏这些曲目 ID。与 neteaseLikelistStaleIds 一起设置即表示「目标列表真的查无」。
+   */
+  neteasePlaylistStaleIds: string[]
+  neteasePlaylistStaleTimes: number
+  /** 网易云歌单读取（/user/playlist、/playlist/track/all）返回 partial=true（数据不完整）。 */
+  neteasePlaylistPartial: boolean
+  /** 网易云 /user/playlist 里没有 specialType=5 的「喜欢的音乐」歌单。 */
+  neteaseLikedPlaylistMissing: boolean
+  /** 网易云 /playlist/track/all 的服务端页长（>0 时压小页长，用于验证分页读完与去重；0 表示按请求的 limit）。 */
+  neteasePlaylistPageSize: number
+  /** 网易云 /user/playlist 声明的「喜欢的音乐」曲目数比 /playlist/track/all 实际返回的多 N 首（真机 559 vs 551）。 */
+  neteasePlaylistDeclaredExtra: number
+  /**
+   * 网易云「喜欢的音乐」歌单的归属字段形态：self=正常带 userId；missing=既无 userId 也无 creator.userId；
+   * foreign=userId 属于别的账号；creator=只有 creator.userId。
+   */
+  neteaseLikedPlaylistOwner: 'self' | 'missing' | 'foreign' | 'creator'
+  /** 网易云 /playlist/track/all 读到空页时仍声明 more=true（分页不前进/截断异常）。 */
+  neteasePlaylistEmptyPageMore: boolean
 }
 
 export type Stats = {
@@ -152,6 +178,14 @@ function emptyFaults(): Faults {
     searchIgnoreQuery: false,
     neteaseLikelistStaleIds: [],
     neteaseLikelistStaleTimes: 0,
+    neteasePlaylistStaleIds: [],
+    neteasePlaylistStaleTimes: 0,
+    neteasePlaylistPartial: false,
+    neteaseLikedPlaylistMissing: false,
+    neteasePlaylistPageSize: 0,
+    neteasePlaylistDeclaredExtra: 0,
+    neteaseLikedPlaylistOwner: 'self',
+    neteasePlaylistEmptyPageMore: false,
   }
 }
 
@@ -192,16 +226,21 @@ export class Emulator {
    * 测试钩子：每个请求进入时调用（await），可用于在「阻塞验号期间」并发改写会话文件，
    * 复现「保活刷新覆盖并发新登录」与「并发换号」等时序。仅供自测使用。
    */
-  onRequest: ((info: { method: string; path: string; platform: PlatformName | null }) => void | Promise<void>) | null = null
+  onRequest:
+    | ((info: { method: string; path: string; platform: PlatformName | null; search: string; headers: IncomingMessage['headers'] }) => void | Promise<void>)
+    | null = null
   private server: ReturnType<typeof createServer> | null = null
   /** 游标异常注入用：服务端自己往前翻页，但对外永远返回同一个游标字符串。 */
   private sodaRepeatOffset = 0
+  /** 当前这一趟歌单读取里被隐藏的曲目 ID（由 /user/playlist 请求决定，整趟 /playlist/track/all 沿用）。 */
+  private playlistStale: Set<string> | null = null
 
   reset(): void {
     for (const key of ['soda', 'netease', 'qq'] as const) Object.assign(this.state[key], emptyState())
     Object.assign(this.faults, emptyFaults())
     Object.assign(this.stats, emptyStats())
     this.sodaRepeatOffset = 0
+    this.playlistStale = null
   }
 
   resetStats(): void {
@@ -211,6 +250,12 @@ export class Emulator {
   trackOf(platform: PlatformName, id: string): EmuTrack | undefined {
     const state = this.state[platform]
     return [...state.favorites, ...state.catalog].find((track) => track.id === id)
+  }
+
+  /** 本趟歌单读取里实际可见的「喜欢的音乐」曲目（整趟沿用 /user/playlist 上决定的隐藏集合）。 */
+  private visibleLikedSongs(state: PlatformState): EmuTrack[] {
+    const stale = this.playlistStale
+    return stale ? state.favorites.filter((track) => !stale.has(track.id)) : state.favorites
   }
 
   async start(): Promise<string> {
@@ -238,7 +283,7 @@ export class Emulator {
   private platformOf(path: string): PlatformName | null {
     if (path.startsWith('/luna/')) return 'soda'
     if (path.startsWith('/api/qq/')) return 'qq'
-    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like' || path === '/login/refresh') {
+    if (path === '/user/account' || path === '/likelist' || path === '/song/detail' || path === '/cloudsearch' || path === '/like' || path === '/login/refresh' || path === '/user/playlist' || path === '/playlist/track/all') {
       return 'netease'
     }
     return null
@@ -272,7 +317,7 @@ export class Emulator {
     }
 
     const platform = this.platformOf(path)
-    if (this.onRequest) await this.onRequest({ method, path, platform })
+    if (this.onRequest) await this.onRequest({ method, path, platform, search: url.search, headers: req.headers })
     if (!platform) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: `未知路径 ${path}` }))
@@ -557,6 +602,54 @@ export class Emulator {
       const ids = state.favorites.map((track) => Number(track.id)).filter((id) => !stale || !stale.has(String(id)))
       const payload: Record<string, unknown> = { code: 200, ids }
       if (this.faults.neteasePartial) payload.partial = true
+      return payload
+    }
+    if (path === '/user/playlist') {
+      // 仿真实桥 /user/playlist：首条是 specialType=5 的「喜欢的音乐」，后面是普通自建歌单。
+      // 一趟歌单读取从这里开始：本趟是否注入缓存延迟（隐藏部分曲目）在 offset=0 的请求上决定，
+      // 并让歌单声明的曲目数与本趟实际可见的曲目一致
+      // （否则「读到条数 < 声明条数」会被适配器当成读取不完整而中止）。
+      const limit = Math.max(1, Number(url.searchParams.get('limit') ?? '30'))
+      const offset = Math.max(0, Number(url.searchParams.get('offset') ?? '0'))
+      if (offset === 0) {
+        const stale = this.faults.neteasePlaylistStaleTimes > 0 ? new Set(this.faults.neteasePlaylistStaleIds) : null
+        if (stale) this.faults.neteasePlaylistStaleTimes -= 1
+        this.playlistStale = stale
+      }
+      const visible = this.visibleLikedSongs(state)
+      const liked: Record<string, unknown> = {
+        id: Number(EMU_LIKED_PLAYLIST_ID),
+        name: '我喜欢的音乐',
+        specialType: 5,
+        trackCount: visible.length + this.faults.neteasePlaylistDeclaredExtra,
+      }
+      const owner = this.faults.neteaseLikedPlaylistOwner
+      if (owner === 'self') liked.userId = Number(state.accountId)
+      else if (owner === 'foreign') liked.userId = Number(state.accountId) + 1
+      else if (owner === 'creator') liked.creator = { userId: Number(state.accountId) }
+      const playlists = [
+        liked,
+        { id: Number(EMU_OTHER_PLAYLIST_ID), name: '自建歌单', specialType: 0, trackCount: 0, userId: Number(state.accountId) },
+      ]
+      if (this.faults.neteaseLikedPlaylistMissing) playlists.shift()
+      const payload: Record<string, unknown> = {
+        code: 200,
+        more: offset + limit < playlists.length,
+        playlist: playlists.slice(offset, offset + limit),
+      }
+      if (this.faults.neteasePlaylistPartial) payload.partial = true
+      return payload
+    }
+    if (path === '/playlist/track/all') {
+      // 仿真实桥 /playlist/track/all：按 offset/limit 切片，只服务「喜欢的音乐」歌单。
+      if ((url.searchParams.get('id') ?? '') !== EMU_LIKED_PLAYLIST_ID) return { code: 404, message: '歌单不存在' }
+      const requested = Math.max(1, Number(url.searchParams.get('limit') ?? '1000'))
+      const limit = this.faults.neteasePlaylistPageSize > 0 ? this.faults.neteasePlaylistPageSize : requested
+      const offset = Math.max(0, Number(url.searchParams.get('offset') ?? '0'))
+      const songs = this.visibleLikedSongs(state).slice(offset, offset + limit).map(neteaseWire)
+      const payload: Record<string, unknown> = { code: 200, songs, privileges: [] }
+      if (songs.length === 0 && this.faults.neteasePlaylistEmptyPageMore) payload.more = true
+      if (this.faults.neteasePlaylistPartial) payload.partial = true
       return payload
     }
     if (path === '/song/detail') {

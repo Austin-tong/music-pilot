@@ -458,7 +458,7 @@ async function reachable(base: string): Promise<boolean> {
 async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
   const bases: Array<{ platform: Platform; base: string; needsBridge: boolean; bridge: string }> = [
     { platform: 'soda', base: SODA_API, needsBridge: false, bridge: '直连官方接口（扫码可用 MUSICPILOT_SODA_PASSPORT_BRIDGE 走本地桥）' },
-    { platform: 'netease', base: NETEASE_BASE, needsBridge: true, bridge: '需要本地 api-enhanced 桥（/login/qr/*、/user/account、/likelist、/song/detail、/cloudsearch、/like）' },
+    { platform: 'netease', base: NETEASE_BASE, needsBridge: true, bridge: '需要本地 api-enhanced 桥（/login/qr/*、/user/account、/likelist、/user/playlist、/playlist/track/all、/song/detail、/cloudsearch、/like）' },
     { platform: 'qq', base: QQ_BASE, needsBridge: true, bridge: '需要本地 QQ 桥（/api/qq/login/*、/api/qq/playlist/tracks、/api/qq/search、/api/qq/playback/session、/api/qq/song/like*）' },
   ]
   const rows: Array<Record<string, unknown>> = []
