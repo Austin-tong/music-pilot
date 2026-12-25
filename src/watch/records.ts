@@ -55,12 +55,23 @@ function ledgerScopes(): string[] {
 /** Read-only display projection. Never return full ledger, library, or account objects. */
 export function readSyncRecords() {
   const library = openLibrary()
-  const { tracks: total, byPlatform } = librarySummary(library)
-  const index = new Map<string, { track: LibraryTrack; version: LibraryPlatformRecord }>()
+  const { byPlatform } = librarySummary(library)
+  let total = library.tracks.length
+  type IndexedTrack = { track: LibraryTrack; version: LibraryPlatformRecord }
+  const index = new Map<string, IndexedTrack>()
+  const legacyTargets = new Map<string, IndexedTrack | null>()
+  const legacyKey = (platform: Platform, status: string, updatedAt: number, version: Version) =>
+    JSON.stringify([platform, status, updatedAt, version.title, version.artist, version.album])
   for (const track of library.tracks) {
     for (const platform of PLATFORMS) {
       const version = track.platforms[platform]
-      if (version) index.set(trackKey(platform, version.trackId, version.accountId), { track, version })
+      if (!version) continue
+      const indexed = { track, version }
+      index.set(trackKey(platform, version.trackId, version.accountId), indexed)
+      if (version.status === 'present' || version.status === 'uncertain') {
+        const key = legacyKey(platform, statusOf(version.status), version.updatedAt, version)
+        legacyTargets.set(key, legacyTargets.has(key) ? null : indexed)
+      }
     }
   }
   const find = (platform: Platform | null, id: string, accountId?: string) => platform && (
@@ -69,6 +80,35 @@ export function readSyncRecords() {
   const records: SyncRecord[] = []
   const ledgerRows = new Set<string>()
   const represented = new Set<LibraryTrack>()
+  const linkedTracks = new Map<LibraryTrack, LibraryTrack>()
+  function root(track: LibraryTrack): LibraryTrack {
+    let parent = linkedTracks.get(track)
+    while (parent) {
+      const grandparent = linkedTracks.get(parent)
+      if (grandparent) linkedTracks.set(track, grandparent)
+      track = parent
+      parent = grandparent
+    }
+    return track
+  }
+  function represent(source?: LibraryTrack, target?: LibraryTrack): Coverage {
+    if (source) represented.add(source)
+    if (target) represented.add(target)
+    if (source && target) {
+      const a = root(source)
+      const b = root(target)
+      if (a !== b) {
+        linkedTracks.set(b, a)
+        total -= 1
+      }
+    }
+    const coverage = coverageOf(source)
+    for (const platform of PLATFORMS) {
+      const version = target?.platforms[platform]
+      if (coverage[platform] === null && version) coverage[platform] = statusOf(version.status)
+    }
+    return coverage
+  }
   for (const scope of ledgerScopes()) {
     const ledger = openLedger(scope)
     const from = ledger.source?.platform ?? ''
@@ -80,8 +120,7 @@ export function readSyncRecords() {
       const source = find(src, entry.sourceId, ledger.source?.accountId)
       const target = find(dst, entry.targetRef.id, ledger.target?.accountId)
       const track = (source || target)?.track
-      if (track) represented.add(track)
-      const coverage = coverageOf(track)
+      const coverage = represent(source ? source.track : undefined, target ? target.track : undefined)
       const status = statusOf(entry.state)
       if (src && source) coverage[src] = statusOf(source.version.status)
       if (dst) coverage[dst] = statusOf(target && target.version.updatedAt > entry.updatedAt ? target.version.status : entry.state)
@@ -105,10 +144,18 @@ export function readSyncRecords() {
       const { scope, sourceId, from, to, status, target, updatedAt } = direction
       const id = `sync:${scope}:${sourceId}`
       if (ledgerRows.has(id)) continue
-      represented.add(track)
+      // Older direction rows have no target ID. Only use a unique observation with the same
+      // platform, metadata, outcome and timestamp; do not collapse ambiguous matches.
+      const match = target?.id ? find(to, target.id, target.accountId)
+        : target && legacyTargets.get(legacyKey(to, status, updatedAt, target))
+      const coverage = represent(track, match?.track)
+      if (match) coverage[to] = statusOf(match.version.status)
       records.push({ ...versionOf(track), id, from, to, sourceId, status,
-        coverage: coverageOf(track), target: target ? versionOf(target) : null, updatedAt })
+        coverage, target: target ? versionOf(target) : null, updatedAt })
     }
+  }
+  // All directions must be considered before adding standalone rows: the target can sort before its source.
+  for (const track of library.tracks) {
     if (represented.has(track)) continue
     const versions = Object.values(track.platforms)
     // Prefer the latest outcome for a library-only row (a source observation is not a sync outcome).

@@ -46,7 +46,7 @@ export type LibraryDirection = {
   scope: string
   sourceId: string
   status: 'present' | 'unmatched' | 'skipped'
-  target?: Pick<Track, 'title' | 'artist' | 'album'>
+  target?: Pick<Track, 'title' | 'artist' | 'album'> & { id?: string; accountId?: string }
   updatedAt: number
 }
 
@@ -129,7 +129,11 @@ function parseDirection(value: unknown): LibraryDirection | null {
   const { from, to, scope, sourceId, status, updatedAt, target } = value
   return { from, to, scope, sourceId, status, updatedAt,
     ...(isRecord(target) && typeof target.title === 'string' && typeof target.artist === 'string' && typeof target.album === 'string'
-      ? { target: { title: target.title, artist: target.artist, album: target.album } } : {}),
+      ? { target: {
+          title: target.title, artist: target.artist, album: target.album,
+          ...(typeof target.id === 'string' && target.id ? { id: target.id } : {}),
+          ...(typeof target.accountId === 'string' && target.accountId ? { accountId: target.accountId } : {}),
+        } } : {}),
   }
 }
 
@@ -382,7 +386,7 @@ export function recordReport(library: Library, report: SyncReport, now = Date.no
     if (displayStatus) {
       const { target } = item
       track.directions = [...previous, { from, to, scope, sourceId, status: displayStatus, updatedAt: now,
-        ...(target ? { target: { title: target.title, artist: target.artist, album: target.album } } : {}),
+        ...(target ? { target: { id: target.id, accountId: targetAccountId, title: target.title, artist: target.artist, album: target.album } } : {}),
       }]
     } else if ((written.has(sourceId) || suppressed.has(sourceId) || checking.has(sourceId) || pending.has(sourceId)) && track.directions) {
       track.directions = previous

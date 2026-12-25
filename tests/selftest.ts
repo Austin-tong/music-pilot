@@ -1012,7 +1012,7 @@ const localWeb: Scenario = {
       const appJsText = await jsRes.text()
 
       // 用真实 HTTP 静态脚本驱动 DOM 和请求：覆盖筛选、勾选与乱序保护。
-      await (async () => {
+      const testUi = async (dedupFixtures: Json[]) => {
         interface MockEl {
           id: string
           value: string
@@ -1136,6 +1136,7 @@ const localWeb: Scenario = {
         const flush = () => new Promise((resolve) => setImmediate(resolve))
         const previewQueue: Array<{ body: Record<string, unknown>; resolve: (val: unknown) => void }> = []
         const syncPayloads: Array<Record<string, unknown>> = []
+        let recordFixture: Json = null
         const mockFetch = (url: string, init?: { method?: string; body?: string }) => {
           const parsedBody = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {}
           if (url === '/api/preview') {
@@ -1161,6 +1162,7 @@ const localWeb: Scenario = {
           if (url === '/api/watch-state?summary=1') return reply({ sessions: [] })
           if (url === '/api/directions') return reply({ directions: [{ from: 'soda', to: 'netease' }, { from: 'soda', to: 'qq' }] })
           if (url === '/api/records') {
+            if (recordFixture) return reply(recordFixture)
             return reply({
               library: { total: 3, byPlatform: { netease: 1, qq: 1, soda: 3 } },
               records: [
@@ -1320,7 +1322,20 @@ const localWeb: Scenario = {
         resolveNetease(3, 'Same direction but stale')
         await flush()
         ctx.eq(visibleTracks().join(','), 'Newest,Rain', '切回同方向后，预览序号仍拒绝更早的响应')
-      })()
+
+        for (const fixture of dedupFixtures) {
+          recordFixture = fixture
+          const status = fixture.records[0]?.status
+          getEl('recordsRefresh').dispatchEvent('click')
+          await flush()
+          for (const direction of ['', 'soda:netease']) {
+            chooseDirection(direction)
+            ctx.eq(visibleTracks().join(','), SONGS.A.title, `${status} / ${direction || '全部方向'}：时长相差 4 秒只显示一行`)
+            ctx.eq(getEl('statTracks').textContent, 1, '曲库计数只计算一次')
+            ctx.eq(getEl(status === 'synced' ? 'statSynced' : 'statSkipped').textContent, 1, '状态计数只计算一次')
+          }
+        }
+      }
 
       const htmlRes = await fetch(`http://127.0.0.1:${port}/`)
       ctx.eq(htmlRes.status, 200, '首页 fetch 应返回 200')
@@ -1443,6 +1458,66 @@ const localWeb: Scenario = {
       ctx.eq(pending?.status, 'pending', '待确认状态来自账本而非曲库')
       ctx.eq(pending?.target, null, '曲库缺失时不猜测目标版本')
       ctx.eq(ctx.stats().writes, 2, '读取待确认账本不会重发')
+
+      // Write two distinct library keys via a real uncertain result (180s vs 184s).
+      for (const file of ledgerFiles) rmSync(file)
+      emu.state.soda.favorites = [{ ...emuTrack('soda', 'A'), ms: 180_000 }]
+      emu.state.netease.favorites = [{ ...emuTrack('netease', 'A'), ms: 184_000 }]
+      const uncertain = await httpJson(port, { method: 'POST', path: '/api/sync',
+        body: { from: 'soda', to: 'netease', confirm: true } })
+      ctx.eq(uncertain.json?.report?.skipped?.[0]?.state, 'uncertain', '时长相差 4 秒时不直接写入')
+      for (const name of readdirSync(ledgerPath)) {
+        const file = join(ledgerPath, name)
+        ctx.eq(Object.keys(JSON.parse(readFileSync(file, 'utf8')).entries).length, 0, '不确定候选不创建账本条目')
+        rmSync(file)
+      }
+      const rawLibrary = JSON.parse(readFileSync(libraryFile, 'utf8'))
+      const sourceTrack = rawLibrary.tracks.find((track: Json) => track.platforms.soda)
+      const targetTrack = rawLibrary.tracks.find((track: Json) => track.platforms.netease)
+      ctx.eq(rawLibrary.tracks.length, 2, '原始曲库确有两个不同的键')
+      ctx.eq(targetTrack.ms - sourceTrack.ms, 4000, '源/目标曲目时长相差 4 秒')
+      ctx.eq(sourceTrack.directions[0]?.target?.id, idFor('netease', 'A'), '方向结果保存精确目标曲目 ID')
+      rawLibrary.tracks.reverse() // Target is visited first; it must not become a standalone row.
+      targetTrack.platforms.netease.updatedAt += 1000 // Exact link survives a later target observation.
+      writeFileSync(libraryFile, JSON.stringify(rawLibrary))
+      const unmatchedRecords = await httpJson(port, { path: '/api/records' })
+      ctx.eq(unmatchedRecords.json?.records?.length, 1, '不确定候选只显示有方向的记录')
+      ctx.eq(unmatchedRecords.json?.records?.[0]?.coverage?.netease, 'unmatched', '关联目标状态在平台覆盖中保留')
+      ctx.check(!unmatchedRecords.text.includes('accountId'), '显示结果不暴露关联目标的账号')
+
+      const direction = sourceTrack.directions[0]
+      targetTrack.platforms.netease.updatedAt = direction.updatedAt
+      delete direction.target.id
+      delete direction.target.accountId
+      writeFileSync(libraryFile, JSON.stringify(rawLibrary))
+      const legacy = await httpJson(port, { path: '/api/records' })
+      ctx.eq(legacy.json?.records?.length, 1, '旧格式可用同一轮唯一的候选观测消除重复')
+      ctx.eq(legacy.json?.library?.total, 1, '旧格式不重复统计关联曲目')
+
+      // Confirmed ledger plus two library keys models a previously confirmed different-length match.
+      delete sourceTrack.directions
+      targetTrack.platforms.netease.status = 'synced'
+      writeFileSync(libraryFile, JSON.stringify(rawLibrary))
+      const sourceId = idFor('soda', 'A')
+      const targetId = idFor('netease', 'A')
+      writeFileSync(join(ledgerPath, `${direction.scope}.json`), JSON.stringify({
+        version: 1, scope: direction.scope,
+        source: { platform: 'soda', accountId: sourceTrack.platforms.soda.accountId },
+        target: { platform: 'netease', accountId: targetTrack.platforms.netease.accountId },
+        entries: { [sourceId]: { sourceId, targetRef: { id: targetId }, state: 'confirmed', attempts: 1, reason: '', updatedAt: direction.updatedAt } },
+      }))
+      const syncedRecords = await httpJson(port, { path: '/api/records' })
+      ctx.eq(syncedRecords.json?.records?.length, 1, '已同步记录不会再把目标版本单列')
+      ctx.eq(syncedRecords.json?.records?.[0]?.target?.title, SONGS.A.title, '关联的目标匹配版本仍显示')
+      const independent = { ...targetTrack, key: 'independent', title: SONGS.B.title,
+        platforms: { netease: { ...targetTrack.platforms.netease, title: SONGS.B.title, trackId: idFor('netease', 'B'), status: 'present' } } }
+      rawLibrary.tracks.push(independent)
+      writeFileSync(libraryFile, JSON.stringify(rawLibrary))
+      const withIndependent = await httpJson(port, { path: '/api/records' })
+      ctx.eq(withIndependent.json?.library?.total, 2, '其他独立曲目仍计入曲库')
+      ctx.eq(withIndependent.json?.records?.find((row: Json) => row.from === null)?.title, SONGS.B.title, '其他独立曲目仍在全部方向显示')
+      await testUi([unmatchedRecords.json, syncedRecords.json])
+      ctx.eq(ctx.stats().writes, 2, '分开时长的候选测试不多发写入')
       assertNoDestructive(ctx, '本地网页')
       ctx.note('网页静态资源与同步记录 200；筛选和乱序保护生效；只读预览 6/6；跨站与非法 only 被拒；确认写入共 2 首')
     } finally {
