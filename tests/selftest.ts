@@ -28,6 +28,7 @@ import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdi
 import { createServer, request as httpRequest } from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
+import { runInNewContext } from 'node:vm'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Emulator, type EmuTrack, type PlatformName, type Stats } from './emulators.ts'
@@ -1001,7 +1002,263 @@ const localWeb: Scenario = {
       const jsRes = await fetch(`http://127.0.0.1:${port}/app.js`)
       ctx.eq(jsRes.status, 200, '静态脚本 /app.js 应返回 200')
       ctx.eq(jsRes.headers.get('x-content-type-options'), 'nosniff', '脚本响应应包含 nosniff')
-      ctx.check((await jsRes.text()).includes('/api/sync'), '前端脚本应包含同步接口调用')
+      const appJsText = await jsRes.text()
+      ctx.check(appJsText.includes('/api/sync'), '前端脚本应包含同步接口调用')
+
+      // 回归：乱序预览响应不得覆盖当前方向，切换方向必须清空勾选与确认态。
+      await (async () => {
+        interface MockEl {
+          id: string
+          value: string
+          checked: boolean
+          disabled: boolean
+          hidden: boolean
+          textContent: string
+          className: string
+          title: string
+          type: string
+          dataset: Record<string, string>
+          style: Record<string, string>
+          children: MockEl[]
+          options: Array<{ value: string; text: string }>
+          listeners: Map<string, Array<(ev: { target: MockEl }) => void>>
+          classList: {
+            add: (c: string) => void
+            remove: (c: string) => void
+            toggle: (c: string, force?: boolean) => boolean
+            contains: (c: string) => boolean
+          }
+          addEventListener: (ev: string, fn: (ev: { target: MockEl }) => void) => void
+          dispatchEvent: (ev: string) => void
+          setAttribute: (_k: string, _v: string) => void
+          replaceChildren: (...nodes: MockEl[]) => void
+          append: (...nodes: MockEl[]) => void
+          appendChild: (node: MockEl) => MockEl
+          add: (opt: { value: string; text: string }) => void
+          querySelector: (_sel: string) => MockEl
+          querySelectorAll: (sel: string) => MockEl[]
+          reportValidity: () => boolean
+          focus: () => void
+        }
+        const elements = new Map<string, MockEl>()
+        const makeEl = (id = ''): MockEl => {
+          const classes = new Set<string>()
+          const el: MockEl = {
+            id,
+            value: '',
+            checked: false,
+            disabled: false,
+            hidden: false,
+            textContent: '',
+            className: '',
+            title: '',
+            type: '',
+            dataset: {},
+            style: {},
+            children: [],
+            options: [],
+            listeners: new Map(),
+            classList: {
+              add: (c) => classes.add(c),
+              remove: (c) => {
+                classes.delete(c)
+              },
+              toggle: (c, force) => {
+                const next = force ?? !classes.has(c)
+                if (next) classes.add(c)
+                else classes.delete(c)
+                return next
+              },
+              contains: (c) => classes.has(c),
+            },
+            addEventListener: (ev, fn) => {
+              const list = el.listeners.get(ev) ?? []
+              list.push(fn)
+              el.listeners.set(ev, list)
+            },
+            dispatchEvent: (ev) => {
+              if (ev === 'click' && el.disabled) return
+              for (const fn of el.listeners.get(ev) ?? []) fn({ target: el })
+            },
+            setAttribute: () => {},
+            replaceChildren: (...nodes) => {
+              el.children = [...nodes]
+            },
+            append: (...nodes) => {
+              el.children.push(...nodes)
+            },
+            appendChild: (node) => {
+              el.children.push(node)
+              return node
+            },
+            add: (opt) => {
+              el.options.push(opt)
+              if (!el.value && opt.value) el.value = opt.value
+            },
+            querySelector: () => makeEl(),
+            querySelectorAll: (sel) => {
+              if (!sel.includes('data-track-id')) return []
+              const found: MockEl[] = []
+              const walk = (node: MockEl) => {
+                if (node.dataset.trackId) found.push(node)
+                for (const child of node.children) walk(child)
+              }
+              walk(el)
+              return found
+            },
+            reportValidity: () => true,
+            focus: () => {},
+          }
+          return el
+        }
+        const getEl = (id: string): MockEl => {
+          let el = elements.get(id)
+          if (!el) {
+            el = makeEl(id)
+            elements.set(id, el)
+          }
+          return el
+        }
+        const previewQueue: Array<{ body: Record<string, unknown>; resolve: (val: unknown) => void }> = []
+        const syncPayloads: Array<Record<string, unknown>> = []
+        const mockFetch = (url: string, init?: { method?: string; body?: string }) => {
+          const parsedBody = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+          if (url === '/api/preview') {
+            return new Promise((resolve) => {
+              previewQueue.push({
+                body: parsedBody,
+                resolve: (payload) => resolve({ ok: true, status: 200, json: async () => payload }),
+              })
+            })
+          }
+          if (url === '/api/sync') {
+            syncPayloads.push(parsedBody)
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                report: { aborted: false, written: parsedBody.only ?? [], confirmedByReadback: [], suppressed: [], pending: [], skipped: [] },
+              }),
+            })
+          }
+          if (url === '/api/watch-state') {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                library: { tracks: 0, multiPlatform: 0, singlePlatform: 0, updatedAt: 0, byPlatform: { soda: 0, netease: 0, qq: 0 } },
+                tracks: [],
+                sessions: [],
+              }),
+            })
+          }
+          if (url === '/api/llm/config') {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ ok: true, config: { enabled: false, activeId: null, providers: [] }, defaults: {}, presets: [] }),
+            })
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, rows: [] }) })
+        }
+        const bodyEl = makeEl('body')
+        const doc = {
+          body: bodyEl,
+          getElementById: getEl,
+          querySelectorAll: (sel: string) => {
+            if (sel === '#plans input[type="checkbox"][data-track-id]') return getEl('plans').querySelectorAll(sel)
+            return []
+          },
+          createElement: () => makeEl(),
+          createTextNode: (t: string) => makeEl(t),
+        }
+        const sandbox = {
+          document: doc,
+          localStorage: { getItem: () => 'light', setItem: () => {} },
+          Option: function (text: string, value: string) {
+            return { text, value }
+          },
+          fetch: mockFetch,
+          crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+          setTimeout,
+          clearTimeout,
+          setInterval,
+          clearInterval,
+          Date,
+          Map,
+          Set,
+          JSON,
+          Promise,
+          Error,
+          Object,
+          Array,
+          String,
+          Number,
+          Boolean,
+          Math,
+        }
+        runInNewContext(appJsText, sandbox)
+        await new Promise((r) => setTimeout(r, 20))
+
+        // 1. 发起「汽水 → 网易云」预览（未返回）
+        getEl('from').value = 'soda'
+        getEl('to').value = 'netease'
+        getEl('previewOne').dispatchEvent('click')
+        ctx.eq(previewQueue.length, 1, '应发出第 1 个预览请求（soda -> netease）')
+
+        // 2. 切换为「汽水 → QQ」并再发起预览
+        getEl('to').value = 'qq'
+        getEl('to').dispatchEvent('change')
+        getEl('previewOne').dispatchEvent('click')
+        ctx.eq(previewQueue.length, 2, '应发出第 2 个预览请求（soda -> qq）')
+
+        // 3. 第 2 个请求（qq）先返回，勾选歌曲并确认
+        previewQueue[1].resolve({
+          ok: true,
+          plan: {
+            from: 'soda',
+            to: 'qq',
+            sourceSelection: '系统',
+            targetSelection: '我喜欢',
+            items: [{ state: 'ready', source: { id: 'soda_A', title: 'Track A', artist: 'Artist' }, reason: 'ok' }],
+            counts: { ready: 1 },
+          },
+        })
+        await new Promise((r) => setTimeout(r, 20))
+        getEl('selectReadyBtn').dispatchEvent('click')
+        getEl('confirm').checked = true
+        getEl('confirm').dispatchEvent('change')
+        ctx.eq(getEl('syncSelectedBtn').disabled, false, '勾选曲目与确认后同步按钮应可用')
+
+        // 4. 旧的第 1 个请求（netease）此时晚到，必须被静默丢弃
+        previewQueue[0].resolve({
+          ok: true,
+          plan: {
+            from: 'soda',
+            to: 'netease',
+            sourceSelection: '系统',
+            targetSelection: '我喜欢',
+            items: [{ state: 'ready', source: { id: 'soda_A', title: 'Track A', artist: 'Artist' }, reason: 'ok' }],
+            counts: { ready: 1 },
+          },
+        })
+        await new Promise((r) => setTimeout(r, 20))
+
+        // 5. 点击「同步勾选曲目」，必须发往 qq，绝不能发往 netease
+        getEl('syncSelectedBtn').dispatchEvent('click')
+        await new Promise((r) => setTimeout(r, 20))
+        ctx.eq(syncPayloads.length, 1, '应只发出 1 次同步请求')
+        ctx.eq(syncPayloads[0]?.to, 'qq', '乱序晚到响应不得改写目标方向，必须发往 qq')
+        ctx.eq((syncPayloads[0]?.only as string[] | undefined)?.[0], 'soda_A', '应同步勾选的 soda_A')
+
+        // 6. 切换方向但未重新预览：必须清空确认与勾选并禁用同步按钮
+        getEl('to').value = 'netease'
+        getEl('to').dispatchEvent('change')
+        ctx.eq(getEl('confirm').checked, false, '切换方向后必须取消确认勾选')
+        ctx.eq(getEl('syncSelectedBtn').disabled, true, '切换方向后同步按钮必须禁用')
+      })()
 
       const htmlRes = await fetch(`http://127.0.0.1:${port}/`)
       ctx.eq(htmlRes.status, 200, '首页 fetch 应返回 200')

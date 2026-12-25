@@ -664,12 +664,27 @@ function initLlmModal() {
 /* ── 同步工作台（六向预览 + 单曲勾选 + 整向同步） ── */
 let selectedTrackIds = new Set();
 let lastPreviewSingle = null;
+let previewSeq = 0;
 
 function updateSelectedSyncButton() {
   const count = selectedTrackIds.size;
   const btn = $('syncSelectedBtn');
+  const directionMatches =
+    Boolean(lastPreviewSingle) &&
+    lastPreviewSingle.from === $('from').value &&
+    lastPreviewSingle.to === $('to').value;
   btn.textContent = `同步勾选曲目 (${count})`;
-  btn.disabled = count === 0 || !$('confirm').checked || !lastPreviewSingle;
+  btn.disabled = count === 0 || !$('confirm').checked || !directionMatches;
+}
+
+function invalidatePreview() {
+  previewSeq += 1;
+  selectedTrackIds.clear();
+  lastPreviewSingle = null;
+  $('plans').replaceChildren();
+  $('selectReadyBtn').hidden = true;
+  $('clearSelectBtn').hidden = true;
+  updateSelectedSyncButton();
 }
 
 function itemBadge(item) {
@@ -741,23 +756,23 @@ function renderPlan(plan, selectable) {
 }
 
 async function runPreview(all) {
+  invalidatePreview();
+  const seq = previewSeq;
+  const reqFrom = $('from').value;
+  const reqTo = $('to').value;
   $('previewNote').textContent = '只读预览中（不写任何平台）…';
   $('previewNote').className = 'muted';
-  $('plans').replaceChildren();
-  selectedTrackIds.clear();
-  lastPreviewSingle = null;
-  $('selectReadyBtn').hidden = true;
-  $('clearSelectBtn').hidden = true;
-  updateSelectedSyncButton();
 
   try {
     const body = all
       ? { resolve: $('resolve').checked }
-      : { from: $('from').value, to: $('to').value, resolve: $('resolve').checked };
+      : { from: reqFrom, to: reqTo, resolve: $('resolve').checked };
     const data = await api(all ? '/api/preview-all' : '/api/preview', {
       method: 'POST',
       body: JSON.stringify(body),
     });
+    if (seq !== previewSeq) return;
+    if (!all && ($('from').value !== reqFrom || $('to').value !== reqTo)) return;
     const plans = all ? data.plans : [data.plan];
     if (!all && plans[0]) {
       lastPreviewSingle = plans[0];
@@ -771,6 +786,7 @@ async function runPreview(all) {
     $('previewNote').textContent = `完成：${plans.length} 个方向，全部只读，未发出任何写入请求。`;
     updateSelectedSyncButton();
   } catch (error) {
+    if (seq !== previewSeq) return;
     $('previewNote').textContent = error.message;
     $('previewNote').className = 'bad';
   }
@@ -782,8 +798,17 @@ async function runSync(onlyIds) {
     $('syncNote').className = 'bad';
     return;
   }
-  const from = onlyIds && lastPreviewSingle ? lastPreviewSingle.from : $('from').value;
-  const to = onlyIds && lastPreviewSingle ? lastPreviewSingle.to : $('to').value;
+  const currentFrom = $('from').value;
+  const currentTo = $('to').value;
+  if (onlyIds) {
+    if (!lastPreviewSingle || lastPreviewSingle.from !== currentFrom || lastPreviewSingle.to !== currentTo) {
+      $('syncNote').textContent = '当前方向与最近一次有效预览不一致，请重新预览差异后再同步。';
+      $('syncNote').className = 'bad';
+      return;
+    }
+  }
+  const from = onlyIds ? lastPreviewSingle.from : currentFrom;
+  const to = onlyIds ? lastPreviewSingle.to : currentTo;
 
   $('syncNote').textContent = onlyIds ? `正在同步勾选的 ${onlyIds.length} 首曲目…` : '正在执行整向同步…';
   $('syncNote').className = 'muted';
@@ -851,6 +876,18 @@ $('watchRefresh').addEventListener('click', () => void refreshWatchState());
 $('libRefreshBtn').addEventListener('click', () => void refreshWatchState());
 $('libSearch').addEventListener('input', renderUnifiedLibrary);
 
+$('from').addEventListener('change', () => {
+  invalidatePreview();
+  $('confirm').checked = false;
+  $('previewNote').textContent = '方向已切换，请重新预览差异。';
+  $('previewNote').className = 'muted';
+});
+$('to').addEventListener('change', () => {
+  invalidatePreview();
+  $('confirm').checked = false;
+  $('previewNote').textContent = '方向已切换，请重新预览差异。';
+  $('previewNote').className = 'muted';
+});
 $('previewOne').addEventListener('click', () => void runPreview(false));
 $('previewAll').addEventListener('click', () => void runPreview(true));
 $('confirm').addEventListener('change', updateSelectedSyncButton);

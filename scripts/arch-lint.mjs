@@ -76,13 +76,32 @@ function inspect(file) {
   visit(source)
 }
 
+function isDocOrSrcTarget(text) {
+  const normalized = path.normalize(text.replaceAll('\\', '/'))
+  return /(?:^|\/)README\.md$/i.test(normalized) || /^(?:\.\.\/)*src(?:\/|$)|\/src(?:\/|$)/.test(normalized)
+}
+
+function isPathJoinOrResolveCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const expr = node.expression
+  const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text : ''
+  return name === 'join' || name === 'resolve'
+}
+
 function hasDocOrSrcPathLiteral(node) {
   let found = false
   function walk(cur) {
     if (found) return
-    if (ts.isStringLiteralLike(cur) && (/(?:^|\/)README\.md$/i.test(cur.text) || /^(?:\.\.\/)*src\/|\/src\//.test(cur.text))) {
+    if (ts.isStringLiteralLike(cur) && isDocOrSrcTarget(cur.text)) {
       found = true
       return
+    }
+    if (isPathJoinOrResolveCall(cur)) {
+      const parts = cur.arguments.filter((arg) => ts.isStringLiteralLike(arg)).map((arg) => arg.text)
+      if (parts.length > 0 && isDocOrSrcTarget(parts.join('/'))) {
+        found = true
+        return
+      }
     }
     ts.forEachChild(cur, walk)
   }
