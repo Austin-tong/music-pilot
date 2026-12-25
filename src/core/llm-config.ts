@@ -1,9 +1,8 @@
 // Shared, uncached local configuration for the CLI and console. Never send stored rows directly to a client.
-import { randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Failure } from './core.ts'
-import { scopeOf, statePath, withScopeLock } from './store.ts'
+import { saveJson, scopeOf, statePath, withScopeLock } from './store.ts'
 
 export const LLM_DEFAULTS = { timeoutMs: 20_000, maxRetries: 1 }
 
@@ -128,21 +127,11 @@ export async function saveLlmConfig(input: unknown): Promise<LlmConfig> {
     const config = parseConfig(input, loadLlmConfig())
     const file = statePath('llm.json')
     const dir = dirname(file)
-    const temp = `${file}.${randomUUID()}.tmp`
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       if (process.platform !== 'win32') chmodSync(dir, 0o700)
-      const fd = openSync(temp, 'wx', 0o600)
-      try {
-        if (process.platform !== 'win32') fchmodSync(fd, 0o600)
-        writeFileSync(fd, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
-        fsyncSync(fd)
-      } finally {
-        closeSync(fd)
-      }
-      renameSync(temp, file)
+      saveJson(file, config)
     } catch {
-      try { rmSync(temp, { force: true }) } catch { /* preserve the original failure */ }
       throw new Failure('无法保存本地大模型配置，请检查状态目录权限')
     }
     return config

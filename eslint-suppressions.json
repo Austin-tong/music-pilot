@@ -1,0 +1,27 @@
+{
+  "src/cli.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 2
+    }
+  },
+  "src/core/engine.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  },
+  "src/platforms/qrcode.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 40
+    }
+  },
+  "tests/emulators.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 1
+    }
+  },
+  "tests/selftest.ts": {
+    "@typescript-eslint/no-non-null-assertion": {
+      "count": 4
+    }
+  }
+}

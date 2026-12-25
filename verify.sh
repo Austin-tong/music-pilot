@@ -49,14 +49,15 @@ if (!ok) { console.error("需要 Node.js >= 22.18（原生 TypeScript 类型擦�
 
 # ── 1. 语法闸门：必须能被 Node 直接擦除类型运行 ────────────────────────────────
 step "1/5 语法闸门（Node 类型擦除可直接运行）"
-for file in src/*.ts src/*/*.ts scripts/*.mjs patches/*.mjs tests/*.ts tests/*.mjs; do
+for file in eslint.config.mjs src/*.ts src/*/*.ts scripts/*.mjs patches/*.mjs tests/*.ts tests/*.mjs; do
   node --check "$file" >/dev/null 2>&1 || fail "$file 无法被 Node 直接解析（禁止使用 enum / 参数属性等不被擦除支持的语法）"
   printf 'ok   %s\n' "$file"
 done
 
-# ── 2. 类型检查与构建 ────────────────────────────────────────────────────────
-step "2/5 类型检查与构建"
-[ -x node_modules/.bin/tsc ] || fail "未安装 TypeScript，请先运行 npm ci"
+# ── 2. Lint、类型检查与构建 ──────────────────────────────────────────────────
+step "2/5 Lint、类型检查与构建"
+[ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/eslint ] || fail "未安装开发依赖，请先运行 npm ci"
+npm run lint || fail "静态 Lint 未通过"
 npm run typecheck || fail "类型检查未通过"
 # Release CI packages the source tree after verify; leave no new dist/ in a clean checkout.
 if [ ! -e dist ] && [ ! -L dist ]; then
@@ -83,7 +84,8 @@ step "5/5 仓库自检"
 for file in src/cli.ts src/server.ts src/core/{core,engine,ledger,store,matcher,llm-config}.ts \
             src/platforms/{adapters,login,keepalive,platforms,httpc,soda-select,qqr,qrcode}.ts \
             src/watch/{watch,library,watch-cursor}.ts tests/{selftest,emulators}.ts tests/selftest-barrier.mjs \
-            scripts/{bridges,start}.mjs patches/{netease-proxy,qq-search-cookie}.mjs tests/bridges.test.mjs \
+            eslint.config.mjs eslint-suppressions.json scripts/{arch-lint,bridges,start}.mjs \
+            patches/{netease-proxy,qq-search-cookie}.mjs tests/bridges.test.mjs \
             formal/Sync.tla formal/Sync.cfg formal/Sync-ci.cfg \
             formal/Race.tla formal/Race.cfg formal/Race-ci-web.cfg formal/Race-ci-published.cfg; do
   [ -f "$file" ] || fail "缺少必需文件：$file"
@@ -98,5 +100,5 @@ else
   printf '跳过：不在 Git 仓库内，跳过跟踪文件自检\n'
 fi
 
-printf '\n✓ 全部通过：语法闸门、类型检查与构建、离线回环自测、编译产物冒烟与六向入口、仓库自检\n'
+printf '\n✓ 全部通过：语法闸门、Lint、类型检查与构建、离线回环自测、编译产物冒烟与六向入口、仓库自检\n'
 printf '自测报告：%s\n' "$REPORT"
