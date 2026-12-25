@@ -144,13 +144,14 @@ export function llmProbeProvider(input: unknown): LlmProvider {
 }
 
 /** Prefer an enabled local Provider. Treat the environment as a separate, all-or-nothing fallback. */
-export function resolveLlmConfig(env: NodeJS.ProcessEnv = process.env): MatcherConfig | null {
-  let local: LlmConfig | undefined
-  try {
-    local = loadLlmConfig()
-  } catch (error) {
-    if (!(error instanceof Failure)) throw error
-    // No usable local Provider; the config API still reports the file error.
+export function resolveLlmConfig(env: NodeJS.ProcessEnv = process.env, local?: LlmConfig): MatcherConfig | null {
+  if (!local) {
+    try {
+      local = loadLlmConfig()
+    } catch (error) {
+      if (!(error instanceof Failure)) throw error
+      // No usable local Provider; the config API still reports the file error.
+    }
   }
   const active = local?.enabled ? local.providers.find(({ id }) => id === local.activeId) : undefined
   if (active) {

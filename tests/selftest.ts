@@ -990,22 +990,28 @@ const localWeb: Scenario = {
     try {
       const page = await httpJson(port, { path: '/' })
       ctx.eq(page.status, 200, '首页应返回 200')
-      ctx.check(page.text.includes('扫码登录'), '首页必须包含扫码登录区块')
-      ctx.check(page.text.includes('六向只读差异预览'), '首页必须包含六向预览区块')
+      const recordsEmpty = await httpJson(port, { path: '/api/records' })
+      ctx.eq(recordsEmpty.status, 200, '无历史时同步记录应返回 200')
+      ctx.eq(recordsEmpty.json?.records?.length, 0, '无历史时返回空数组')
+      ctx.eq(recordsEmpty.json?.library?.total, 0, '空曲库总数为零')
+      const recordsHeaders = await fetch(`http://127.0.0.1:${port}/api/records`)
+      ctx.eq(recordsHeaders.headers.get('cache-control'), 'no-store', '同步记录不得被缓存')
+      await recordsHeaders.text()
 
+      const unknownAsset = await httpJson(port, { path: '/web/%2e%2e%2fllm.json' })
+      ctx.eq(unknownAsset.status, 404, '静态资源白名单拒绝访问其他文件')
       const cssRes = await fetch(`http://127.0.0.1:${port}/styles.css`)
       ctx.eq(cssRes.status, 200, '静态样式 /styles.css 应返回 200')
       ctx.eq(cssRes.headers.get('x-content-type-options'), 'nosniff', '样式响应应包含 nosniff')
       ctx.eq(cssRes.headers.get('x-frame-options'), 'DENY', '样式响应应包含 X-Frame-Options: DENY')
-      ctx.check((await cssRes.text()).includes('backdrop-filter'), '样式表应包含 Liquid Glass 毛玻璃规则')
+      await cssRes.text()
 
       const jsRes = await fetch(`http://127.0.0.1:${port}/app.js`)
       ctx.eq(jsRes.status, 200, '静态脚本 /app.js 应返回 200')
       ctx.eq(jsRes.headers.get('x-content-type-options'), 'nosniff', '脚本响应应包含 nosniff')
       const appJsText = await jsRes.text()
-      ctx.check(appJsText.includes('/api/sync'), '前端脚本应包含同步接口调用')
 
-      // 回归：乱序预览响应不得覆盖当前方向，切换方向必须清空勾选与确认态。
+      // 用真实 HTTP 静态脚本驱动 DOM 和请求：覆盖筛选、勾选与乱序保护。
       await (async () => {
         interface MockEl {
           id: string
@@ -1092,8 +1098,8 @@ const localWeb: Scenario = {
               return node
             },
             add: (opt) => {
+              if (el.options.length === 0) el.value = opt.value
               el.options.push(opt)
-              if (!el.value && opt.value) el.value = opt.value
             },
             querySelector: () => makeEl(),
             querySelectorAll: (sel) => {
@@ -1119,6 +1125,15 @@ const localWeb: Scenario = {
           }
           return el
         }
+        const filters = ['all', 'synced', 'pending', 'present', 'skipped', 'suppressed'].map((status) => {
+          const button = makeEl()
+          button.dataset.status = status
+          return button
+        })
+        const pressFilter = (status: string) => filters.find((button) => button.dataset.status === status)?.dispatchEvent('click')
+        const visibleTracks = () => getEl('recordsBody').children.map((tr) => tr.children[1]?.children[0]?.textContent).filter(Boolean)
+        const selectedBoxes = () => getEl('recordsBody').querySelectorAll('[data-track-id]')
+        const flush = () => new Promise((resolve) => setImmediate(resolve))
         const previewQueue: Array<{ body: Record<string, unknown>; resolve: (val: unknown) => void }> = []
         const syncPayloads: Array<Record<string, unknown>> = []
         const mockFetch = (url: string, init?: { method?: string; body?: string }) => {
@@ -1142,16 +1157,17 @@ const localWeb: Scenario = {
               }),
             })
           }
-          if (url === '/api/watch-state') {
-            return Promise.resolve({
-              ok: true,
-              status: 200,
-              json: async () => ({
-                ok: true,
-                library: { tracks: 0, multiPlatform: 0, singlePlatform: 0, updatedAt: 0, byPlatform: { soda: 0, netease: 0, qq: 0 } },
-                tracks: [],
-                sessions: [],
-              }),
+          const reply = (payload: object) => Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, ...payload }) })
+          if (url === '/api/watch-state?summary=1') return reply({ sessions: [] })
+          if (url === '/api/directions') return reply({ directions: [{ from: 'soda', to: 'netease' }, { from: 'soda', to: 'qq' }] })
+          if (url === '/api/records') {
+            return reply({
+              library: { total: 3, byPlatform: { netease: 1, qq: 1, soda: 3 } },
+              records: [
+                { id: 'history1', title: 'Nebula', artist: 'Alice', from: 'soda', to: 'qq', status: 'synced' },
+                { id: 'history2', title: 'Sunrise', artist: 'Bob', from: 'soda', to: 'netease', status: 'suppressed' },
+                { id: 'history3', title: 'Rain', artist: 'Carol', from: 'soda', to: 'netease', status: 'pending' },
+              ],
             })
           }
           if (url === '/api/llm/config') {
@@ -1168,9 +1184,9 @@ const localWeb: Scenario = {
           body: bodyEl,
           getElementById: getEl,
           querySelectorAll: (sel: string) => {
-            if (sel === '#plans input[type="checkbox"][data-track-id]') return getEl('plans').querySelectorAll(sel)
-            return []
+            return sel === '#statusFilters button' ? filters : []
           },
+          addEventListener: () => {},
           createElement: () => makeEl(),
           createTextNode: (t: string) => makeEl(t),
         }
@@ -1199,20 +1215,34 @@ const localWeb: Scenario = {
           Boolean,
           Math,
         }
+        getEl('direction').add({ text: '全部方向', value: '' })
         runInNewContext(appJsText, sandbox)
-        await new Promise((r) => setTimeout(r, 20))
+        await flush()
+        ctx.eq(visibleTracks().join(','), 'Nebula,Sunrise,Rain', '默认展示全部历史记录')
+        ctx.eq(selectedBoxes().length, 0, '包括处理中在内，历史记录一律不可勾选')
+        ctx.eq(getEl('previewBtn').disabled, true, '全部方向下不发起检查')
+        pressFilter('synced')
+        ctx.eq(visibleTracks().join(','), 'Nebula', '状态筛选只显示已同步')
+        getEl('recordSearch').value = 'bOB'
+        getEl('recordSearch').dispatchEvent('input')
+        ctx.eq(visibleTracks().length, 0, '实时搜索与状态筛选叠加')
+        pressFilter('suppressed')
+        ctx.eq(visibleTracks().join(','), 'Sunrise', '实时搜索按歌手、不区分大小写')
+        getEl('recordSearch').value = ''
+        getEl('recordSearch').dispatchEvent('input')
 
-        // 1. 发起「汽水 → 网易云」预览（未返回）
-        getEl('from').value = 'soda'
-        getEl('to').value = 'netease'
-        getEl('previewOne').dispatchEvent('click')
-        ctx.eq(previewQueue.length, 1, '应发出第 1 个预览请求（soda -> netease）')
+        const chooseDirection = (value: string) => {
+          getEl('direction').value = value
+          getEl('direction').dispatchEvent('change')
+        }
+        chooseDirection('soda:netease')
+        ctx.eq(visibleTracks().join(','), 'Sunrise,Rain', '方向筛选只显示对应方向')
+        getEl('previewBtn').dispatchEvent('click')
+        ctx.eq(previewQueue[0]?.body.to, 'netease', '第一次检查使用所选方向')
 
-        // 2. 切换为「汽水 → QQ」并再发起预览
-        getEl('to').value = 'qq'
-        getEl('to').dispatchEvent('change')
-        getEl('previewOne').dispatchEvent('click')
-        ctx.eq(previewQueue.length, 2, '应发出第 2 个预览请求（soda -> qq）')
+        chooseDirection('soda:qq')
+        getEl('previewBtn').dispatchEvent('click')
+        ctx.eq(previewQueue[1]?.body.to, 'qq', '切换方向后可以立即检查新方向')
 
         // 3. 第 2 个请求（qq）先返回，勾选歌曲并确认
         previewQueue[1].resolve({
@@ -1222,12 +1252,19 @@ const localWeb: Scenario = {
             to: 'qq',
             sourceSelection: '系统',
             targetSelection: '我喜欢',
-            items: [{ state: 'ready', source: { id: 'soda_A', title: 'Track A', artist: 'Artist' }, reason: 'ok' }],
-            counts: { ready: 1 },
+            items: [
+              { state: 'ready', source: { id: 'soda_A', title: 'Track A', artist: 'Artist' }, reason: 'LLM 选曲：适合' },
+              { state: 'pending', source: { id: 'soda_B', title: 'Track B', artist: 'Artist' } },
+            ],
           },
         })
-        await new Promise((r) => setTimeout(r, 20))
-        getEl('selectReadyBtn').dispatchEvent('click')
+        await flush()
+        ctx.eq(visibleTracks().join(','), 'Track A,Track B', '检查结果使用同一张表，聚焦待同步结果')
+        ctx.eq(selectedBoxes().map((box) => box.dataset.trackId).join(','), 'soda_A', '仅可同步的歌曲显示勾选框')
+        ctx.eq(getEl('recordsBody').children[0]?.children[4]?.children[0]?.textContent, 'AI 优选', 'AI 候选使用产品文案')
+        getEl('selectPage').checked = true
+        getEl('selectPage').dispatchEvent('change')
+        ctx.eq(getEl('syncSelectedBtn').disabled, true, '选中歌曲但未确认不能同步')
         getEl('confirm').checked = true
         getEl('confirm').dispatchEvent('change')
         ctx.eq(getEl('syncSelectedBtn').disabled, false, '勾选曲目与确认后同步按钮应可用')
@@ -1240,24 +1277,49 @@ const localWeb: Scenario = {
             to: 'netease',
             sourceSelection: '系统',
             targetSelection: '我喜欢',
-            items: [{ state: 'ready', source: { id: 'soda_A', title: 'Track A', artist: 'Artist' }, reason: 'ok' }],
-            counts: { ready: 1 },
+            items: [{ state: 'ready', source: { id: 'stale', title: 'Stale result', artist: 'Artist' }, reason: 'ok' }],
           },
         })
-        await new Promise((r) => setTimeout(r, 20))
+        await flush()
+        ctx.eq(visibleTracks().join(','), 'Track A,Track B', '迟到的旧响应不会污染当前记录')
 
         // 5. 点击「同步勾选曲目」，必须发往 qq，绝不能发往 netease
         getEl('syncSelectedBtn').dispatchEvent('click')
-        await new Promise((r) => setTimeout(r, 20))
+        await flush()
         ctx.eq(syncPayloads.length, 1, '应只发出 1 次同步请求')
         ctx.eq(syncPayloads[0]?.to, 'qq', '乱序晚到响应不得改写目标方向，必须发往 qq')
         ctx.eq((syncPayloads[0]?.only as string[] | undefined)?.[0], 'soda_A', '应同步勾选的 soda_A')
 
-        // 6. 切换方向但未重新预览：必须清空确认与勾选并禁用同步按钮
-        getEl('to').value = 'netease'
-        getEl('to').dispatchEvent('change')
+        // 再次完成检查并选中，切换方向须立即清空确认和勾选。
+        getEl('previewBtn').dispatchEvent('click')
+        previewQueue[2].resolve({ ok: true, plan: {
+          from: 'soda', to: 'qq', items: [{ state: 'ready', source: { id: 'C', title: 'Track C', artist: 'Artist' } }],
+        } })
+        await flush()
+        const checkbox = selectedBoxes()[0]
+        ctx.check(Boolean(checkbox), '第二次检查可重新勾选')
+        if (checkbox) { checkbox.checked = true; checkbox.dispatchEvent('change') }
+        getEl('confirm').checked = true
+        getEl('confirm').dispatchEvent('change')
+        ctx.eq(getEl('syncSelectedBtn').disabled, false, '切换前勾选与确认有效')
+        chooseDirection('soda:netease')
         ctx.eq(getEl('confirm').checked, false, '切换方向后必须取消确认勾选')
+        ctx.eq(selectedBoxes().length, 0, '切换方向后不保留旧勾选项')
         ctx.eq(getEl('syncSelectedBtn').disabled, true, '切换方向后同步按钮必须禁用')
+
+        // A → B → A：即使迟到结果的方向碰巧相同，也只能接受最新一轮检查。
+        getEl('previewBtn').dispatchEvent('click')
+        chooseDirection('soda:qq')
+        chooseDirection('soda:netease')
+        getEl('previewBtn').dispatchEvent('click')
+        const resolveNetease = (index: number, title: string) => previewQueue[index].resolve({ ok: true, plan: {
+          from: 'soda', to: 'netease', items: [{ state: 'ready', source: { id: title, title, artist: 'Artist' } }],
+        } })
+        resolveNetease(4, 'Newest')
+        await flush()
+        resolveNetease(3, 'Same direction but stale')
+        await flush()
+        ctx.eq(visibleTracks().join(','), 'Newest,Rain', '切回同方向后，预览序号仍拒绝更早的响应')
       })()
 
       const htmlRes = await fetch(`http://127.0.0.1:${port}/`)
@@ -1303,6 +1365,9 @@ const localWeb: Scenario = {
 
       const badHost = await httpJson(port, { path: '/api/status', headers: { Host: 'evil.example' } })
       ctx.eq(badHost.status, 400, '非本机 Host 必须被拒绝')
+      ctx.eq((await httpJson(port, { path: '/api/records', headers: { Origin: 'http://evil.example' } })).status, 400, '跨站请求不能读取记录')
+      ctx.eq((await httpJson(port, { path: '/api/records', headers: { Host: 'evil.example' } })).status, 400, '非本机 Host 不能读取记录')
+      ctx.eq((await httpJson(port, { path: '/api/records', method: 'POST' })).status, 404, '记录接口不接受写入')
 
       for (const badOnly of [[], [''], ['   '], [123], 'not-an-array']) {
         const badRes = await httpJson(port, {
@@ -1328,8 +1393,58 @@ const localWeb: Scenario = {
       ctx.eq(synced.status, 200, `确认后同步应成功（${JSON.stringify(synced.json?.error ?? '')}）`)
       ctx.eq(synced.json?.report?.written?.length, 1, '整向补齐剩余 1 首')
       ctx.eq(ctx.stats().writes, 2, '仿真器侧累计应生效 2 次写入')
+
+      setFavs(emu, 'soda', ['A', 'B', 'C', 'D'])
+      setFavs(emu, 'netease', ['A', 'B', 'C'])
+      const noNew = await httpJson(port, { method: 'POST', path: '/api/sync',
+        body: { from: 'soda', to: 'netease', confirm: true, only: [idFor('soda', 'C'), idFor('soda', 'D')] } })
+      ctx.eq(noNew.status, 200, '已有和未匹配的曲目可以保存同步结果')
+      ctx.eq(ctx.stats().writes, 2, '目标已有或未匹配的歌曲不写入')
+      const libraryFile = join(ctx.dir, 'library.json')
+      const ledgerPath = join(ctx.dir, 'ledgers')
+      const ledgerFiles = readdirSync(ledgerPath).map((name) => join(ledgerPath, name))
+      const snapshot = () => [libraryFile, ...ledgerFiles].map((file) => [statSync(file).mtimeMs, readFileSync(file, 'utf8')])
+      const beforeRecords = snapshot()
+      const records = await httpJson(port, { path: '/api/records' })
+      ctx.eq(JSON.stringify(snapshot()), JSON.stringify(beforeRecords), '接口不改动账本或曲库的内容和更新时间')
+      ctx.eq(records.status, 200, '有历史时同步记录应返回 200')
+      ctx.eq(records.json?.library?.total, 4, '曲库总数应包含不曾写入的歌曲')
+      ctx.eq(records.json?.records?.length, 4, '聚合账本与曲库，不重复显示同一个结果')
+      const rows: Json[] = records.json?.records ?? []
+      ctx.check(rows.every((row, i) => i === 0 || rows[i - 1].updatedAt >= row.updatedAt), '同步记录按更新时间倒序')
+      const a = rows.find((row) => row.sourceId === idFor('soda', 'A'))
+      ctx.eq(a?.title, SONGS.A.title, '账本使用源曲目名称')
+      ctx.eq(a?.artist, SONGS.A.artist, '返回歌手')
+      ctx.eq(a?.album, SONGS.A.album, '返回专辑')
+      ctx.eq(a?.from, 'soda', '返回源平台')
+      ctx.eq(a?.to, 'netease', '返回目标平台')
+      ctx.eq(a?.target?.title, SONGS.A.title, '返回目标匹配版本')
+      ctx.eq(a?.status, 'synced', '已确认账本条目展示为已同步')
+      ctx.eq(a?.coverage?.netease, 'synced', '目标在平台覆盖中已同步')
+      ctx.eq(a?.coverage?.qq, null, '无 QQ 记录时覆盖状态明确为空')
+      ctx.eq(a?.coverage?.soda, 'present', '源端在平台覆盖中已收藏')
+      ctx.eq(rows.find((row) => row.title === SONGS.C.title)?.status, 'present', '无账本的目标已有结果来自曲库')
+      ctx.eq(rows.find((row) => row.title === SONGS.D.title)?.status, 'unmatched', '无账本的未匹配结果来自曲库')
+      ctx.check(!/music-cookie|__csrf|accountId|apiKey|targetRef|\"reason\"/.test(records.text), '记录响应不得包含账号、凭据和内部字段')
+      ctx.eq(ctx.stats().writes, 2, '读取记录不发任何收藏写入')
+
+      setFavs(emu, 'soda', ['A', 'B', 'C', 'D', 'P1'])
+      setCatalog(emu, 'netease', ['A', 'B', 'C', 'P1'])
+      emu.faults.dropRequestBeforeApply = 1
+      const interrupted = await httpJson(port, { method: 'POST', path: '/api/sync',
+        body: { from: 'soda', to: 'netease', confirm: true, only: [idFor('soda', 'P1')] } })
+      ctx.eq(interrupted.json?.report?.pending?.[0], idFor('soda', 'P1'), '写入结果未知应保留待确认账本')
+      // 模拟账本已发布、曲库尚未写入；聚合仍必须展示真实账本，而不是假装为空。
+      rmSync(libraryFile)
+      const ledgerOnly = await httpJson(port, { path: '/api/records' })
+      ctx.eq(ledgerOnly.status, 200, '曲库缺失时仍可读取账本记录')
+      ctx.eq(ledgerOnly.json?.records?.length, 3, '仅有账本时包括两条已同步和一条处理中')
+      const pending = (ledgerOnly.json?.records ?? []).find((row: Json) => row.sourceId === idFor('soda', 'P1'))
+      ctx.eq(pending?.status, 'pending', '待确认状态来自账本而非曲库')
+      ctx.eq(pending?.target, null, '曲库缺失时不猜测目标版本')
+      ctx.eq(ctx.stats().writes, 2, '读取待确认账本不会重发')
       assertNoDestructive(ctx, '本地网页')
-      ctx.note('网页静态资源 200；只读预览 6/6；跨站与非法 only 被拒；only 单曲与整向确认后共写入 2 首')
+      ctx.note('网页静态资源与同步记录 200；筛选和乱序保护生效；只读预览 6/6；跨站与非法 only 被拒；确认写入共 2 首')
     } finally {
       child.kill('SIGKILL')
     }
@@ -2891,9 +3006,10 @@ const llmConsoleConfig: Scenario = {
       const file = join(ctx.dir, 'llm.json')
       const key = 'sk-selftest-private-1234'
       const page = await get('/')
-      ctx.check(page.text.includes('大模型选曲配置') && page.text.includes('type="password"'), '首页包含大模型卡片和密码输入框')
+      ctx.check(page.status === 200 && /<input\b[^>]*id="llmKey"[^>]*type="password"/.test(page.text), '大模型密钥输入不以明文显示')
       const empty = await get(configPath)
-      ctx.eq(empty.json?.config?.enabled, false, '默认关闭选曲')
+      ctx.eq(empty.json?.config?.enabled, false, '默认关闭本地选曲设置')
+      ctx.eq(empty.json?.activeModel, 'env-model', '未配置本地服务时返回实际启用的环境模型名称')
       ctx.eq(empty.json?.presets?.map((p: Json) => p.baseUrl).join(','), ',https://api.minimaxi.com/v1,http://127.0.0.1:1234/v1,https://api.openai.com/v1', '接口返回四种快捷预设')
       const a = { id: 'first', name: '远端 Provider', protocol: 'openai-compatible', baseUrl: `${llm.base}/`, apiKey: key, model: 'first-model', timeoutMs: 2_000, maxRetries: 0 }
       const b = { ...a, id: 'second', name: '本地 Provider', baseUrl: `${llm.base}/chat/completions`, apiKey: '', model: 'second-model' }
@@ -2904,6 +3020,7 @@ const llmConsoleConfig: Scenario = {
       const saved = await post(configPath, input)
       ctx.eq(saved.status, 200, '保存两套 Provider')
       ctx.eq(saved.json?.config?.providers?.length, 2, '保存响应包含两套 Provider')
+      ctx.eq(saved.json?.activeModel, a.model, '侧栏显示刚保存的生效模型名称')
       ctx.eq(saved.json?.config?.providers?.[0]?.apiKey, 'sk-***1234', 'API 只返回密钥掩码')
       ctx.eq(saved.json?.config?.providers?.[0]?.hasKey, true, '有密钥标记')
       ctx.eq(saved.json?.config?.providers?.[1]?.hasKey, false, '允许无密钥的本地 Provider')

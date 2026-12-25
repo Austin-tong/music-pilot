@@ -2,7 +2,7 @@
 // 以「用户」为中心而不是以「平台」为中心：同一首录音在三个平台上的记录归到同一条曲目下，
 // 便于回答「这首我在哪些平台有、哪个平台还没铺开、哪个平台被抑制了」。
 // 这里只做本地记录与合并，绝不向任何平台发请求；写入平台的动作仍只由 engine.ts 负责。
-import { Failure, PLATFORMS, artistKeys, check, norm, type Platform, type Track } from '../core/core.ts'
+import { Failure, PLATFORMS, artistKeys, check, isPlatform, norm, type Platform, type Track } from '../core/core.ts'
 import { loadJson, saveJson, statePath, withScopeLock } from '../core/store.ts'
 import type { Plan, SyncReport } from '../core/engine.ts'
 
@@ -40,6 +40,16 @@ export type LibraryPlatformRecord = {
   updatedAt: number
 }
 
+export type LibraryDirection = {
+  from: Platform
+  to: Platform
+  scope: string
+  sourceId: string
+  status: 'present' | 'unmatched' | 'skipped'
+  target?: Pick<Track, 'title' | 'artist' | 'album'>
+  updatedAt: number
+}
+
 export type LibraryTrack = {
   /** 规范键：归一化歌名 + 排序后的艺人键 + 时长（秒）。 */
   key: string
@@ -51,6 +61,8 @@ export type LibraryTrack = {
   /** 首次发现这首曲目的来源平台（可多个）。 */
   sources: Platform[]
   platforms: Partial<Record<Platform, LibraryPlatformRecord>>
+  /** 最近一次无账本的同步结果（每个方向最多一条），仅供展示，不参与任何写入决策。 */
+  directions?: LibraryDirection[]
 }
 
 export type Library = {
@@ -108,6 +120,19 @@ function parsePlatformRecord(platform: string, value: unknown): LibraryPlatformR
   }
 }
 
+function parseDirection(value: unknown): LibraryDirection | null {
+  if (!isRecord(value) || typeof value.from !== 'string' || !isPlatform(value.from) ||
+    typeof value.to !== 'string' || !isPlatform(value.to) || value.from === value.to ||
+    typeof value.scope !== 'string' || !/^[a-f0-9]{32}$/.test(value.scope) || typeof value.sourceId !== 'string' ||
+    (value.status !== 'present' && value.status !== 'unmatched' && value.status !== 'skipped') ||
+    typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) return null
+  const { from, to, scope, sourceId, status, updatedAt, target } = value
+  return { from, to, scope, sourceId, status, updatedAt,
+    ...(isRecord(target) && typeof target.title === 'string' && typeof target.artist === 'string' && typeof target.album === 'string'
+      ? { target: { title: target.title, artist: target.artist, album: target.album } } : {}),
+  }
+}
+
 function parseTrack(value: unknown): LibraryTrack {
   check(isRecord(value), '本地喜欢库条目不是对象')
   check(typeof value.key === 'string' && value.key.length > 0, '本地喜欢库条目缺少规范键')
@@ -130,6 +155,9 @@ function parseTrack(value: unknown): LibraryTrack {
     firstSeenAt: typeof value.firstSeenAt === 'number' && Number.isFinite(value.firstSeenAt) ? value.firstSeenAt : 0,
     sources: [...new Set(sources)],
     platforms,
+    ...(Array.isArray(value.directions) ? {
+      directions: value.directions.map(parseDirection).filter((row) => row !== null),
+    } : {}),
   }
 }
 
@@ -339,11 +367,26 @@ export function recordReport(library: Library, report: SyncReport, now = Date.no
   const checking = new Set(report.checking)
   const pending = new Set(report.pending)
   const rejected = new Set(report.rejected ?? [])
+  const skipped = new Map(report.skipped.map((item) => [item.sourceId, item.state]))
   const sourceAccountId = report.plan.sourceAccount.id
   const targetAccountId = report.plan.targetAccount.id
   for (const item of report.plan.items) {
     const sourceId = item.source.id
-    observeTrack(library, report.plan.from, item.source, 'present', now, sourceAccountId)
+    const { from, to, scope } = report.plan
+    const track = observeTrack(library, from, item.source, 'present', now, sourceAccountId)
+    const previous = track.directions?.filter((row) => row.from !== from || row.to !== to) ?? []
+    const decision = skipped.get(sourceId)
+    const displayStatus = decision === 'present' ? 'present'
+      : decision === 'unmatched' || decision === 'uncertain' ? 'unmatched'
+      : decision === 'unresolved' ? 'skipped' : null
+    if (displayStatus) {
+      const { target } = item
+      track.directions = [...previous, { from, to, scope, sourceId, status: displayStatus, updatedAt: now,
+        ...(target ? { target: { title: target.title, artist: target.artist, album: target.album } } : {}),
+      }]
+    } else if ((written.has(sourceId) || suppressed.has(sourceId) || checking.has(sourceId) || pending.has(sourceId)) && track.directions) {
+      track.directions = previous
+    }
     if (rejected.has(sourceId)) continue
     let status: LibraryStatus | null
     if (suppressed.has(sourceId)) status = 'suppressed'

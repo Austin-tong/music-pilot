@@ -22,6 +22,8 @@ import {
 } from './platforms/soda-select.ts'
 import { preview, previewAll, sync } from './core/engine.ts'
 import { librarySummary, openLibrary, updateLibraryFromReport } from './watch/library.ts'
+import { readSyncRecords } from './watch/records.ts'
+import { openCursors } from './watch/watch-cursor.ts'
 import { sessionLiveness } from './platforms/keepalive.ts'
 import { LLM_DEFAULTS, LLM_PRESETS, llmProbeProvider, loadLlmConfig, publicLlmConfig, resolveLlmConfig, saveLlmConfig } from './core/llm-config.ts'
 import { probeLlm } from './core/matcher.ts'
@@ -102,7 +104,14 @@ function requireJson(req: IncomingMessage): void {
 }
 
 function llmConfigView(config: ReturnType<typeof loadLlmConfig>) {
-  return { ok: true, config: publicLlmConfig(config), presets: LLM_PRESETS, defaults: LLM_DEFAULTS }
+  let activeModel: string | null = null
+  try {
+    activeModel = resolveLlmConfig(process.env, config)?.model ?? null
+  } catch (error) {
+    if (!(error instanceof Failure)) throw error
+    // A bad environment fallback must not prevent viewing or saving local settings.
+  }
+  return { ok: true, config: publicLlmConfig(config), presets: LLM_PRESETS, defaults: LLM_DEFAULTS, activeModel }
 }
 
 function platformOf(value: unknown, what = '平台'): Platform {
@@ -155,11 +164,13 @@ async function statusRows(probe: boolean): Promise<Array<Record<string, unknown>
         const account = await adapter.account()
         row.accountId = account.id
         row.nickname = account.name || row.nickname
+        row.online = !session.accountId || session.accountId === account.id
         row.note =
           session.accountId && session.accountId !== account.id
             ? `账号已变化：会话记录 ${session.accountId}，当前 ${account.id}。请重新扫码登录，旧账本不会复用。`
             : '联网核对通过'
       } catch (error) {
+        row.online = false
         row.note = `联网核对失败：${error instanceof Error ? error.message : String(error)}`
       }
     }
@@ -222,15 +233,19 @@ async function route(req: IncomingMessage, res: ServerResponse, port: number): P
   if (method === 'GET' && path === '/api/status') {
     return send(res, 200, { ok: true, rows: await statusRows(url.searchParams.get('probe') === '1') })
   }
+  if (method === 'GET' && path === '/api/records') {
+    try {
+      return send(res, 200, { ok: true, ...readSyncRecords() })
+    } catch {
+      return send(res, 500, { ok: false, error: '暂时无法读取同步记录' })
+    }
+  }
   // 本地喜欢库概要与曲目映射 + 各平台会话存活/上次保活时间：纯本地只读，不联网、不写任何平台。
   if (method === 'GET' && path === '/api/watch-state') {
+    const sessions = PLATFORMS.map((platform) => sessionLiveness(platform))
+    if (url.searchParams.get('summary') === '1') return send(res, 200, { ok: true, sessions, lastWatchUpdate: openCursors().updatedAt })
     const library = openLibrary()
-    return send(res, 200, {
-      ok: true,
-      library: librarySummary(library),
-      tracks: library.tracks,
-      sessions: PLATFORMS.map((platform) => sessionLiveness(platform)),
-    })
+    return send(res, 200, { ok: true, library: librarySummary(library), tracks: library.tracks, sessions })
   }
   if (method === 'GET' && path === '/api/soda/state') {
     return send(res, 200, { ok: true, ...(await sodaState()) })

@@ -7,8 +7,8 @@ Music Pilot 本地控制台（`src/web/`）采用 **Apple Liquid Glass** 视觉�
 ## 1. 设计理念（Design Philosophy）
 
 - **通透层级（Translucent Depth）**：以柔和的环境流体光球（Ambient Liquid Orbs）作为背景画布，前景功能卡片通过高饱和度毛玻璃（`backdrop-filter: blur(28px) saturate(185%)`）与镜面高光内描边建立物理玻璃的层次感。
-- **默亮可切暗（Light-First, Dark-Ready）**：默认浅色玻璃提供高对比度阅读体验；右上角一键切换深色玻璃并持久化至 `localStorage`（`musicpilot.theme`）。
-- **只读与写入边界显性化**：只读预览、单曲勾选、二次确认整向同步与跨源安全拦截在视觉上严格区分，不通过模糊隐喻掩盖写入风险。
+- **默亮可切暗（Light-First, Dark-Ready）**：默认浅色玻璃提供高对比度阅读体验；侧栏一键切换深色玻璃，并记住用户的选择（`musicpilot.theme`）。
+- **浏览与操作在一起**：默认打开「同步记录」。检查差异不会修改收藏；勾选歌曲后还需要点选「确认同步」，同步只会新增收藏。
 - **零外部依赖（Self-Contained）**：全部样式、交互与系统字体栈内聚于 `src/web/index.html`、`src/web/styles.css`、`src/web/app.js`，不请求任何外网 CDN。
 
 ---
@@ -27,7 +27,7 @@ Music Pilot 本地控制台（`src/web/`）采用 **Apple Liquid Glass** 视觉�
 | `--lg-glass-strong` | `rgba(255, 255, 255, 0.78)` | 悬停态、聚焦输入框 |
 | `--lg-glass-subtle` | `rgba(255, 255, 255, 0.40)` | 列表行、工具条底色 |
 | `--lg-border` | `rgba(255, 255, 255, 0.78)` | 玻璃外边框 |
-| `--lg-pill-active` | `rgba(255, 255, 255, 0.92)` | 胶囊导航激活项 |
+| `--lg-pill-active` | `rgba(255, 255, 255, 0.92)` | 胶囊筛选激活项 |
 | `--lg-accent` | `#0071e3` | 主强调色（Apple Blue） |
 | `--lg-accent-grad` | `linear-gradient(180deg, #1b8bff 0%, #0071e3 100%)` | 主行动按钮渐变 |
 | `--lg-divider` | `rgba(29, 29, 31, 0.08)` | 卡片分割线、表格行线 |
@@ -55,7 +55,7 @@ Music Pilot 本地控制台（`src/web/`）采用 **Apple Liquid Glass** 视觉�
 | 成功 / 在线 / 可同步（`--lg-ok`） | `#15803d` | `#4ade80` | 账号在线、精确匹配可写入、已同步 |
 | 警告 / 待确认 / 拦截（`--lg-warn`） | `#b45309` | `#fbbf24` | 会话过期、pending、跨源拦截 |
 | 错误 / 存疑 / 未登录（`--lg-bad`） | `#b91c1c` | `#f87171` | 鉴权失败、存疑跳过、未登录 |
-| LLM 优选（`--lg-ai`） | `#6d28d9` | `#c4b5fd` | 大模型辅助消歧命中 |
+| AI 优选（`--lg-ai`） | `#6d28d9` | `#c4b5fd` | 大模型帮助选中的版本 |
 
 ---
 
@@ -82,9 +82,9 @@ Music Pilot 本地控制台（`src/web/`）采用 **Apple Liquid Glass** 视觉�
 ## 4. 字体与层级（Typography & Hierarchy）
 
 - **主字体栈**：`-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif`
-- **等宽字体栈（账号 ID、曲目 ID、JSON 输出、倒计时）**：`ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
 - **字号层级**：
-  - 平台计数大数字（`.lg-pnum`）：`20px / 700 / letter-spacing: -0.5px / font-variant-numeric: tabular-nums`
+  - 工作区标题（`.workspace-header h1`）：`25px–34px`，随视口调整。
+  - 平台曲目数（`.lg-pnum`）：`17px / 700 / font-variant-numeric: tabular-nums`
   - 卡片主标题（`.lg-h`）：`17px / 600 / letter-spacing: -0.3px`
   - 品牌标题（`.lg-brand-name`）：`14.5px / 600`
   - 正文与列表标题（`.lg-t-title`）：`13.5px–14px / 600`
@@ -95,32 +95,41 @@ Music Pilot 本地控制台（`src/web/`）采用 **Apple Liquid Glass** 视觉�
 
 ## 5. 布局与间距（Layout & Spacing）
 
-- **主舞台（`.lg-content`）**：居中定宽 `max-width: 1120px`，外边距 `20px`（移动端 `≤780px` 收敛为 `12px`）。
-- **顶部悬浮导航栏（`.lg-topbar`）**：Flex 响应式三段式（品牌胶囊 + 分段三页签胶囊 + 右侧动作胶囊），间距 `12px`。
-- **三平台卡片坞（`.lg-platforms`）**：桌面端 `grid-template-columns: repeat(3, 1fr)`，间距 `12px`；移动端 `≤780px` 堆叠为单列 `1fr`。
-- **间距基准**：4px（内联微距）、8px（按钮组间隙）、12px（网格与行间距）、16px–20px（玻璃卡片内边距）。
+- **主舞台（`.lg-content`）**：`max-width: 1400px` 居中，桌面四周留 `24px`，双栏间距 `20px`。
+- **左栏（`.sidebar`）**：固定宽度 `268px`，滚动时保持可见。品牌、三平台连接与曲目数、当前大模型、后台监听最近更新时间、深浅色开关从上到下排列。没有在线验证时显示「已登录」，不冒充实时「在线」；监听只显示最近记录，不冒充进程运行状态。
+- **右栏（`.workspace`）**：`minmax(0, 1fr)`，标题和四项统计后直接展示工具栏与六列表格。下拉、胶囊、搜索叠加筛选；每页 50 条。曲库总数始终为全库，其余统计按当前方向计算。
+- **窄屏**：`≤1080px` 时左栏移到顶部，平台卡片横排；`≤600px` 时进一步缩紧间距，保留表格的六列并允许在表格区域横向滚动。尊重系统的减少动态效果设置。
 
 ---
 
 ## 6. 核心组件规范（Core Components）
 
-1. **悬浮胶囊分段导航（`.lg-seg` / `.lg-seg-btn`）**：
-   - 三页签固定顺序：「总览与监听」「同步工作台」「统一喜欢库」。
-   - 激活态使用 `--lg-pill-active` + 顶部内高光，切换动画 `0.2s cubic-bezier(0.22, 1, 0.36, 1)`。
+1. **状态筛选胶囊（`.status-filters`）**：
+   - 「全部」「已同步」「待同步」「目标已有」「已跳过」「已忽略」；当前项有内高光，同时标记 `aria-pressed`。
+   - 歌名和歌手输入即筛选；「全部方向」用于浏览，选定一个方向后才可检查差异。
 2. **三平台玻璃卡（`.lg-pcard`）**：
    - 顺序：网易云音乐（红渐变角标）、QQ 音乐（绿渐变角标）、汽水音乐（青蓝渐变角标）。
-   - 悬停上浮 `translateY(-2px)` 并切换 `--lg-glass-strong`；点击触发对应平台扫码授权弹窗（汽水额外展示歌单判据与人工确认表）。
+   - 悬停轻微上浮；点击打开该平台的扫码弹窗，汽水还可确认用于同步的收藏歌单。
 3. **毛玻璃弹窗（`.lg-modal-backdrop` + `.lg-modal`）**：
    - 遮罩使用 `rgba(15, 23, 42, 0.34)` + `blur(8px)`，弹窗主体复用 `.glass`（最大宽度 `680px`）。
    - 二维码容器固定纯白高对比底色（`#fff`）与 `210×210px` 尺寸，保证手机扫码识别率。
 4. **状态徽章（`.lg-chip`）**：
-   - 胶囊圆角 `999px`，半透明语义底色 + 同色系 30% 描边：`.chip-ok`、`.chip-ai`、`.chip-skip`、`.chip-warn`、`.chip-bad`。
-5. **曲目行（`.lg-row`）**：
-   - 默认 4 列栅格 `38px 1fr auto auto`；单向预览可勾选时切换为 `.has-check`（`22px 38px 1fr auto auto`）。
+   - 胶囊圆角 `999px`，用文字和颜色共同区分状态；平台徽章标明已收藏、其他状态或暂无记录。
+5. **同步记录表（`.records-table`）**：
+   - 六列：选择 / 歌曲与歌手 / 方向与平台收藏 / 目标匹配版本 / 状态 / 更新时间。专辑作为次级文字；旧记录缺少方向或版本时使用占位，不猜测。
+   - 「检查差异」在同一张表加入本轮结果，仅找到可同步版本的歌曲能勾选。「同步已选」只提交所勾选歌曲，点击前需勾选「确认同步」。切换方向清空上次检查、勾选和确认；旧方向的迟到结果不进入表格。
 
 ---
 
-## 7. Do / Don't 禁忌
+## 7. 产品文案
+
+- **按用户能理解的结果展示**：「已同步」「待同步」「AI 优选」「目标已有」「暂未匹配」「已忽略（你已取消喜欢）」「处理中」。尚未确定是否加入收藏的歌曲用「处理中」，不能写成「已同步」或再次勾选。
+- **按动作命名**：「检查差异」「同步已选」「确认同步」「重新扫码」「大模型设置」。空态指出下一步：连接平台、选择方向，或调整筛选条件。
+- **不展示实现细节**：不显示服务器地址、内部状态值、原始报表、本地文件名或权限。出错时告诉用户可尝试的下一步，而不是展示接口或排查日志。
+
+---
+
+## 8. Do / Don't 禁忌
 
 ### Do（必须遵守）
 - **使用纯文本 DOM 构建**：所有来自平台接口或本地账本的歌名、艺人、账号 ID 一律通过 `textContent` 与 `createElement` 渲染，防止 XSS。
