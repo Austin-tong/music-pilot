@@ -5464,7 +5464,95 @@ const watchIncrementalBudget: Scenario = {
   },
 }
 
+const watchNoReverseEcho: Scenario = {
+  name: 'watch-no-reverse-echo',
+  title: '双平台：同步副本不能复活用户取消的原红心；副本识别按账号隔离',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('qq', '3001')
+    ctx.session('netease', '2001')
+    for (const platform of ['qq', 'netease'] as const) setCatalog(emu, platform, ['B'])
+    const run = () => ctx.cli(['watch', '--platforms', 'qq,netease', '--once', '--json'])
+    const baseline = await run()
+    ctx.eq(baseline.code, 0, baseline.stderr)
+    setFavs(emu, 'qq', ['B'])
+    const copied = await run()
+    ctx.eq(copied.code, 0, copied.stderr)
+    ctx.eq(directionOf(copied.json?.rounds?.[0], 'qq', 'netease')?.writtenTargetIds?.join(','), idFor('netease', 'B'), 'QQ 原红心同步到网易云')
+
+    setFavs(emu, 'qq', [])
+    ctx.resetStats()
+    const removed = await run()
+    ctx.eq(removed.code, 0, removed.stderr)
+    ctx.eq(directionOf(removed.json?.rounds?.[0], 'netease', 'qq')?.newTrackIds?.length, 0, '网易云副本不是反向新增')
+    ctx.eq(ctx.now().writeAttempts, 0, '用户取消的 QQ 红心不得复活')
+    ctx.eq(emu.state.qq.favorites.length, 0, 'QQ 仍为空')
+
+    seedAccounts(emu, { netease: '9299' })
+    ctx.session('netease', '9299')
+    setFavs(emu, 'netease', [])
+    const switched = await run()
+    ctx.eq(switched.code, 0, switched.stderr)
+    setFavs(emu, 'netease', ['B'])
+    const genuine = await run()
+    ctx.eq(genuine.code, 0, genuine.stderr)
+    ctx.eq(directionOf(genuine.json?.rounds?.[0], 'netease', 'qq')?.writtenTargetIds?.join(','), idFor('qq', 'B'), '旧账号副本不能拦截新账号的同 ID 真红心')
+  },
+}
+
+const watchNoCrossSourceEcho: Scenario = {
+  name: 'watch-no-cross-source-echo',
+  title: '三平台：同步副本不能跨源复活红心，503 后由原方向独立补齐',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['B', 'C'])
+    const run = () => ctx.cli(['watch', '--once', '--json'])
+    const baseline = await run()
+    ctx.eq(baseline.code, 0, baseline.stderr)
+    setFavs(emu, 'qq', ['B'])
+    const copied = await run()
+    ctx.eq(copied.code, 0, copied.stderr)
+    ctx.eq(ctx.now().writes, 2, 'QQ 新红心必须同步到两个目标')
+    setFavs(emu, 'netease', [])
+    ctx.resetStats()
+    const removed = await run()
+    ctx.eq(removed.code, 0, removed.stderr)
+    ctx.eq(directionOf(removed.json?.rounds?.[0], 'soda', 'netease')?.newTrackIds?.length, 0, '汽水副本不是跨源新增')
+    ctx.eq(ctx.now().writeAttempts, 0, '网易云红心不得被汽水副本复活')
+    ctx.eq(emu.state.netease.favorites.length, 0, '网易云仍为空')
+
+    setFavs(emu, 'qq', ['B', 'C'])
+    emu.faults.unavailablePaths = ['/cloudsearch']
+    ctx.resetStats()
+    const failed = await run()
+    ctx.eq(failed.code, 0, failed.stderr)
+    ctx.eq(directionOf(failed.json?.rounds?.[0], 'qq', 'netease')?.status, 'failed', 'QQ → 网易云 搜索 503')
+    ctx.eq(directionOf(failed.json?.rounds?.[0], 'qq', 'soda')?.writtenTargetIds?.join(','), idFor('soda', 'C'), 'QQ → 汽水 不受影响')
+
+    emu.faults.unavailablePaths = []
+    ctx.resetStats()
+    const recovered = await run()
+    ctx.eq(recovered.code, 0, recovered.stderr)
+    ctx.eq(directionOf(recovered.json?.rounds?.[0], 'soda', 'netease')?.newTrackIds?.length, 0, '故障恢复后也不从副本转发')
+    const original = directionOf(recovered.json?.rounds?.[0], 'qq', 'netease')
+    ctx.eq(original?.newTrackIds?.join(','), idFor('qq', 'C'), '原方向游标保留因 503 未处理的 C')
+    ctx.eq(original?.writtenTargetIds?.join(','), idFor('netease', 'C'), '仅原方向补齐 C')
+    ctx.eq(ctx.now().writeAttempts, 1, '恢复后只发出一次写入，已取消的 B 不复活')
+    setFavs(emu, 'netease', [])
+    ctx.resetStats()
+    const removedAfterRecovery = await run()
+    ctx.eq(removedAfterRecovery.code, 0, removedAfterRecovery.stderr)
+    ctx.eq(ctx.now().writeAttempts, 0, '分两轮同步的副本也不能复活红心')
+    assertNoDestructive(ctx, '跨方向副本隔离')
+  },
+}
+
 const SCENARIOS: Scenario[] = [
+  watchNoReverseEcho,
+  watchNoCrossSourceEcho,
   watchIncrementalBaseline,
   watchIncrementalOutage,
   watchIncrementalBudget,

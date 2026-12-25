@@ -16,6 +16,7 @@ import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } fro
 import { adapterFor } from '../platforms/adapters.ts'
 import { sodaRequireSigner } from '../platforms/platforms.ts'
 import { buildPlan, planSummary, reportSummary, settledSourceIds, sync, type PlanOptions } from '../core/engine.ts'
+import { confirmedSyncCopies } from '../core/ledger.ts'
 import { keepaliveAll, keepaliveLine, type KeepaliveResult } from '../platforms/keepalive.ts'
 import {
   countFresh,
@@ -255,6 +256,17 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     return before !== undefined && after !== null && after.expired !== true &&
       (before.accountId ? before.accountId === after.accountId : before.savedAt === after.savedAt && before.cookie === after.cookie)
   }
+  // 快照之后从持久账本读取副本归属，不依赖上轮游标是否成功保存。
+  // 副本不是用户新增；原始源曲目仍由各方向独立处理，未覆盖的对端只能从原方向补齐。
+  let syncCopies: ReturnType<typeof confirmedSyncCopies> | null = new Map()
+  if (!backfill && cursors) {
+    try {
+      syncCopies = confirmedSyncCopies(accounts)
+    } catch (error) {
+      syncCopies = null
+      alerts.push(`watch 无法读取同步副本账本，本轮暂停增量同步：${messageOf(error)}`)
+    }
+  }
   const directions: DirectionOutcome[] = []
   const planOptions: PlanOptions = { ...(options.searchLimit !== undefined ? { searchLimit: options.searchLimit } : {}) }
   for (const [from, to] of DIRECTIONS) {
@@ -290,6 +302,7 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
     }
     const done = cursorSet(cursors, key, backfill)
     const candidates = backfill ? uncoveredForTarget(snapshotLibrary, to, sourceTracks, toAccount) : sourceTracks
+    const copies = syncCopies?.get(from)
     const ids = [...new Set(candidates.map((track) => track.id).filter((id) => id && !done.has(id)))]
     // 绑定本轮快照的账号：engine 在建计划与锁内写前都会核对实际登录账号，
     // 一旦轮内换号即中止该方向（不写、不推进旧账号的游标）。
@@ -315,16 +328,21 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
         log(`基线 · ${fromLabel} → ${toLabel}：${outcome.message}`)
         continue
       }
-      outcome.newTrackIds = ids
-      if (ids.length === 0) {
+      if (!backfill && !syncCopies) {
+        outcome.message = '同步副本账本不可用，跳过本轮增量同步'
+        continue
+      }
+      const newIds = copies ? ids.filter((id) => !copies.has(id)) : ids
+      outcome.newTrackIds = newIds
+      if (newIds.length === 0) {
         outcome.message = backfill ? '本轮没有待回填的缺口' : '本轮没有待处理的新增喜欢'
         continue
       }
       // 非空才传给引擎：空 only 等价全量，默认模式绝不能走那条路径。
-      if (!backfill) directionOptions.only = ids
+      if (!backfill) directionOptions.only = newIds
       if (dryRun) {
         const plan = await buildPlan(from, to, directionOptions)
-        const summary = `${planSummary(plan)}\n本方向待补 ${ids.length} 首（预览：未写入、未改本地库与游标）`
+        const summary = `${planSummary(plan)}\n本方向待补 ${newIds.length} 首（预览：未写入、未改本地库与游标）`
         log(`预览 · ${fromLabel} → ${toLabel}：${summary}`)
         outcome.status = 'planned'
         outcome.message = summary

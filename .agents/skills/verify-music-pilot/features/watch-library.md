@@ -8,6 +8,7 @@
 - **只读演练**：`--dry-run` 严格只读——不刷新会话、不落盘 `expired`、不推进游标、不创建 `state/library.json`。源码：`src/watch/watch.ts`（readOnly 传参）、`src/platforms/keepalive.ts`（`readOnly`）。
 - **可写目标过滤**：`writableTarget(platform)`——汽水缺签名服务时相关方向被跳过并给出原因。源码：`src/watch/watch.ts:writableTarget`。
 - **游标推进口径**：`state/watch-cursors.json` 的 `baselines` 中存在方向键即已建基线（空源也保留空数组）；`cursors` 是显式回填用的旧版兼容游标。`report.aborted`、读取或搜索失败、账号漂移都不推进；正常轮次仅推进已决项，搜索截断、跨源拦截或默认模式下写入仍待确认的项留待下轮；`unmatched` / `uncertain` 算已决。源码：`src/watch/watch-cursor.ts`、`src/watch/watch.ts:runWatchRound`。
+- **防回灌**：默认模式用 `src/core/ledger.ts:confirmedSyncCopies` 按平台、账号、目标曲目 ID 识别已确认的副本，不把副本当新红心，反向及跨平台方向均不转发；这不会推进原方向的游标，未覆盖的目标仍由原方向独立重试。显式 `--backfill` 不用此过滤。
 - **故障隔离**：某平台 401 只暂停该平台（`platforms[].paused` + `message`），其余平台照常，退出码仍 0；目标不可用只跳该方向。源码：`src/watch/watch.ts`。
 - **保活**：每轮调 `keepaliveAll`（详见 `login-session.md`）。源码：`src/watch/watch.ts`、`src/platforms/keepalive.ts:keepaliveAll`。
 - **统一喜欢库**：`state/library.json`（0600 + 原子 rename），规范键 `canonicalKey`（归一化歌名 + 艺人 + 时长），状态集合 `LIBRARY_STATUSES = ['present','synced','checking','suppressed','pending','uncertain']`；条目形状是 `tracks[].platforms[<平台>] = { platform, trackId, accountId?, title, artist, album, ms, status, updatedAt }`（`src/watch/library.ts:26-55`，**没有 `targetId` 字段**，目标平台 ID 读 `platforms.<平台>.trackId`）；`updateLibraryFromReport` 并入本轮结果，`librarySummary` / `libraryLines` 供展示，`uncoveredForTarget` 找目标未覆盖的曲目。源码：`src/watch/library.ts`、`src/cli.ts:cmdLibrary`、`src/server.ts`（`GET /api/watch-state`、`POST /api/sync` 回 `library`）。
@@ -46,6 +47,7 @@ run 09-library-perm.txt ls -l state/library.json state/watch-cursors.json
 - **幂等**：首轮只建基线；无新增的第二轮 `writtenTargetIds` 为空、零尝试，平台条数不变。加一首源端喜欢后只应搜索并写入该新增，历史曲目不进入同步计划。
 - **单平台隔离**：把某平台会话 Cookie 改坏后跑一轮 → 只有该平台 `paused` 并带原因，其余方向照常，退出码仍 0。
 - **目标不可用**：首次遇故障不建基线，恢复后先建基线；若已有基线，读取/搜索失败留下待处理新增，恢复后重试。已发出但结果未知的写入仍遵守账本规则，只回读、绝不盲重发。
+- **防回灌**：同步一首测试喜欢后，取消原红心或任一目标的红心，再跑一轮，确认 `writtenTargetIds` 为空，且已取消的红心未复活。模拟单目标搜索 503 后恢复，确认只由原方向补写该目标，不由另一个目标的副本转发。
 - **预算截断**：`--search-limit 1` 时未搜项不记入游标，下轮继续；**本轮已决项的游标照样推进**。
 - **喜欢库**：`library --json` 的 `byStatus` 分布与 `tracks` 映射（读 `platforms.<平台>.trackId` 与 `status`）；`state/library.json` 为 `-rw-------`；`/api/watch-state` 与 CLI 摘要一致。
 - **不可写方向**：汽水缺签名服务时相关方向被跳过并给出原因，不是静默失败。

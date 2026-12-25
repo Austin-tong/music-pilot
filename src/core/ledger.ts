@@ -261,6 +261,36 @@ export function crossLedgerConfirmations(
   )
 }
 
+/** 已确认的同步副本：只按精确目标平台、账号和 ID 认领，不猜旧账本的账号。
+ * 复用已经原子落盘的写入凭据：watch 即使在写完后的下一次游标保存之前中断，也不会把副本当用户新增。
+ * checking / suppressed 仍是此前确认过的副本；尚未确认的 pending 不作为来源证据。
+ */
+export function confirmedSyncCopies(accounts: ReadonlyMap<string, string>): Map<string, Set<string>> {
+  const copies = new Map<string, Set<string>>()
+  const dir = statePath('ledgers')
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return copies
+    throw error
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const ledger = openLedger(name.slice(0, -5))
+    const target = ledger.target
+    if (!target) continue
+    check(typeof target.platform === 'string' && typeof target.accountId === 'string', `账本目标归属损坏：${name}`)
+    if (!target.accountId || accounts.get(target.platform) !== target.accountId) continue
+    const ids = copies.get(target.platform) ?? new Set<string>()
+    for (const entry of Object.values(ledger.entries)) {
+      if (entry.state !== 'pending' && entry.attempts > 0) ids.add(entry.targetRef.id)
+    }
+    copies.set(target.platform, ids)
+  }
+  return copies
+}
+
 export function countByState(ledger: Ledger): Record<EntryState, number> {
   const counts: Record<EntryState, number> = { pending: 0, confirmed: 0, checking: 0, suppressed: 0 }
   for (const entry of Object.values(ledger.entries)) counts[entry.state] += 1
