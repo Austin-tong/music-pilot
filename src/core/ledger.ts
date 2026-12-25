@@ -261,11 +261,11 @@ export function crossLedgerConfirmations(
   )
 }
 
-/** 已确认的同步副本：只按精确目标平台、账号和 ID 认领，不猜旧账本的账号。
- * 复用已经原子落盘的写入凭据：watch 即使在写完后的下一次游标保存之前中断，也不会把副本当用户新增。
- * checking / suppressed 仍是此前确认过的副本；尚未确认的 pending 不作为来源证据。
+/** 已确认或可能写成的同步副本：只按精确目标平台、账号和 ID 识别。
+ * checking / suppressed 仍是此前确认过的副本；pending 只有已尝试且结果未知时才暂停转发，
+ * 原方向仍可用自己的账本回读结账。未发出或明确拒绝的写入不能用来认领副本。
  */
-export function confirmedSyncCopies(accounts: ReadonlyMap<string, string>): Map<string, Set<string>> {
+export function syncCopyCandidates(accounts: ReadonlyMap<string, string>): Map<string, Set<string>> {
   const copies = new Map<string, Set<string>>()
   const dir = statePath('ledgers')
   let names: string[]
@@ -284,7 +284,8 @@ export function confirmedSyncCopies(accounts: ReadonlyMap<string, string>): Map<
     if (!target.accountId || accounts.get(target.platform) !== target.accountId) continue
     const ids = copies.get(target.platform) ?? new Set<string>()
     for (const entry of Object.values(ledger.entries)) {
-      if (entry.state !== 'pending' && entry.attempts > 0) ids.add(entry.targetRef.id)
+      const mayBeCopy = entry.state === 'pending' ? outcomeOf(entry) === 'unknown' : entry.attempts > 0
+      if (mayBeCopy) ids.add(entry.targetRef.id)
     }
     copies.set(target.platform, ids)
   }

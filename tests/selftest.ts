@@ -5550,7 +5550,57 @@ const watchNoCrossSourceEcho: Scenario = {
   },
 }
 
+function watchLostResponseNoEcho(crossSource: boolean): Scenario {
+  const pendingTarget = crossSource ? 'soda' : 'netease'
+  const removedFrom = crossSource ? 'netease' : 'qq'
+  return {
+    name: crossSource ? 'watch-lost-response-no-cross-source-echo' : 'watch-lost-response-no-reverse-echo',
+    title: crossSource ? '三平台：写入生效但丢响应，未知副本不得跨源复活红心' : '双平台：写入生效但丢响应，未知副本不得反向复活红心，原方向仍能回读结账',
+    async run(ctx) {
+      const { emu } = ctx
+      seedAccounts(emu)
+      ctx.sessions()
+      for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['B'])
+      const run = () => ctx.cli(['watch', '--platforms', crossSource ? 'soda,netease,qq' : 'netease,qq', '--once', '--json'])
+      const pendingEntry = () => ctx.entries().find(({ entry }) => entry.targetRef?.id === idFor(pendingTarget, 'B'))?.entry
+      const baseline = await run()
+      ctx.eq(baseline.code, 0, baseline.stderr)
+      ctx.eq(ctx.now().writeAttempts, 0, '首轮只建基线')
+
+      emu.faults.dropResponseAfterApply = 1
+      setFavs(emu, 'qq', ['B'])
+      const copied = await run()
+      ctx.eq(copied.code, 0, copied.stderr)
+      ctx.eq(directionOf(copied.json?.rounds?.[0], 'qq', pendingTarget)?.status, 'failed', '原方向写入后丢响应')
+      ctx.eq(ctx.now().writes, crossSource ? 2 : 1, '丢响应的写入实际已生效')
+      ctx.eq(pendingEntry()?.state, 'pending', '回读前保持 pending')
+      ctx.eq(pendingEntry()?.lastOutcome, 'unknown', '回读前保持 unknown')
+
+      setFavs(emu, removedFrom, [])
+      ctx.resetStats()
+      const removed = await run()
+      ctx.eq(removed.code, 0, removed.stderr)
+      ctx.eq(directionOf(removed.json?.rounds?.[0], pendingTarget, removedFrom)?.newTrackIds?.length, 0, '未知副本不是其他方向的新红心')
+      ctx.eq(ctx.now().writeAttempts, 0, '用户取消的红心不得复活，也不得重发未知写入')
+      ctx.eq(emu.state[removedFrom].favorites.length, 0, '已取消红心的目标仍为空')
+
+      if (!crossSource) {
+        ctx.eq(pendingEntry()?.state, 'pending', '源红心已取消，本轮原方向无新增可处理')
+        setFavs(emu, 'qq', ['B'])
+        ctx.resetStats()
+        const readback = await run()
+        ctx.eq(readback.code, 0, readback.stderr)
+        ctx.eq(ctx.now().writeAttempts, 0, '原方向只回读，不重发')
+      }
+      ctx.eq(pendingEntry()?.state, 'confirmed', '原方向仍能回读，将 pending 结为 confirmed')
+      assertNoDestructive(ctx, '丢响应副本隔离')
+    },
+  }
+}
+
 const SCENARIOS: Scenario[] = [
+  watchLostResponseNoEcho(false),
+  watchLostResponseNoEcho(true),
   watchNoReverseEcho,
   watchNoCrossSourceEcho,
   watchIncrementalBaseline,

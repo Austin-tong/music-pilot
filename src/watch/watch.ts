@@ -16,7 +16,7 @@ import { loadSession, patchSessionCas, sessionIdentity, type StoredSession } fro
 import { adapterFor } from '../platforms/adapters.ts'
 import { sodaRequireSigner } from '../platforms/platforms.ts'
 import { buildPlan, planSummary, reportSummary, settledSourceIds, sync, type PlanOptions } from '../core/engine.ts'
-import { confirmedSyncCopies } from '../core/ledger.ts'
+import { syncCopyCandidates } from '../core/ledger.ts'
 import { keepaliveAll, keepaliveLine, type KeepaliveResult } from '../platforms/keepalive.ts'
 import {
   countFresh,
@@ -257,11 +257,11 @@ export async function runWatchRound(options: WatchRoundOptions = {}): Promise<Wa
       (before.accountId ? before.accountId === after.accountId : before.savedAt === after.savedAt && before.cookie === after.cookie)
   }
   // 快照之后从持久账本读取副本归属，不依赖上轮游标是否成功保存。
-  // 副本不是用户新增；原始源曲目仍由各方向独立处理，未覆盖的对端只能从原方向补齐。
-  let syncCopies: ReturnType<typeof confirmedSyncCopies> | null = new Map()
+  // 已确认或写入结果未知的副本不转发；原方向仍独立补齐或回读结账。
+  let syncCopies: ReturnType<typeof syncCopyCandidates> | null = new Map()
   if (!backfill && cursors) {
     try {
-      syncCopies = confirmedSyncCopies(accounts)
+      syncCopies = syncCopyCandidates(accounts)
     } catch (error) {
       syncCopies = null
       alerts.push(`watch 无法读取同步副本账本，本轮暂停增量同步：${messageOf(error)}`)
