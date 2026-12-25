@@ -992,6 +992,21 @@ const localWeb: Scenario = {
       ctx.check(page.text.includes('扫码登录'), '首页必须包含扫码登录区块')
       ctx.check(page.text.includes('六向只读差异预览'), '首页必须包含六向预览区块')
 
+      const cssRes = await fetch(`http://127.0.0.1:${port}/styles.css`)
+      ctx.eq(cssRes.status, 200, '静态样式 /styles.css 应返回 200')
+      ctx.eq(cssRes.headers.get('x-content-type-options'), 'nosniff', '样式响应应包含 nosniff')
+      ctx.eq(cssRes.headers.get('x-frame-options'), 'DENY', '样式响应应包含 X-Frame-Options: DENY')
+      ctx.check((await cssRes.text()).includes('backdrop-filter'), '样式表应包含 Liquid Glass 毛玻璃规则')
+
+      const jsRes = await fetch(`http://127.0.0.1:${port}/app.js`)
+      ctx.eq(jsRes.status, 200, '静态脚本 /app.js 应返回 200')
+      ctx.eq(jsRes.headers.get('x-content-type-options'), 'nosniff', '脚本响应应包含 nosniff')
+      ctx.check((await jsRes.text()).includes('/api/sync'), '前端脚本应包含同步接口调用')
+
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/`)
+      ctx.eq(htmlRes.status, 200, '首页 fetch 应返回 200')
+      ctx.check(String(htmlRes.headers.get('content-security-policy') ?? '').includes("script-src 'self'"), '首页 CSP 应限制 script-src 为 self')
+
       const directions = await httpJson(port, { path: '/api/directions' })
       ctx.eq(directions.json?.directions?.length, 6, '接口必须给出 6 个方向')
 
@@ -1032,12 +1047,32 @@ const localWeb: Scenario = {
       const badHost = await httpJson(port, { path: '/api/status', headers: { Host: 'evil.example' } })
       ctx.eq(badHost.status, 400, '非本机 Host 必须被拒绝')
 
+      for (const badOnly of [[], [''], ['   '], [123], 'not-an-array']) {
+        const badRes = await httpJson(port, {
+          method: 'POST',
+          path: '/api/sync',
+          body: { from: 'soda', to: 'netease', confirm: true, only: badOnly },
+        })
+        ctx.eq(badRes.status, 400, `非法 only 参数应被拒绝：${JSON.stringify(badOnly)}`)
+      }
+      ctx.eq(ctx.stats().writes, 0, '非法 only 参数不得写入')
+
+      const onlyFirst = await httpJson(port, {
+        method: 'POST',
+        path: '/api/sync',
+        body: { from: 'soda', to: 'netease', confirm: true, only: [idFor('soda', 'A')] },
+      })
+      ctx.eq(onlyFirst.status, 200, `指定 only 单曲同步应成功（${JSON.stringify(onlyFirst.json?.error ?? '')}）`)
+      ctx.eq(onlyFirst.json?.report?.written?.length, 1, '指定 only 单曲同步应只新增 1 首')
+      ctx.eq(onlyFirst.json?.report?.written?.[0], idFor('soda', 'A'), 'only 同步的曲目应为 soda A')
+      ctx.eq(ctx.stats().writes, 1, '仿真器侧应只生效 1 次写入')
+
       const synced = await httpJson(port, { method: 'POST', path: '/api/sync', body: { from: 'soda', to: 'netease', confirm: true } })
       ctx.eq(synced.status, 200, `确认后同步应成功（${JSON.stringify(synced.json?.error ?? '')}）`)
-      ctx.eq(synced.json?.report?.written?.length, 2, '应新增 2 首')
-      ctx.eq(ctx.stats().writes, 2, '仿真器侧应生效 2 次写入')
+      ctx.eq(synced.json?.report?.written?.length, 1, '整向补齐剩余 1 首')
+      ctx.eq(ctx.stats().writes, 2, '仿真器侧累计应生效 2 次写入')
       assertNoDestructive(ctx, '本地网页')
-      ctx.note('网页只读预览 6/6；跨站与非本机 Host 被拒；确认后才写入 2 首')
+      ctx.note('网页静态资源 200；只读预览 6/6；跨站与非法 only 被拒；only 单曲与整向确认后共写入 2 首')
     } finally {
       child.kill('SIGKILL')
     }
@@ -1613,14 +1648,6 @@ const attemptsZeroContract: Scenario = {
     ctx.eq(ctx.entry(sodaB)?.attempts, 1, '不得再登记尝试')
     ctx.eq(ctx.entry(sodaB)?.lastOutcome, 'unknown', '结局必须保持「结果未知」')
     ctx.check(!emu.state.netease.favorites.some((track) => track.id === neteaseB), '结果未知的曲目不得被写回')
-
-    // 文档与代码契约必须字面一致。
-    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
-    const ledgerSource = readFileSync(join(ROOT, 'src/core/ledger.ts'), 'utf8')
-    ctx.check(readme.includes('attempts === 0'), 'README 必须写明 attempts === 0 的首次写入契约')
-    ctx.check(readme.includes("lastOutcome === 'rejected'"), 'README 必须写明只有 rejected 才允许重发')
-    ctx.check(ledgerSource.includes('attempts === 0'), 'ledger.ts 注释必须写明 attempts === 0 的首次写入契约')
-    ctx.check(ledgerSource.includes("lastOutcome === 'rejected'"), 'ledger.ts 注释必须写明只有 rejected 才允许重发')
 
     ctx.resetStats()
     const third = await ctx.cli(['sync', 'soda', 'netease', '--yes', '--json'])

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music Pilot 0.2.3-cn.4 本地控制台</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="lg-stage" id="stage">
+  <div class="lg-orb orb-1"></div>
+  <div class="lg-orb orb-2"></div>
+  <div class="lg-orb orb-3"></div>
+
+  <div class="lg-content">
+    <header class="lg-topbar">
+      <div class="glass-pill lg-brand">
+        <div class="lg-appicon" aria-hidden="true">♫</div>
+        <span class="lg-brand-name">Music Pilot</span>
+        <span class="lg-brand-ver">0.2.3-cn.4</span>
+      </div>
+
+      <nav class="glass-pill lg-seg" role="tablist" aria-label="控制台视图">
+        <button type="button" class="lg-seg-btn active" data-view="v-watch" role="tab" aria-selected="true">总览与监听</button>
+        <button type="button" class="lg-seg-btn" data-view="v-sync" role="tab" aria-selected="false">同步工作台</button>
+        <button type="button" class="lg-seg-btn" data-view="v-lib" role="tab" aria-selected="false">统一喜欢库</button>
+      </nav>
+
+      <div class="lg-actions">
+        <button type="button" class="glass-pill lg-icon-btn" id="openLlmBtn">✦ 大模型</button>
+        <button type="button" class="glass-pill lg-icon-btn" id="themeBtn">◐ 切深色玻璃</button>
+      </div>
+    </header>
+
+    <section class="lg-platforms" aria-label="三平台连接状态与扫码登录">
+      <button type="button" class="glass lg-pcard" data-platform-card="netease">
+        <div class="lg-pbadge badge-netease" aria-hidden="true">网</div>
+        <div class="lg-pinfo">
+          <div class="lg-pname">网易云音乐 <span class="lg-pstatus muted" id="cardStatus-netease">读取中</span></div>
+          <div class="lg-pmeta" id="cardMeta-netease">点击扫码登录或查看状态</div>
+        </div>
+        <div class="lg-pnum" id="cardCount-netease">—</div>
+      </button>
+
+      <button type="button" class="glass lg-pcard" data-platform-card="qq">
+        <div class="lg-pbadge badge-qq" aria-hidden="true">Q</div>
+        <div class="lg-pinfo">
+          <div class="lg-pname">QQ 音乐 <span class="lg-pstatus muted" id="cardStatus-qq">读取中</span></div>
+          <div class="lg-pmeta" id="cardMeta-qq">点击扫码登录或查看状态</div>
+        </div>
+        <div class="lg-pnum" id="cardCount-qq">—</div>
+      </button>
+
+      <button type="button" class="glass lg-pcard" data-platform-card="soda">
+        <div class="lg-pbadge badge-soda" aria-hidden="true">汽</div>
+        <div class="lg-pinfo">
+          <div class="lg-pname">汽水音乐 <span class="lg-pstatus muted" id="cardStatus-soda">读取中</span></div>
+          <div class="lg-pmeta" id="cardMeta-soda">点击扫码登录或确认歌单</div>
+        </div>
+        <div class="lg-pnum" id="cardCount-soda">—</div>
+      </button>
+    </section>
+
+    <!-- VIEW 1: 总览与监听 -->
+    <section class="glass lg-main-card lg-view active" id="v-watch">
+      <div class="lg-card-head">
+        <div>
+          <h2 class="lg-h">总览与会话保活</h2>
+          <p class="lg-sub">只监听本机 127.0.0.1；点击上方任意平台卡片可弹出扫码登录与歌单确认。</p>
+        </div>
+        <div class="lg-btn-row">
+          <button type="button" class="lg-btn-soft" id="watchRefresh">刷新本地状态</button>
+          <button type="button" class="lg-btn-primary" id="refresh">联网核对账号</button>
+        </div>
+      </div>
+
+      <div class="lg-stats-grid" id="overviewStats">
+        <div class="lg-stat-tile"><div class="lg-stat-label">统一库曲目</div><div class="lg-stat-val" id="statTracks">—</div></div>
+        <div class="lg-stat-tile"><div class="lg-stat-label">多平台已铺开</div><div class="lg-stat-val" id="statMulti">—</div></div>
+        <div class="lg-stat-tile"><div class="lg-stat-label">仅单平台</div><div class="lg-stat-val" id="statSingle">—</div></div>
+        <div class="lg-stat-tile"><div class="lg-stat-label">最近更新</div><div class="lg-stat-val" id="statUpdated" style="font-size:13px;margin-top:6px">—</div></div>
+      </div>
+
+      <div id="statusNote" class="muted"></div>
+      <table class="lg-table" id="livenessTable">
+        <thead>
+          <tr><th>平台</th><th>会话状态</th><th>账号 ID</th><th>上次保活 / 核对</th><th>说明</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div id="watchNote" class="muted" style="margin-top:10px"></div>
+    </section>
+
+    <!-- VIEW 2: 同步工作台 -->
+    <section class="glass lg-main-card lg-view" id="v-sync">
+      <div class="lg-card-head">
+        <div>
+          <h2 class="lg-h">同步工作台 · 六向只读差异预览</h2>
+          <p class="lg-sub">预览完全只读；同步只会向目标平台新增收藏，绝不删除。支持勾选单曲同步或整向同步。</p>
+        </div>
+        <div class="lg-btn-row">
+          <button type="button" class="lg-btn-soft" id="previewAll">一次预览全部六向</button>
+          <button type="button" class="lg-btn-primary" id="previewOne">预览差异</button>
+        </div>
+      </div>
+
+      <div class="lg-toolbar">
+        <select id="from" class="lg-select" aria-label="源平台"></select>
+        <span>→</span>
+        <select id="to" class="lg-select" aria-label="目标平台"></select>
+        <label class="lg-check-label">
+          <input type="checkbox" id="resolve" checked> 用目标平台搜索补全候选
+        </label>
+        <span id="previewNote" class="muted"></span>
+      </div>
+
+      <div class="lg-toolbar">
+        <label class="lg-check-label">
+          <input type="checkbox" id="confirm"> 我确认：只向目标平台新增收藏，绝不删除；不明状态会先回读确认
+        </label>
+        <button type="button" class="lg-btn-soft" id="selectReadyBtn" hidden>全选可同步</button>
+        <button type="button" class="lg-btn-soft" id="clearSelectBtn" hidden>取消全选</button>
+        <button type="button" class="lg-btn-primary" id="syncSelectedBtn" disabled>同步勾选曲目 (0)</button>
+        <button type="button" class="lg-btn-soft" id="sync">同步整向</button>
+      </div>
+
+      <div id="syncNote" class="muted"></div>
+      <pre id="syncOut" class="lg-pre" hidden></pre>
+      <div id="plans"></div>
+    </section>
+
+    <!-- VIEW 3: 统一喜欢库 -->
+    <section class="glass lg-main-card lg-view" id="v-lib">
+      <div class="lg-card-head">
+        <div>
+          <h2 class="lg-h">统一本地喜欢库</h2>
+          <p class="lg-sub">跨三平台汇总去重档案（state/library.json · 权限 0600），纯本地只读展示。</p>
+        </div>
+        <div class="lg-btn-row">
+          <input type="search" id="libSearch" class="lg-input" placeholder="检索歌名、艺人、专辑或曲目 ID…" aria-label="检索喜欢库曲目">
+          <button type="button" class="lg-btn-soft" id="libRefreshBtn">↻ 刷新</button>
+        </div>
+      </div>
+
+      <div id="libraryInfo" class="muted" style="margin-bottom:12px"></div>
+      <div class="lg-list" id="libList"></div>
+    </section>
+  </div>
+</div>
+
+<!-- QR Login & Soda Selection Glass Modal -->
+<div class="lg-modal-backdrop" id="qrModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+  <div class="glass lg-modal lg-modal-wide" id="qrModalBox">
+    <div class="lg-modal-head">
+      <div>
+        <h3 class="lg-h" id="qrModalTitle">扫码登录</h3>
+        <p class="lg-sub" id="qrModalDesc">请用手机客户端扫描下方二维码授权，凭据仅保存于本机。</p>
+      </div>
+      <button type="button" class="lg-close-btn" id="qrModalClose" aria-label="关闭弹窗">✕</button>
+    </div>
+
+    <div class="lg-btn-row" style="margin-bottom:10px">
+      <button type="button" class="lg-btn-soft" data-login="netease">网易云二维码</button>
+      <button type="button" class="lg-btn-soft" data-login="qq">QQ 音乐二维码</button>
+      <button type="button" class="lg-btn-soft" data-login="soda">汽水二维码</button>
+      <button type="button" class="lg-btn-soft" id="loginDiscard" hidden>作废当前二维码</button>
+    </div>
+
+    <div id="loginMsg" class="muted"></div>
+    <div id="loginState" class="mono muted" style="margin-top:4px"></div>
+
+    <div class="lg-qr-box" id="qrBox" hidden>
+      <img id="qr" class="lg-qr-img" alt="扫码登录二维码">
+    </div>
+    <div id="qrText" class="mono muted" style="word-break:break-all;text-align:center"></div>
+
+    <div class="lg-soda-box" id="sodaBox" hidden>
+      <div class="lg-btn-row" style="justify-content:space-between;margin-bottom:8px">
+        <div>
+          <strong>汽水「我喜欢」来源确认</strong>
+          <div class="muted">系统判据不可用时，绝不凭歌单名自动选中疑似自建歌单。</div>
+        </div>
+        <button type="button" class="lg-btn-soft" id="sodaRefresh">查看判据与本人歌单</button>
+      </div>
+      <div id="sodaInfo" class="muted"></div>
+      <table class="lg-table" id="sodaTable" hidden>
+        <thead><tr><th>歌单 ID</th><th>名称</th><th>曲目数</th><th>判定</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- LLM Config Glass Modal -->
+<div class="lg-modal-backdrop" id="llmModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="llmHeading">
+  <div class="glass lg-modal lg-modal-wide" id="llmModalBox">
+    <div class="lg-modal-head">
+      <div>
+        <h3 class="lg-h" id="llmHeading">大模型选曲配置</h3>
+        <p class="lg-sub">仅在确定性规则无法区分候选时，把曲目信息和候选列表发给生效的 Provider；密钥 0600 落盘。</p>
+      </div>
+      <button type="button" class="lg-close-btn" id="llmModalClose" aria-label="关闭弹窗">✕</button>
+    </div>
+
+    <section id="llmConfig">
+      <form id="llmForm" autocomplete="off">
+        <fieldset id="llmControls" disabled>
+          <div class="lg-form-row">
+            <label class="lg-check-label"><input type="checkbox" id="llmEnabled"> 启用大模型选曲</label>
+            <label class="lg-field-label" style="display:inline-flex;flex-direction:row;align-items:center;gap:6px">
+              生效 Provider <select id="llmActive" class="lg-select"></select>
+            </label>
+          </div>
+          <div class="lg-form-row">
+            <label class="lg-field-label" style="display:inline-flex;flex-direction:row;align-items:center;gap:6px">
+              编辑 Provider <select id="llmEditing" class="lg-select"></select>
+            </label>
+            <button type="button" class="lg-btn-soft" id="llmAdd">新增 Provider</button>
+            <button type="button" class="lg-btn-soft" id="llmDelete">删除所选</button>
+          </div>
+          <div id="llmFields" hidden>
+            <label>快捷预设 <select id="llmPreset" class="lg-select"></select></label>
+            <label>名称 <input id="llmName" class="lg-input" maxlength="100"></label>
+            <label>Base URL <input id="llmBase" class="lg-input" type="url" maxlength="2048" placeholder="https://api.example.com/v1"></label>
+            <label>Model ID <input id="llmModel" class="lg-input" maxlength="200"></label>
+            <label>API Key <input id="llmKey" class="lg-input" type="password" autocomplete="new-password" maxlength="2048" aria-describedby="llmKeyHint"><small id="llmKeyHint"></small></label>
+            <label>请求超时（ms） <input id="llmTimeout" class="lg-input" type="number" min="1" max="120000"></label>
+            <label>重试次数 <input id="llmRetries" class="lg-input" type="number" min="0" max="5"></label>
+          </div>
+          <div class="lg-form-row">
+            <button type="submit" class="lg-btn-primary" id="llmSave">保存配置</button>
+            <button type="button" class="lg-btn-soft" id="llmTest">测试连通性</button>
+            <small>测试所选 Provider，不保存配置。远程服务建议使用 HTTPS。</small>
+          </div>
+        </fieldset>
+      </form>
+      <div id="llmFeedback" class="lg-feedback" role="status" aria-live="polite">读取配置中…</div>
+    </section>
+  </div>
+</div>
+
+<div class="lg-toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
