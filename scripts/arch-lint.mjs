@@ -49,9 +49,11 @@ function inspect(file) {
     if (ts.isAsExpression(node)) assertions.push({ node: node.type, report })
 
     // Check references (including aliased imports and namespace member access), not just direct calls.
+    const parent = node.parent
     if (file !== 'src/core/store.ts' && rawWrites.has(node.text) &&
       (ts.isIdentifier(node) || (ts.isStringLiteralLike(node) &&
-        ((ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node) || node.parent.name === node)))) {
+        ((ts.isElementAccessExpression(parent) && parent.argumentExpression === node) || parent.name === node ||
+          ((ts.isBindingElement(parent) || ts.isImportSpecifier(parent)) && parent.propertyName === node))))) {
       if (isQrPreview(source, node) && (ts.isImportSpecifier(node.parent) || !seenQrWrite)) {
         if (ts.isCallExpression(node.parent)) seenQrWrite = true
       } else {
