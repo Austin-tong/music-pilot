@@ -51,7 +51,9 @@ npm run watch -- --once --dry-run   # 先只读演练一轮
 npm run watch                      # 常驻运行，默认每 300 秒巡检一轮
 ```
 
-`watch` 在已登录平台间按方向同步，只写支持写入的平台；设 `--platforms netease,qq` 可缩小范围，设 `--interval <秒>` 可调整频率。用 `--once` 可交由 cron 或 systemd 调度。单平台过期或暂时不可用不会阻塞健康方向；通过 `npm run doctor` 检查并重新扫码。`npm run cli -- library` 可查看本地汇总的喜欢库。
+`watch` 默认只同步新增喜欢。每个方向按源、目标平台和账号分别建基线：首个健康轮次只把现有喜欢记入本地喜欢库和方向游标，不搜索、不写平台；此后只同步基线之外尚未处理的新增曲目。已确认的同步副本和写入结果未知的疑似副本不会作为新增再转发，避免把用户手动取消的红心加回来；原方向仍可独立补齐或回读确认。换号会建立独立基线。若要同步历史喜欢，显式运行 `npm run watch -- --once --backfill`；先加 `--dry-run` 可预览，且不会改动喜欢库、游标或会话。
+
+`watch` 只写支持写入的平台；`--platforms netease,qq` 可缩小范围，`--interval <秒>` 可调整频率，`--once` 可交由 cron 或 systemd 调度。单平台过期或暂时不可用不会阻塞健康方向；已建基线方向中因临时读取故障或搜索预算未处理的新增会留给后续轮次。已发出但结果未知的写入仍只回读，不会盲目重发。`--json` 每方向报告 `baselineInitialized`（是否已建基线）、`newTrackIds`（待处理源 ID；回填时为触发缺口的源 ID）和 `writtenTargetIds`（本轮确认写入的目标 ID）。登录异常可用 `npm run doctor` 检查；`npm run cli -- library` 可查看汇总的喜欢库。
 
 ## 开发
 

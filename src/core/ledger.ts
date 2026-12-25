@@ -261,6 +261,37 @@ export function crossLedgerConfirmations(
   )
 }
 
+/** 已确认或可能写成的同步副本：只按精确目标平台、账号和 ID 识别。
+ * checking / suppressed 仍是此前确认过的副本；pending 只有已尝试且结果未知时才暂停转发，
+ * 原方向仍可用自己的账本回读结账。未发出或明确拒绝的写入不能用来认领副本。
+ */
+export function syncCopyCandidates(accounts: ReadonlyMap<string, string>): Map<string, Set<string>> {
+  const copies = new Map<string, Set<string>>()
+  const dir = statePath('ledgers')
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return copies
+    throw error
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const ledger = openLedger(name.slice(0, -5))
+    const target = ledger.target
+    if (!target) continue
+    check(typeof target.platform === 'string' && typeof target.accountId === 'string', `账本目标归属损坏：${name}`)
+    if (!target.accountId || accounts.get(target.platform) !== target.accountId) continue
+    const ids = copies.get(target.platform) ?? new Set<string>()
+    for (const entry of Object.values(ledger.entries)) {
+      const mayBeCopy = entry.state === 'pending' ? outcomeOf(entry) === 'unknown' : entry.attempts > 0
+      if (mayBeCopy) ids.add(entry.targetRef.id)
+    }
+    copies.set(target.platform, ids)
+  }
+  return copies
+}
+
 export function countByState(ledger: Ledger): Record<EntryState, number> {
   const counts: Record<EntryState, number> = { pending: 0, confirmed: 0, checking: 0, suppressed: 0 }
   for (const entry of Object.values(ledger.entries)) counts[entry.state] += 1
