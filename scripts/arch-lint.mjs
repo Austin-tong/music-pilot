@@ -76,7 +76,68 @@ function inspect(file) {
   visit(source)
 }
 
+function isDocOrSrcTarget(text) {
+  const normalized = path.normalize(text.replaceAll('\\', '/'))
+  return /(?:^|\/)README\.md$/i.test(normalized) || /^(?:\.\.\/)*src(?:\/|$)|\/src(?:\/|$)/.test(normalized)
+}
+
+function isPathJoinOrResolveCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const expr = node.expression
+  const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text : ''
+  return name === 'join' || name === 'resolve'
+}
+
+function hasDocOrSrcPathLiteral(node) {
+  let found = false
+  function walk(cur) {
+    if (found) return
+    if (ts.isStringLiteralLike(cur) && isDocOrSrcTarget(cur.text)) {
+      found = true
+      return
+    }
+    if (isPathJoinOrResolveCall(cur)) {
+      const parts = cur.arguments.filter((arg) => ts.isStringLiteralLike(arg)).map((arg) => arg.text)
+      if (parts.length > 0 && isDocOrSrcTarget(parts.join('/'))) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(cur, walk)
+  }
+  walk(node)
+  return found
+}
+
+function isFileReadCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const expr = node.expression
+  const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text : ''
+  return name === 'readFileSync' || name === 'readFile'
+}
+
+function inspectTest(file) {
+  const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  const report = (node, rule, message) => {
+    const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source))
+    violations.push(`${file}:${line + 1}:${character + 1} [${rule}] ${message}`)
+  }
+
+  function visit(node) {
+    if (ts.isStringLiteralLike(node) && /(?:^|\/)README\.md$/i.test(node.text)) {
+      report(node, 'no-doc-grep-test', '测试只能验证真实运行时行为，禁止 grep README 或源码注释。')
+    }
+    if (isFileReadCall(node) && node.arguments[0] && hasDocOrSrcPathLiteral(node.arguments[0])) {
+      report(node, 'no-doc-grep-test', '测试只能验证真实运行时行为，禁止 grep README 或源码注释。')
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+}
+
 for (const file of sourceFiles('src')) inspect(file)
+for (const file of sourceFiles('tests')) inspectTest(file)
 if (assertions.length > MAX_AS_ASSERTIONS) {
   // The cap is global; list all sites so the offending change can be found from the diff.
   for (const { node, report } of assertions) {
