@@ -23,15 +23,21 @@ export function saveJson(file: string, value: unknown, mode = 0o600): void {
   const temp = `${file}.tmp`
   const handle = openSync(temp, 'w', mode)
   try {
-    writeFileSync(handle, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
-    fsyncSync(handle)
-  } finally {
-    closeSync(handle)
+    try {
+      writeFileSync(handle, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+      fsyncSync(handle)
+    } finally {
+      closeSync(handle)
+    }
+    // 临时文件若已存在（上次崩溃残留，或被别处以更宽的权限预建），openSync 的 mode 不会生效，
+    // rename 会原样继承旧权限；显式 chmod 保证最终文件严格是 mode（状态文件一律 0600）。
+    chmodSync(temp, mode)
+    renameSync(temp, file)
+  } catch (error) {
+    // 不留下可能含凭据的临时文件，清理失败也应保留原错误。
+    try { unlinkSync(temp) } catch { /* best effort */ }
+    throw error
   }
-  // 临时文件若已存在（上次崩溃残留，或被别处以更宽的权限预建），openSync 的 mode 不会生效，
-  // rename 会原样继承旧权限；显式 chmod 保证最终文件严格是 mode（状态文件一律 0600）。
-  chmodSync(temp, mode)
-  renameSync(temp, file)
 }
 
 export function loadJson<T>(file: string): T | null {

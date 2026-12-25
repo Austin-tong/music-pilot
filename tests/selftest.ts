@@ -24,8 +24,9 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -2634,7 +2635,29 @@ const llmConsoleConfig: Scenario = {
         const disk = JSON.parse(readFileSync(file, 'utf8'))
         ctx.eq(disk.providers[0].apiKey, key, '留空或回传掩码保留已存密钥')
       }
-      ctx.check(!readdirSync(ctx.dir).some((name) => /^llm\.json\..+\.tmp$/.test(name)), '成功写入不留下临时文件')
+      ctx.check(!existsSync(`${file}.tmp`), '成功写入不留下临时文件')
+
+      // 只在隔离的进程内状态目录注入故障，不影响上面的控制台子进程。
+      const { saveLlmConfig } = await import('../src/core/llm-config.ts')
+      const isolatedFile = join(IN_PROCESS_STATE, 'llm.json')
+      const isolatedTemp = `${isolatedFile}.tmp`
+      const originalRename = fs.renameSync
+      let reachedRename = false
+      fs.renameSync = (from, to) => {
+        if (from !== isolatedTemp || to !== isolatedFile) return originalRename(from, to)
+        reachedRename = existsSync(isolatedTemp)
+        throw new Error('selftest: injected LLM rename failure')
+      }
+      syncBuiltinESMExports()
+      try {
+        const error = await saveLlmConfig(input).catch((failure: unknown) => failure)
+        ctx.check(reachedRename, '模拟 rename 失败前已创建临时配置文件')
+        ctx.check(error instanceof Error && error.message === '无法保存本地大模型配置，请检查状态目录权限', 'rename 失败按保存失败反馈')
+        ctx.check(!existsSync(isolatedTemp) && !existsSync(isolatedFile), 'rename 失败不留下临时配置，也不发布最终配置')
+      } finally {
+        fs.renameSync = originalRename
+        syncBuiltinESMExports()
+      }
 
       llm.setHandler(() => ({ content: key })) // 恶意或误配的模型可能直接回显密钥。
       const beforeProbe = readFileSync(file, 'utf8')

@@ -205,6 +205,7 @@ async function cmdLogin(positional: string[], flags: Record<string, string | boo
   if (handle.image) {
     const file = statePath('qr', `${platform}.png`)
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    // arch-lint: qr-preview — 一次性二维码 PNG，不是持久 JSON 状态。
     writeFileSync(file, Buffer.from(handle.image.slice('data:image/png;base64,'.length), 'base64'), { mode: 0o600 })
     process.stdout.write(`二维码图片已保存：${file}\n`)
   }
