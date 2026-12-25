@@ -3420,7 +3420,7 @@ const watchAutoSync: Scenario = {
 
     // 第一轮：三个平台都是首次入库，全部算新增喜欢 → 六个方向都要增量同步。
     ctx.resetStats()
-    const first = await ctx.cli(['watch', '--once', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
     const round = first.json?.rounds?.[0]
     ctx.check(round !== undefined && round !== null, '必须返回一轮巡检结果')
@@ -3453,7 +3453,7 @@ const watchAutoSync: Scenario = {
 
     // 第二轮：没有任何新增喜欢 → 不得写入，也不得发出任何写入请求。
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(ctx.now().writes, 0, '无新增喜欢时不得写入')
     ctx.eq(ctx.now().writeAttempts, 0, '无新增喜欢时不得发出任何写入请求')
@@ -3468,7 +3468,7 @@ const watchAutoSync: Scenario = {
     ctx.resetStats()
     for (const platform of PLATFORM_LIST) setCatalog(emu, platform, ['A', 'B', 'C', 'D', 'P1'])
     emu.state.soda.favorites = [...emu.state.soda.favorites, emuTrack('soda', 'P1')]
-    const third = await ctx.cli(['watch', '--once', '--json'])
+    const third = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(third.code, 0, `第三轮巡检应成功（stderr：${third.stderr.trim()}）`)
     const thirdRound = third.json?.rounds?.[0]
     ctx.eq(thirdRound?.platforms?.find((item: Json) => item.platform === 'soda')?.newLikes, 1, '汽水应识别出 1 首新增')
@@ -3576,7 +3576,7 @@ const neteaseKeepalive: Scenario = {
     const sessionFile = (platform: PlatformName): string => join(ctx.dir, 'sessions', `${platform}.json`)
     const readSession = (platform: PlatformName): Json => JSON.parse(readFileSync(sessionFile(platform), 'utf8')) as Json
 
-    const first = await ctx.cli(['watch', '--once', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 1, '首轮必须调用一次网易云 /login/refresh')
     ctx.check(emu.stats.paths.includes('GET /login/refresh'), '必须真的请求了 /login/refresh')
@@ -3602,7 +3602,7 @@ const neteaseKeepalive: Scenario = {
     }
 
     // 第二轮：未到保活间隔 → 不得重复刷新（默认 6 小时）。
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 1, '未到保活间隔不得重复刷新')
     ctx.eq(
@@ -3612,7 +3612,7 @@ const neteaseKeepalive: Scenario = {
     )
 
     // 间隔设为 0：立即再次刷新，Cookie 再次更新。
-    const third = await ctx.cli(['watch', '--once', '--json'], { MUSICPILOT_KEEPALIVE_INTERVAL_MS: '0' })
+    const third = await ctx.cli(['watch', '--once', '--backfill', '--json'], { MUSICPILOT_KEEPALIVE_INTERVAL_MS: '0' })
     ctx.eq(third.code, 0, `第三轮巡检应成功（stderr：${third.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 2, '间隔为 0 时必须再次刷新')
     ctx.check(String(readSession('netease').cookie).includes('emu-refresh-2'), '再次刷新后 Cookie 必须更新为新值')
@@ -3637,7 +3637,7 @@ const platformAuthIsolation: Scenario = {
     emu.faults.unauthorizedPaths = ['/login/refresh', '/user/account', '/likelist', '/song/detail', '/cloudsearch', '/like']
 
     ctx.resetStats()
-    const run = await ctx.cli(['watch', '--once', '--json'])
+    const run = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(run.code, 0, `单平台失效不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
     const round = run.json?.rounds?.[0]
     ctx.check(round !== undefined && round !== null, '必须返回一轮巡检结果')
@@ -3709,7 +3709,7 @@ const watchOutageRecovery: Scenario = {
     emu.faults.unavailablePaths = ['/likelist', '/song/detail', '/cloudsearch', '/like']
 
     ctx.resetStats()
-    const first = await ctx.cli(['watch', '--once', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(first.code, 0, `首轮巡检不得整体失败（stderr：${first.stderr.trim()}）`)
     const firstRound = first.json?.rounds?.[0]
     ctx.check(firstRound !== undefined && firstRound !== null, '必须返回一轮巡检结果')
@@ -3737,7 +3737,7 @@ const watchOutageRecovery: Scenario = {
     // 第二轮：网易云恢复。汽水本轮并无新增喜欢，旧实现会因为「源端已见」而永久漏同步。
     emu.faults.unavailablePaths = []
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
     const secondRound = second.json?.rounds?.[0]
     ctx.eq(
@@ -3759,7 +3759,7 @@ const watchOutageRecovery: Scenario = {
 
     // 第三轮：全部覆盖后零写入、零写入请求。
     ctx.resetStats()
-    const third = await ctx.cli(['watch', '--once', '--json'])
+    const third = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(third.code, 0, `第三轮巡检应成功（stderr：${third.stderr.trim()}）`)
     ctx.eq(ctx.now().writes, 0, '补齐后不得再写')
     ctx.eq(ctx.now().writeAttempts, 0, '补齐后不得再发写入请求')
@@ -3787,7 +3787,7 @@ const watchDryRunNoPollution: Scenario = {
     const cursorFile = join(ctx.dir, 'watch-cursors.json')
 
     ctx.resetStats()
-    const dry = await ctx.cli(['watch', '--once', '--dry-run', '--json'])
+    const dry = await ctx.cli(['watch', '--once', '--backfill', '--dry-run', '--json'])
     ctx.eq(dry.code, 0, `预览轮不得失败（stderr：${dry.stderr.trim()}）`)
     const round = dry.json?.rounds?.[0]
     ctx.eq(round?.dryRun, true, '必须标记为预览轮')
@@ -3803,7 +3803,7 @@ const watchDryRunNoPollution: Scenario = {
 
     // 正式执行：必须真的写入（旧实现会因为预览已记「已见」而两端零写入）。
     ctx.resetStats()
-    const real = await ctx.cli(['watch', '--once', '--json'])
+    const real = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(real.code, 0, `正式轮应成功（stderr：${real.stderr.trim()}）`)
     const realRound = real.json?.rounds?.[0]
     ctx.eq(realRound?.dryRun, false, '正式轮不得标记为预览')
@@ -3817,7 +3817,7 @@ const watchDryRunNoPollution: Scenario = {
     // 第二次预览：不得写入，也不得改写已落盘的库。
     const before = readFileSync(libraryFile, 'utf8')
     ctx.resetStats()
-    const dryAgain = await ctx.cli(['watch', '--once', '--dry-run', '--json'])
+    const dryAgain = await ctx.cli(['watch', '--once', '--backfill', '--dry-run', '--json'])
     ctx.eq(dryAgain.code, 0, `第二次预览不得失败（stderr：${dryAgain.stderr.trim()}）`)
     ctx.eq(ctx.now().writes, 0, '第二次预览不得写入')
     ctx.eq(ctx.now().writeAttempts, 0, '第二次预览不得发出写入请求')
@@ -3843,7 +3843,7 @@ const watchSearchAuthIsolation: Scenario = {
     emu.faults.unauthorizedPaths = ['/cloudsearch']
 
     ctx.resetStats()
-    const run = await ctx.cli(['watch', '--once', '--json'])
+    const run = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(run.code, 0, `单接口 401 不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
     const round = run.json?.rounds?.[0]
     ctx.check(round !== undefined && round !== null, '必须返回一轮巡检结果')
@@ -3886,7 +3886,7 @@ const watchWriteAuthIsolation: Scenario = {
     emu.faults.unauthorizedPaths = ['/like']
 
     ctx.resetStats()
-    const run = await ctx.cli(['watch', '--once', '--json'])
+    const run = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(run.code, 0, `单接口 401 不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
     const round = run.json?.rounds?.[0]
     ctx.check(round !== undefined && round !== null, '必须返回一轮巡检结果')
@@ -3929,7 +3929,7 @@ const keepaliveAccountMismatch: Scenario = {
     const before = readSessionFile(ctx.dir, 'netease')
 
     ctx.resetStats()
-    const run = await ctx.cli(['watch', '--once', '--json'])
+    const run = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(run.code, 0, `账号不匹配不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 1, '必须真的尝试过一次刷新')
     const after = readSessionFile(ctx.dir, 'netease')
@@ -4094,7 +4094,7 @@ const keepaliveConcurrentLoginCas: Scenario = {
     }
     try {
       ctx.resetStats()
-      const run = await ctx.cli(['watch', '--once', '--json'])
+      const run = await ctx.cli(['watch', '--once', '--backfill', '--json'])
       ctx.eq(run.code, 0, `并发新登录不得让整轮巡检失败退出（stderr：${run.stderr.trim()}）`)
       ctx.check(fired, '必须真的在验号期间注入了并发新登录')
       ctx.eq(emu.stats.refreshes, 1, '必须真的尝试过一次刷新')
@@ -4143,7 +4143,7 @@ const watchDryRunReadOnly: Scenario = {
     const before = files.map((file) => readFileSync(file, 'utf8'))
 
     ctx.resetStats()
-    const dry = await ctx.cli(['watch', '--once', '--dry-run', '--json'])
+    const dry = await ctx.cli(['watch', '--once', '--backfill', '--dry-run', '--json'])
     ctx.eq(dry.code, 0, `预览轮不得失败（stderr：${dry.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 0, '预览不得调用网易云 /login/refresh')
     ctx.check(!hasPath(ctx.now().paths, '/login/refresh'), '预览不得请求刷新端点')
@@ -4163,7 +4163,7 @@ const watchDryRunReadOnly: Scenario = {
 
     // 正式执行：才允许刷新会话并落盘过期标记。
     ctx.resetStats()
-    const real = await ctx.cli(['watch', '--once', '--json'])
+    const real = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(real.code, 0, `正式轮应成功（stderr：${real.stderr.trim()}）`)
     ctx.eq(emu.stats.refreshes, 1, '正式执行才允许刷新会话')
     ctx.eq(readSessionFile(ctx.dir, 'netease').expired, true, '正式执行必须落盘过期标记')
@@ -4192,7 +4192,7 @@ const watchTargetAccountSwitch: Scenario = {
     const libraryFile = join(ctx.dir, 'library.json')
     const neteaseA = idFor('netease', 'A')
 
-    const first = await ctx.cli(['watch', '--once', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
     ctx.eq(directionOf(first.json?.rounds?.[0], 'soda', 'netease')?.status, 'synced', '首轮必须同步到账号 2001')
     ctx.check(emu.state.netease.favorites.some((track) => track.id === neteaseA), '首轮必须写入网易云')
@@ -4204,7 +4204,7 @@ const watchTargetAccountSwitch: Scenario = {
     setFavs(emu, 'netease', [])
     ctx.session('netease', '9299')
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `换号后巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(
       directionOf(second.json?.rounds?.[0], 'soda', 'netease')?.status,
@@ -4241,7 +4241,7 @@ const watchRejectedNoPendingBlock: Scenario = {
     emu.faults.unauthorizedPaths = ['/like']
 
     ctx.resetStats()
-    const first = await ctx.cli(['watch', '--once', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(first.code, 0, `单接口 401 不得让整轮巡检失败退出（stderr：${first.stderr.trim()}）`)
     ctx.eq(ctx.now().writes, 0, '被拒的写入不得生效')
     ctx.eq(directionOf(first.json?.rounds?.[0], 'soda', 'netease')?.status, 'auth-expired', '必须判为鉴权失效')
@@ -4259,7 +4259,7 @@ const watchRejectedNoPendingBlock: Scenario = {
     emu.faults.unauthorizedPaths = []
     ctx.session('netease', '2001')
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `重登后巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(
       directionOf(second.json?.rounds?.[0], 'soda', 'netease')?.status,
@@ -4389,7 +4389,7 @@ const authPlatformAttribution: Scenario = {
     setCatalog(emu, 'netease', ['C'])
     emu.faults.accountUnauthorizedAfterWrite = true
     ctx.resetStats()
-    const watch = await ctx.cli(['watch', '--once', '--json'])
+    const watch = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     emu.faults.accountUnauthorizedAfterWrite = false
     ctx.eq(watch.code, 0, `写后验号 401 不得让整轮巡检失败退出（stderr：${watch.stderr.trim()}）`)
     ctx.eq(directionOf(watch.json?.rounds?.[0], 'soda', 'netease')?.status, 'auth-expired', '必须判为鉴权失效')
@@ -4438,7 +4438,7 @@ const crossSourceUnknownNoResend: Scenario = {
     }
     try {
       ctx.resetStats()
-      const first = await ctx.cli(['watch', '--once', '--json'])
+      const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
       ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
       const round = first.json?.rounds?.[0]
       ctx.eq(ctx.now().writeAttempts, 1, `整轮只能发出 1 次写入请求（实际 ${ctx.now().writeAttempts}）`)
@@ -4485,7 +4485,7 @@ const crossSourceUnknownNoResend: Scenario = {
     }
     // 第二轮：故障已清除、列表也已刷新，仍然不得再发任何写入（既不跨来源重发，也不重复添加）。
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(ctx.now().writeAttempts, 0, `第二轮不得再发任何写入请求（实际 ${ctx.now().writeAttempts}）`)
     ctx.eq(ctx.now().writes, 0, '第二轮零写入')
@@ -4787,7 +4787,7 @@ const watchCursorConcurrentMerge: Scenario = {
   name: 'watch-cursor-concurrent-merge',
   title: '两路并发更新不同方向的游标：锁内重读合并 + 0600 原子写，state/watch-cursors.json 零丢失',
   async run(ctx) {
-    const { advanceCursor, cursorFile, cursorKey, openCursors, saveCursors } = await import('../src/watch/watch-cursor.ts')
+    const { advanceCursor, cursorFile, cursorKey, initializeBaseline, openCursors, saveCursors } = await import('../src/watch/watch-cursor.ts')
     rmSync(cursorFile(), { force: true })
 
     // 两路各自拿着「只有自己方向」的内存游标并发落盘：整本覆写的旧实现里，后写者会抹掉先写者的方向。
@@ -4796,9 +4796,9 @@ const watchCursorConcurrentMerge: Scenario = {
     const sodaA = idFor('soda', 'A')
     const qqA = idFor('qq', 'A')
     const first = openCursors()
-    advanceCursor(first, sodaToNetease, [sodaA])
+    advanceCursor(first, sodaToNetease, [sodaA], true)
     const second = openCursors()
-    advanceCursor(second, qqToNetease, [qqA])
+    advanceCursor(second, qqToNetease, [qqA], true)
     await Promise.all([saveCursors(first), saveCursors(second)])
 
     const merged = openCursors()
@@ -4808,11 +4808,27 @@ const watchCursorConcurrentMerge: Scenario = {
 
     // 同一方向再次落盘：并集去重，不回退已有游标，也不碰另一方向。
     const again = openCursors()
-    advanceCursor(again, sodaToNetease, [sodaA, idFor('soda', 'B')])
+    advanceCursor(again, sodaToNetease, [sodaA, idFor('soda', 'B')], true)
     await saveCursors(again)
     const final = openCursors()
     ctx.eq((final.cursors[sodaToNetease] ?? []).length, 2, '同方向重复游标必须去重')
     ctx.check((final.cursors[qqToNetease] ?? []).includes(qqA), '另一方向游标不得被覆盖')
+
+    const established = await Promise.all([
+      initializeBaseline(sodaToNetease, [], Date.now()),
+      initializeBaseline(sodaToNetease, [sodaA], Date.now()),
+      initializeBaseline(qqToNetease, [], Date.now()),
+    ])
+    ctx.eq(established.filter(Boolean).length, 2, '同方向并发只接受最先建立的空基线，其他方向独立')
+    ctx.eq(openCursors().baselines?.[sodaToNetease]?.length, 0, '不得将后到快照的新曲并入基线')
+    const incrementalA = { version: 1 as const, updatedAt: 0, cursors: {} }
+    const incrementalB = { version: 1 as const, updatedAt: 0, cursors: {} }
+    advanceCursor(incrementalA, sodaToNetease, [sodaA], false)
+    advanceCursor(incrementalB, qqToNetease, [qqA], false)
+    await Promise.all([saveCursors(incrementalA), saveCursors(incrementalB)])
+    const baselines = openCursors().baselines
+    ctx.eq(baselines?.[sodaToNetease]?.[0], sodaA, '增量游标合并保留汽水方向')
+    ctx.eq(baselines?.[qqToNetease]?.[0], qqA, '增量游标合并保留 QQ 方向')
 
     rmSync(cursorFile(), { force: true })
     ctx.note('游标落盘改为锁内重读合并 + 0600 原子写：两路并发更新不同方向零丢失')
@@ -4894,7 +4910,7 @@ const neteaseLikelistStaleCrosscheck: Scenario = {
       ctx.eq(ctx.entry(sodaA)?.state, 'confirmed', '写后回读必须借歌单交叉确认直接转 confirmed')
       // 第二轮：/likelist 仍然滞后，账本已是 confirmed，不得被回读判成 checking 或 suppressed。
       ctx.resetStats()
-      const second = await ctx.cli(['watch', '--once', '--json'])
+      const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
       ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
       ctx.eq(ctx.now().writeAttempts, 0, `不得重复发写入请求（实际 ${ctx.now().writeAttempts}）`)
       ctx.eq(ctx.now().writes, 0, '第二轮零写入')
@@ -5160,7 +5176,7 @@ const watchAccountSwitchNoCursorDrift: Scenario = {
     }
     try {
       ctx.resetStats()
-      const first = await ctx.cli(['watch', '--once', '--json'])
+      const first = await ctx.cli(['watch', '--once', '--backfill', '--json'])
       ctx.eq(first.code, 0, `阶段一巡检应成功（stderr：${first.stderr.trim()}）`)
       const round = first.json?.rounds?.[0]
       assertNoDrift(round, '写前换号')
@@ -5193,7 +5209,7 @@ const watchAccountSwitchNoCursorDrift: Scenario = {
     }
     try {
       ctx.resetStats()
-      const second = await ctx.cli(['watch', '--once', '--json'])
+      const second = await ctx.cli(['watch', '--once', '--backfill', '--json'])
       ctx.eq(second.code, 0, `阶段二巡检应成功（stderr：${second.stderr.trim()}）`)
       const round = second.json?.rounds?.[0]
       assertNoDrift(round, '建计划前换号')
@@ -5206,7 +5222,7 @@ const watchAccountSwitchNoCursorDrift: Scenario = {
     }
     // 阶段三：切回旧账号 A，必须真的补齐（证明前两轮没有把游标推进）。
     ctx.resetStats()
-    const third = await ctx.cli(['watch', '--once', '--json'])
+    const third = await ctx.cli(['watch', '--once', '--backfill', '--json'])
     ctx.eq(third.code, 0, `阶段三巡检应成功（stderr：${third.stderr.trim()}）`)
     const round = third.json?.rounds?.[0]
     ctx.eq(directionOf(round, 'soda', 'netease')?.status, 'synced', '切回旧账号后必须补齐')
@@ -5244,7 +5260,7 @@ const watchSearchLimitCursor: Scenario = {
       return (parsed.cursors ?? {}) as Record<string, string[]>
     }
     ctx.resetStats()
-    const first = await ctx.cli(['watch', '--once', '--search-limit', '1', '--json'])
+    const first = await ctx.cli(['watch', '--once', '--backfill', '--search-limit', '1', '--json'])
     ctx.eq(first.code, 0, `首轮巡检应成功（stderr：${first.stderr.trim()}）`)
     const round = first.json?.rounds?.[0]
     ctx.eq(ctx.now().writes, 1, `首轮只允许写入 1 首（实际 ${ctx.now().writes}）`)
@@ -5261,7 +5277,7 @@ const watchSearchLimitCursor: Scenario = {
     )
     // 第二轮：调大上限，必须真的搜索并补齐剩下那首。
     ctx.resetStats()
-    const second = await ctx.cli(['watch', '--once', '--search-limit', '2', '--json'])
+    const second = await ctx.cli(['watch', '--once', '--backfill', '--search-limit', '2', '--json'])
     ctx.eq(second.code, 0, `第二轮巡检应成功（stderr：${second.stderr.trim()}）`)
     ctx.eq(ctx.now().writes, 1, `第二轮必须补齐剩余 1 首（实际 ${ctx.now().writes}）`)
     ctx.eq(emu.state.netease.favorites.length, 2, '网易云必须两首都有')
@@ -5270,7 +5286,7 @@ const watchSearchLimitCursor: Scenario = {
     ctx.check(settled2.includes(sodaA) && settled2.includes(sodaB), `两首都必须记入游标（实际 ${JSON.stringify(settled2)}）`)
     // 第三轮：无变化，零写入零请求。
     ctx.resetStats()
-    const third = await ctx.cli(['watch', '--once', '--search-limit', '2', '--json'])
+    const third = await ctx.cli(['watch', '--once', '--backfill', '--search-limit', '2', '--json'])
     ctx.eq(third.code, 0, `第三轮巡检应成功（stderr：${third.stderr.trim()}）`)
     ctx.eq(ctx.now().writeAttempts, 0, `第三轮不得发出任何写入请求（实际 ${ctx.now().writeAttempts}）`)
     ctx.eq(ctx.now().writes, 0, '第三轮零写入')
@@ -5279,7 +5295,179 @@ const watchSearchLimitCursor: Scenario = {
     ctx.note('--search-limit 1 只写 1 首且游标只记这 1 首；调大到 2 后补齐剩余 1 首；第三轮零写入')
   },
 }
+const watchIncrementalBaseline: Scenario = {
+  name: 'watch-incremental-baseline',
+  title: '默认先建基线，严格只读预览，之后只处理新增；换目标账号重新建基线，显式回填仍可补历史',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'soda', ['A', 'B'])
+    setCatalog(emu, 'netease', ['A', 'B'])
+    const run = (extra: string[] = []) => ctx.cli(['watch', '--once', '--json', '--platforms', 'soda,netease', ...extra])
+    const state = (file: string) => join(ctx.dir, `${file}.json`)
+    const snapshotSessions = () => JSON.stringify([readSessionFile(ctx.dir, 'soda'), readSessionFile(ctx.dir, 'netease')])
+    const before = snapshotSessions()
+    const preview = await run(['--dry-run'])
+    ctx.eq(preview.code, 0, preview.stderr)
+    const planned = directionOf(preview.json?.rounds?.[0], 'soda', 'netease')
+    ctx.eq(planned?.status, 'planned', '预览报告将建基线')
+    ctx.eq(planned?.baselineInitialized, false, '预览并未建立基线')
+    ctx.check(String(planned?.message).includes('将建立基线（历史 1 首），零写入'), '只读预览必须明确提示')
+    ctx.eq(snapshotSessions(), before, '预览不改会话')
+    ctx.check(!existsSync(state('library')) && !existsSync(state('watch-cursors')), '预览不落库、不写游标')
+    ctx.eq(ctx.now().writeAttempts, 0, '预览零写入')
+    ctx.check(!hasPath(ctx.now().paths, '/cloudsearch'), '预览基线零搜索')
+
+    ctx.resetStats()
+    const baseline = await run()
+    ctx.eq(baseline.code, 0, baseline.stderr)
+    for (const item of (baseline.json?.rounds?.[0]?.directions ?? []) as Json[]) {
+      ctx.eq(item.baselineInitialized, true, '空源方向也要建基线')
+      ctx.eq(item.newTrackIds?.length, 0, '首轮没有新增 ID')
+      ctx.eq(item.writtenTargetIds?.length, 0, '首轮没有写入 ID')
+    }
+    const cursors = JSON.parse(readFileSync(state('watch-cursors'), 'utf8')) as Json
+    ctx.eq(cursors.baselines?.['soda:1001->netease:2001']?.[0], idFor('soda', 'A'), '基线必须落盘历史 ID')
+    ctx.eq(cursors.baselines?.['netease:2001->soda:1001']?.length, 0, '空基线键必须落盘')
+    ctx.eq(baseline.json?.rounds?.[0]?.library?.tracks, 1, '历史喜欢仍进入统一喜欢库')
+    ctx.eq(ctx.now().writeAttempts, 0, '首轮零写入')
+    ctx.check(!hasPath(ctx.now().paths, '/cloudsearch'), '首轮零搜索')
+    ctx.check(!existsSync(join(ctx.dir, 'ledgers')), '首轮不启动同步引擎')
+
+    setFavs(emu, 'soda', ['A', 'B'])
+    ctx.resetStats()
+    const next = await run()
+    ctx.eq(next.code, 0, next.stderr)
+    const synced = directionOf(next.json?.rounds?.[0], 'soda', 'netease')
+    ctx.eq(JSON.stringify(synced?.newTrackIds), JSON.stringify([idFor('soda', 'B')]), '只有 B 是新增')
+    ctx.eq(JSON.stringify(synced?.writtenTargetIds), JSON.stringify([idFor('netease', 'B')]), '只确认写入目标 B')
+    ctx.eq(ctx.now().paths.filter((path) => hasPath([path], '/cloudsearch')).length, 1, '只搜索新增 B，不搜索历史 A')
+    ctx.eq(ctx.now().writeAttempts, 1, '只发出一次写入')
+    ctx.eq(emu.state.netease.favorites.map((track) => track.id).join(','), idFor('netease', 'B'), '目标不包含历史 A')
+
+    seedAccounts(emu, { netease: '9299' })
+    ctx.session('netease', '9299')
+    setFavs(emu, 'netease', [])
+    ctx.resetStats()
+    const switched = await run()
+    ctx.eq(switched.code, 0, switched.stderr)
+    ctx.check(String(directionOf(switched.json?.rounds?.[0], 'soda', 'netease')?.message).includes('已建立基线（历史 2 首）'), '新目标账号独立建基线')
+    ctx.eq(ctx.now().writeAttempts, 0, '换号首轮零写入')
+    ctx.check(!hasPath(ctx.now().paths, '/cloudsearch'), '换号首轮零搜索')
+    const backfill = await run(['--backfill'])
+    ctx.eq(backfill.code, 0, backfill.stderr)
+    ctx.eq(directionOf(backfill.json?.rounds?.[0], 'soda', 'netease')?.writtenTargetIds?.length, 2, '已有基线也不能阻止显式回填历史')
+    assertNoDestructive(ctx, '默认增量与回填')
+  },
+}
+
+const watchIncrementalOutage: Scenario = {
+  name: 'watch-incremental-outage',
+  title: '默认模式首次 503 不建基线；已有基线后遇搜索 503，恢复只重试新增曲目',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.sessions()
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setFavs(emu, 'qq', [])
+    setCatalog(emu, 'netease', ['A', 'B', 'C'])
+    const run = (extra: string[] = []) => ctx.cli(['watch', '--once', '--json', ...extra])
+    emu.faults.unavailablePaths = ['/likelist']
+    const first = await run()
+    ctx.eq(first.code, 0, first.stderr)
+    const round = first.json?.rounds?.[0]
+    ctx.eq(directionOf(round, 'soda', 'netease')?.baselineInitialized, false, '目标读失败不建基线')
+    ctx.eq(directionOf(round, 'soda', 'qq')?.baselineInitialized, true, '健康方向照常建基线')
+    ctx.eq(ctx.now().writeAttempts, 0, '首轮零写入')
+
+    emu.faults.unavailablePaths = []
+    const platforms = ['--platforms', 'soda,netease']
+    const recovered = await run(platforms)
+    ctx.eq(recovered.code, 0, recovered.stderr)
+    ctx.eq(directionOf(recovered.json?.rounds?.[0], 'soda', 'netease')?.baselineInitialized, true, '目标恢复后只建基线')
+    ctx.eq(ctx.now().writeAttempts, 0, '恢复建基线仍零写入')
+
+    setFavs(emu, 'soda', ['A', 'B'])
+    emu.faults.unavailablePaths = ['/cloudsearch']
+    ctx.resetStats()
+    const failed = await run(platforms)
+    ctx.eq(failed.code, 0, failed.stderr)
+    const failedDirection = directionOf(failed.json?.rounds?.[0], 'soda', 'netease')
+    ctx.eq(failedDirection?.status, 'failed', '搜索 503 只中止该方向')
+    ctx.eq(JSON.stringify(failedDirection?.newTrackIds), JSON.stringify([idFor('soda', 'B')]), '只尝试新增 B')
+    ctx.eq(ctx.now().writeAttempts, 0, '搜索 503 不发写入请求')
+
+    emu.faults.unavailablePaths = []
+    ctx.resetStats()
+    const retried = await run(platforms)
+    ctx.eq(retried.code, 0, retried.stderr)
+    ctx.eq(directionOf(retried.json?.rounds?.[0], 'soda', 'netease')?.writtenTargetIds?.join(','), idFor('netease', 'B'), '恢复准确补写新增 B')
+    ctx.eq(ctx.now().paths.filter((path) => hasPath([path], '/cloudsearch')).length, 1, '恢复只搜索新增，不触碰 A')
+    ctx.eq(ctx.now().writeAttempts, 1, '恢复只发一次写入')
+
+    // 写接口返回 503 不等于明确未落库：下一轮只能回读，不能盲重发。
+    setFavs(emu, 'soda', ['A', 'B', 'C'])
+    emu.faults.unavailablePaths = ['/like']
+    const unknown = await run(platforms)
+    ctx.eq(unknown.code, 0, unknown.stderr)
+    ctx.eq(directionOf(unknown.json?.rounds?.[0], 'soda', 'netease')?.status, 'failed', '写后 503 中止方向')
+    emu.faults.unavailablePaths = []
+    ctx.resetStats()
+    const readback = await run(platforms)
+    ctx.eq(readback.code, 0, readback.stderr)
+    ctx.eq(directionOf(readback.json?.rounds?.[0], 'soda', 'netease')?.newTrackIds?.join(','), idFor('soda', 'C'), '待确认 C 留给后续回读')
+    ctx.eq(ctx.now().writeAttempts, 0, '写后 503 恢复也不能重发')
+    const cursors = JSON.parse(readFileSync(join(ctx.dir, 'watch-cursors.json'), 'utf8')) as Json
+    ctx.check(!cursors.baselines?.['soda:1001->netease:2001']?.includes(idFor('soda', 'C')), '回读查无不能推进写后待确认 ID')
+  },
+}
+
+const watchIncrementalBudget: Scenario = {
+  name: 'watch-incremental-budget',
+  title: '默认模式搜索预算 1，截断的新增曲目下轮继续处理，历史永不回填',
+  async run(ctx) {
+    const { emu } = ctx
+    seedAccounts(emu)
+    ctx.session('soda', '1001')
+    ctx.session('netease', '2001')
+    setFavs(emu, 'soda', ['A'])
+    setFavs(emu, 'netease', [])
+    setCatalog(emu, 'netease', ['A', 'B', 'C'])
+    const run = () => ctx.cli(['watch', '--once', '--search-limit', '1', '--json'])
+    const baseline = await run()
+    ctx.eq(baseline.code, 0, baseline.stderr)
+    setFavs(emu, 'soda', ['A', 'B', 'C'])
+    ctx.resetStats()
+    const first = await run()
+    ctx.eq(first.code, 0, first.stderr)
+    const partial = directionOf(first.json?.rounds?.[0], 'soda', 'netease')
+    ctx.eq(partial?.newTrackIds?.length, 2, '本轮有两首新增')
+    ctx.check(!partial?.newTrackIds?.includes(idFor('soda', 'A')), '历史 A 不得进入候选')
+    ctx.eq(partial?.writtenTargetIds?.length, 1, '预算只允许写一首')
+    ctx.eq(ctx.now().writeAttempts, 1, '本轮只发一次写入')
+    const cursor = JSON.parse(readFileSync(join(ctx.dir, 'watch-cursors.json'), 'utf8')) as Json
+    ctx.eq(cursor.baselines?.['soda:1001->netease:2001']?.length, 2, '游标只增加一首已决的新增曲目')
+
+    ctx.resetStats()
+    const next = await run()
+    ctx.eq(next.code, 0, next.stderr)
+    const remaining = directionOf(next.json?.rounds?.[0], 'soda', 'netease')
+    ctx.eq(remaining?.newTrackIds?.length, 1, '下轮只处理被截断的一首')
+    ctx.eq(remaining?.writtenTargetIds?.length, 1, '下轮补写一首')
+    ctx.eq(ctx.now().paths.filter((path) => hasPath([path], '/cloudsearch')).length, 1, '下轮只搜索截断的新增曲')
+    ctx.eq(emu.state.netease.favorites.map((track) => track.id).sort().join(','), [idFor('netease', 'B'), idFor('netease', 'C')].sort().join(','), '目标仅包含两首新增，不包含历史 A')
+  },
+}
+
 const SCENARIOS: Scenario[] = [
+  watchIncrementalBaseline,
+  watchIncrementalOutage,
+  watchIncrementalBudget,
   sixDirections,
   sodaInterception,
   lostResponseRecovery,

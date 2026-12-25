@@ -41,7 +41,7 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   npm run cli -- sync <源> <目标> --yes [--json] [--only <源曲目ID[,ID...]>]
                                               单向增量同步（只新增，不删除）
   npm run cli -- serve [--port 8730]             本地网页：二维码、连接状态、六向预览与同步
-  npm run cli -- watch [--interval <秒>] [--platforms soda,netease,qq] [--once] [--dry-run] [--json]
+  npm run cli -- watch [--interval <秒>] [--platforms soda,netease,qq] [--once] [--dry-run] [--backfill] [--json]
                                               后台常驻多平台自动监听同步（默认每 300 秒一轮）
   npm run cli -- library [--json]                查看本地统一喜欢库（state/library.json）
   npm run cli -- doctor [--json]                 扫码前置条件自检（本地桥、签名服务、会话）
@@ -56,7 +56,8 @@ const USAGE = `Music Pilot 0.2.3-cn.4（本地授权配置同步）
   --interval <秒>             watch 每轮巡检间隔（默认 300）。
   --platforms <列表>          watch 参与监听的平台（默认三平台全部）。
   --once                      watch 只跑一轮后退出（自测与 cron/systemd 托管用）。
-  --dry-run                   watch 只做只读预览：不向任何平台写入，也不改本地喜欢库与方向游标。
+  --dry-run                   watch 严格只读预览：不写平台，不改本地喜欢库、游标或会话。
+  --backfill                  watch 显式回填历史；默认各方向首轮只建基线，之后只同步新增喜欢。
 环境变量：MUSICPILOT_STATE、MUSICPILOT_SODA_BASE、MUSICPILOT_SODA_SEARCH_BASE、
           MUSICPILOT_NETEASE_BASE、MUSICPILOT_QQ_BASE、MUSICPILOT_TRUST_BRIDGE、
           QISHUI_SIGNER_URL（汽水写请求签名服务，缺失则拒绝写入）
@@ -408,6 +409,7 @@ async function cmdWatch(flags: Record<string, string | boolean>): Promise<void> 
       ...(platforms ? { platforms } : {}),
       once: flags.once === true,
       dryRun: flags['dry-run'] === true,
+      backfill: flags.backfill === true,
       intervalMs,
       signal: controller.signal,
       log,
