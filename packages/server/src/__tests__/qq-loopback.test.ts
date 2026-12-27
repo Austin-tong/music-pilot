@@ -493,6 +493,171 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
     }
   });
 
+  it('P1-3/P1-4/P1-5 回归：uin 不一致拒绝、verify 遇 503 保留 connected、sync/run 并发换绑不回退凭据', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'AM', expiresAt: null })),
+      searchCatalog: vi.fn(() => Promise.resolve([])),
+      addToLibrary: vi.fn((_acc, id: string) =>
+        Promise.resolve({ catalogTrackId: id, added: true, alreadyPresent: false })
+      )
+    };
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate,
+      targetAdapters: { apple_music: targetAdapter }
+    });
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'am-tok' })
+    });
+
+    let mode: 'ok' | 'mismatch' | '503' = 'ok';
+    const mockFetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+      const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+      const parsed = JSON.parse(rawBody) as { req_0?: { param?: { uin?: string } } };
+      const reqUin = parsed.req_0?.param?.uin ?? '';
+
+      if (mode === '503') {
+        return Promise.resolve(new Response('unavailable', { status: 503 }));
+      }
+      const creatorUin = mode === 'mismatch' ? '30003' : reqUin;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            code: 0,
+            req_0: {
+              code: 0,
+              data: {
+                dirinfo: { id: 201, creator: { uin: creatorUin, name: `U-${creatorUin}` } },
+                songlist: [],
+                total_song_num: 0
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+    }) as unknown as typeof fetch;
+
+    const qqSourceAdapter = new QqMusicSourceAdapter({
+      baseUrl: 'http://127.0.0.1:29999',
+      fetchImpl: mockFetch
+    });
+
+    // 自定义可暂停的源适配器用于测试 POST /v1/sync/run 并发换绑保护
+    let enteredSyncFetch!: () => void;
+    let releaseSyncFetch!: () => void;
+    const syncFetchEntered = new Promise<void>((r) => {
+      enteredSyncFetch = r;
+    });
+    const syncFetchGate = new Promise<void>((r) => {
+      releaseSyncFetch = r;
+    });
+    let pauseNextSyncFetch = false;
+
+    const raceAdapter: QqMusicSourceAdapter = Object.assign(
+      Object.create(QqMusicSourceAdapter.prototype) as QqMusicSourceAdapter,
+      {
+        id: 'qq' as const,
+        checkAuth: (acc: Parameters<QqMusicSourceAdapter['checkAuth']>[0]) =>
+          qqSourceAdapter.checkAuth(acc),
+        fetchAllLikes: (
+          acc: Parameters<QqMusicSourceAdapter['fetchAllLikes']>[0],
+          opts?: Parameters<QqMusicSourceAdapter['fetchAllLikes']>[1]
+        ) => qqSourceAdapter.fetchAllLikes(acc, opts),
+        fetchLikesSince: async (
+          acc: Parameters<QqMusicSourceAdapter['fetchLikesSince']>[0],
+          cur: Parameters<QqMusicSourceAdapter['fetchLikesSince']>[1]
+        ) => {
+          if (pauseNextSyncFetch) {
+            pauseNextSyncFetch = false;
+            enteredSyncFetch();
+            await syncFetchGate;
+            return { items: [], nextCursor: '{"mode":"baseline","anchorTrackId":"stale-10001","establishedAt":1}', hasMore: false };
+          }
+          return qqSourceAdapter.fetchLikesSince(acc, cur);
+        }
+      }
+    );
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qq: raceAdapter },
+      qqSourceAdapter: raceAdapter
+    });
+
+    try {
+      // 先正常连接 10001
+      const c1 = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '10001', qmKeyst: SECRET_KEY_A }
+      });
+      expect(c1.statusCode).toBe(200);
+
+      // P1-3: 请求 10001 但上游返回 30003，必须拒绝且不得复用旧游标
+      mode = 'mismatch';
+      const mismatchRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '10001', qmKeyst: SECRET_KEY_A }
+      });
+      expect(mismatchRes.statusCode).toBe(401);
+
+      // P1-4: verify 遇到上游 HTTP 503 时保留 connected 状态（返回 502，不落库 expired）
+      mode = '503';
+      const verify503 = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq/verify'
+      });
+      expect(verify503.statusCode).toBe(502);
+      expect(vaultStore.getAccount('local-user', 'qq')?.status).toBe('connected');
+
+      // P1-5: 手动 POST /v1/sync/run 拉取中并发换绑 20002，旧同步写回必须被丢弃
+      mode = 'ok';
+      pauseNextSyncFetch = true;
+      const syncPromise = app.inject({
+        method: 'POST',
+        url: '/v1/sync/run',
+        payload: { sourcePlatform: 'qq', targetPlatform: 'apple_music' }
+      });
+      await syncFetchEntered;
+
+      const rebindRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '20002', qmKeyst: SECRET_KEY_B }
+      });
+      expect(rebindRes.statusCode).toBe(200);
+      expect(rebindRes.json<{ userSwitched: boolean }>().userSwitched).toBe(true);
+
+      releaseSyncFetch();
+      const syncRes = await syncPromise;
+      expect(syncRes.statusCode).toBe(200);
+      expect(syncRes.json<{ aborted: boolean }>().aborted).toBe(true);
+
+      const finalAcc = vaultStore.getAccount('local-user', 'qq');
+      expect(finalAcc?.status).toBe('connected');
+      expect(finalAcc?.credentials).toContain('20002');
+      expect(finalAcc?.cursor ?? '').not.toContain('stale-10001');
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
   it('编译产物 dist/packages/server/src/main.js 可独立启动并通过 /health 探活', async () => {
     const mainJsPath = resolve(process.cwd(), 'dist/packages/server/src/main.js');
     if (!existsSync(mainJsPath)) {

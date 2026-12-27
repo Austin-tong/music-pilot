@@ -154,14 +154,25 @@ describe('QqMusicSourceAdapter', () => {
     const noUser = await noUserAdapter.checkAuth(makeAccount(makeCreds()));
     expect(noUser.valid).toBe(false);
 
-    // 畸形 JSON
+    // 畸形 JSON 属于上游故障，必须抛 UPSTREAM_ERROR（不得误判为鉴权失效）
     const malformedAdapter = new QqMusicSourceAdapter({
       fetchImpl: vi.fn(() =>
         Promise.resolve(new Response('not-json', { status: 200 }))
       ) as unknown as typeof fetch
     });
-    const malformed = await malformedAdapter.checkAuth(makeAccount(makeCreds()));
-    expect(malformed.valid).toBe(false);
+    await expect(malformedAdapter.checkAuth(makeAccount(makeCreds()))).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR'
+    });
+
+    // HTTP 503 必须向上抛出 UPSTREAM_ERROR（不得误判为鉴权失效）
+    const unavailableAdapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(new Response('service unavailable', { status: 503 }))
+      ) as unknown as typeof fetch
+    });
+    await expect(unavailableAdapter.checkAuth(makeAccount(makeCreds()))).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR'
+    });
 
     // HTTP 429 必须抛出 RateLimitedError
     const rateLimitedAdapter = new QqMusicSourceAdapter({
@@ -421,6 +432,90 @@ describe('QqMusicSourceAdapter', () => {
     await expect(
       adapter.fetchLikesSince(makeAccount('not-json-creds'), null)
     ).rejects.toBeInstanceOf(AuthExpiredError);
+  });
+
+  it('P1-1 回归：上游声称 total > 0 却返回矛盾空页时抛 UPSTREAM_ERROR，绝不建空基线或中途漏歌', async () => {
+    // 场景 A：首次建基线，total=3 但 songlist=[]
+    const baselineAdapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(makeDissResponse([], { total: 3 }))
+      ) as unknown as typeof fetch
+    });
+    await expect(baselineAdapter.fetchLikesSince(makeAccount(makeCreds()), null)).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR'
+    });
+
+    // 场景 B：增量扫描，total=1101，offset=0 正常返回 50 首，offset=50 返回 []
+    const page0Songs: MockSong[] = Array.from({ length: 50 }, (_, i) => ({
+      mid: `new-${String(i + 1)}`,
+      title: `新歌 ${String(i + 1)}`,
+      singer: [{ name: 'A' }],
+      interval: 180
+    }));
+    const midEmptyAdapter = new QqMusicSourceAdapter({
+      pageSize: 50,
+      fetchImpl: vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const body = JSON.parse(rawBody) as {
+          req_0: { param: { song_begin: number } };
+        };
+        if (body.req_0.param.song_begin === 0) {
+          return Promise.resolve(makeDissResponse(page0Songs, { total: 1101 }));
+        }
+        return Promise.resolve(makeDissResponse([], { total: 1101 }));
+      }) as unknown as typeof fetch
+    });
+    const oldCursor = serializeQqBaselineCursor('old-anchor', ['old-anchor'], 1);
+    await expect(
+      midEmptyAdapter.fetchLikesSince(makeAccount(makeCreds(), oldCursor), oldCursor)
+    ).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+  });
+
+  it('P1-2 回归：新增单曲后滚动锚点合并保留完整 5 个历史锚点，连续删歌不倒灌历史', async () => {
+    const oldCursor = serializeQqBaselineCursor('A', ['A', 'B', 'C', 'D', 'E'], 5);
+    const listWithX: MockSong[] = [
+      { mid: 'X', title: '新歌X', singer: [{ name: 'S' }], interval: 180 },
+      { mid: 'A', title: '旧歌A', singer: [{ name: 'S' }], interval: 180 },
+      { mid: 'B', title: '旧歌B', singer: [{ name: 'S' }], interval: 180 },
+      { mid: 'C', title: '旧歌C', singer: [{ name: 'S' }], interval: 180 },
+      { mid: 'D', title: '旧歌D', singer: [{ name: 'S' }], interval: 180 },
+      { mid: 'E', title: '旧歌E', singer: [{ name: 'S' }], interval: 180 }
+    ];
+
+    const adapter1 = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() => Promise.resolve(makeDissResponse(listWithX))) as unknown as typeof fetch
+    });
+    const delta1 = await adapter1.fetchLikesSince(makeAccount(makeCreds(), oldCursor), oldCursor);
+    expect(delta1.items.map((t) => t.platformTrackId)).toEqual(['X']);
+    const parsed1 = parseQqBaselineCursor(delta1.nextCursor);
+    expect(parsed1?.anchorTrackIds).toEqual(['X', 'A', 'B', 'C', 'D']);
+
+    // 删除 X 和 A，仍应命中 B，绝不把 B/C/D/E 倒灌为新歌
+    const afterDeleteXA = listWithX.slice(2);
+    const adapter2 = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() => Promise.resolve(makeDissResponse(afterDeleteXA))) as unknown as typeof fetch
+    });
+    const delta2 = await adapter2.fetchLikesSince(
+      makeAccount(makeCreds(), delta1.nextCursor),
+      delta1.nextCursor
+    );
+    expect(delta2.items).toEqual([]);
+    expect(delta2.hasMore).toBe(false);
+  });
+
+  it('P1-3 回归：请求 uin 与上游实返 creator.uin 不一致时明确拒绝', async () => {
+    const mismatchAdapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(makeDissResponse([], { creatorUin: '30003', creatorName: 'WrongUser' }))
+      ) as unknown as typeof fetch
+    });
+    const authRes = await mismatchAdapter.checkAuth(makeAccount(makeCreds('10001')));
+    expect(authRes.valid).toBe(false);
+    expect(authRes.reason).toContain('不一致');
+
+    await expect(
+      mismatchAdapter.fetchLikesSince(makeAccount(makeCreds('10001')), null)
+    ).rejects.toMatchObject({ code: 'ACCOUNT_MISMATCH' });
   });
 });
 

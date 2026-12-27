@@ -302,6 +302,7 @@ export class QqMusicSourceAdapter implements SourceAdapter {
     }
 
     try {
+      const expectedUin = normalizeQqUin(credentials.platformUserId ?? credentials.uin);
       const page = await this.fetchFavoritePage(credentials, 0, 1);
       if (!page.userId) {
         return {
@@ -309,6 +310,14 @@ export class QqMusicSourceAdapter implements SourceAdapter {
           accountLabel: null,
           expiresAt: credentials.expiresAt ?? null,
           reason: 'QQ 音乐响应缺少有效用户标识'
+        };
+      }
+      if (page.userId !== expectedUin) {
+        return {
+          valid: false,
+          accountLabel: null,
+          expiresAt: credentials.expiresAt ?? null,
+          reason: 'QQ 音乐返回账号标识与凭据不一致'
         };
       }
       return {
@@ -328,20 +337,19 @@ export class QqMusicSourceAdapter implements SourceAdapter {
           reason: 'QQ 音乐授权已失效，请重新连接'
         };
       }
-      if (error instanceof DomainError && error.code === 'UPSTREAM_TIMEOUT') {
-        return {
-          valid: false,
-          accountLabel: credentials.nickname ?? null,
-          expiresAt: credentials.expiresAt ?? null,
-          reason: 'QQ 音乐校验请求超时'
-        };
+      // 上游 5xx/503/超时/网络/畸形响应必须向上抛出，不得误判为鉴权失效而覆盖连接状态
+      if (error instanceof DomainError) {
+        if (error.code === 'ACCOUNT_MISMATCH') {
+          return {
+            valid: false,
+            accountLabel: null,
+            expiresAt: credentials.expiresAt ?? null,
+            reason: 'QQ 音乐返回账号标识与凭据不一致'
+          };
+        }
+        throw error;
       }
-      return {
-        valid: false,
-        accountLabel: credentials.nickname ?? null,
-        expiresAt: credentials.expiresAt ?? null,
-        reason: 'QQ 音乐账号校验失败'
-      };
+      throw new DomainError('UPSTREAM_ERROR', 'QQ 音乐校验服务暂不可用');
     }
   }
 
@@ -395,6 +403,9 @@ export class QqMusicSourceAdapter implements SourceAdapter {
       }
 
       if (page.items.length === 0 && !page.hasMissingDetail) {
+        if (totalSongs !== null && offset < totalSongs) {
+          throw new DomainError('UPSTREAM_ERROR', 'QQ 音乐歌单分页返回矛盾空页，已暂停推进游标');
+        }
         reachedEnd = true;
         break;
       }
@@ -446,13 +457,22 @@ export class QqMusicSourceAdapter implements SourceAdapter {
       };
     }
 
+    const previousAnchorIds: string[] = [];
+    if (baseline.anchorTrackIds) {
+      previousAnchorIds.push(...baseline.anchorTrackIds);
+    }
+    if (baseline.anchorTrackId) {
+      previousAnchorIds.push(baseline.anchorTrackId);
+    }
+
     // 超过单轮扫描上限：从靠近旧锚点的最老一批向最新方向分段推进，确保多轮连续不重复、不漏歌
     if (collectedNewestFirst.length > this.maxDeltaScan) {
       const startIndex = collectedNewestFirst.length - this.maxDeltaScan;
       const oldestBatch = collectedNewestFirst.slice(startIndex);
-      const batchAnchorIds = oldestBatch
-        .slice(0, this.anchorWindowSize)
-        .map((item) => item.platformTrackId);
+      const batchAnchorIds = [
+        ...oldestBatch.slice(0, this.anchorWindowSize).map((item) => item.platformTrackId),
+        ...previousAnchorIds
+      ];
       const batchTopId = batchAnchorIds[0] ?? null;
 
       return {
@@ -468,7 +488,8 @@ export class QqMusicSourceAdapter implements SourceAdapter {
       };
     }
 
-    const finalAnchorIds = topIdsFromHead.slice(0, this.anchorWindowSize);
+    // 合并新顶部曲目与旧锚点窗口，保持完整 N 个锚点防删歌漂移
+    const finalAnchorIds = [...topIdsFromHead, ...previousAnchorIds];
     const finalTopId = finalAnchorIds[0] ?? null;
     return {
       items: collectedNewestFirst,
@@ -642,18 +663,29 @@ export class QqMusicSourceAdapter implements SourceAdapter {
     }
 
     const creator = isRecord(data.dirinfo?.creator) ? data.dirinfo?.creator : undefined;
-    const creatorUin =
+    const rawCreatorUin =
       asIdString(creator?.uin) ||
       asIdString(creator?.musicid) ||
       asText(creator?.encrypt_uin) ||
       null;
+    const creatorUin = rawCreatorUin ? normalizeQqUin(rawCreatorUin) : null;
     const nickname = asText(creator?.name);
+
+    const expectedUin = normalizeQqUin(credentials.platformUserId ?? credentials.uin);
+    if (creatorUin && creatorUin !== expectedUin) {
+      throw new DomainError('ACCOUNT_MISMATCH', 'QQ 音乐返回账号标识与凭据不一致');
+    }
 
     const rawTotal = data.total_song_num ?? data.dirinfo?.songnum;
     const total =
       typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
         ? rawTotal
         : null;
+
+    // 矛盾空页校验：上游声称 total > songBegin 却返回空列表时，绝不建空基线或推进游标漏歌
+    if (total !== null && total > songBegin && rawList.length === 0) {
+      throw new DomainError('UPSTREAM_ERROR', 'QQ 音乐歌单分页返回矛盾空页');
+    }
 
     return {
       userId: creatorUin,

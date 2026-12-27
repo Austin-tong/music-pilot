@@ -1103,6 +1103,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         continue;
       }
 
+      let accountSnapshot = {
+        id: account.id,
+        updatedAt: account.updatedAt,
+        credentials: account.credentials
+      };
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
@@ -1123,15 +1128,33 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         }
 
         if (!body.dryRun && page.nextCursor !== null) {
-          deps.vaultStore.saveAccount({
-            id: account.id,
-            userId: account.userId,
-            platform: account.platform,
-            status: account.status,
-            plaintextCredentials: account.credentials,
+          // 写回游标前重读当前账户快照，防止并发换绑时旧同步覆盖新账号凭据
+          const latest = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+          if (
+            !latest ||
+            latest.id !== accountSnapshot.id ||
+            latest.updatedAt !== accountSnapshot.updatedAt ||
+            latest.credentials !== accountSnapshot.credentials
+          ) {
+            aborted = true;
+            lastNextCursor = latest?.cursor ?? cursor;
+            break;
+          }
+
+          const updated = deps.vaultStore.saveAccount({
+            id: latest.id,
+            userId: latest.userId,
+            platform: latest.platform,
+            status: latest.status,
+            plaintextCredentials: latest.credentials,
             cursor: page.nextCursor,
-            lastVerifiedAt: account.lastVerifiedAt
+            lastVerifiedAt: latest.lastVerifiedAt
           });
+          accountSnapshot = {
+            id: updated.id,
+            updatedAt: updated.updatedAt,
+            credentials: latest.credentials
+          };
         }
 
         cursor = page.nextCursor;
