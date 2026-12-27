@@ -1,3 +1,4 @@
+import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -22,15 +23,19 @@ function start(): void {
   const vaultStore = new SqliteVaultStore({ dbPath, cipher });
   const trackResolver = new DefaultTrackResolver({ vaultStore });
   const entitlementGate = new OpenSourceEntitlementGate();
+  const appleMusicAdapter = new AppleMusicWebAdapter();
+  const targetAdapters = { apple_music: appleMusicAdapter };
   const syncPipeline = new SyncPipeline({
     vaultStore,
     trackResolver,
-    entitlementGate
+    entitlementGate,
+    targetAdapters
   });
 
   const server = createServer({
     vaultStore,
     syncPipeline,
+    targetAdapters,
     logger: true
   });
 

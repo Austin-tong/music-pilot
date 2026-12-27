@@ -8,13 +8,16 @@ import {
   NotFoundError,
   RateLimitedError,
   ValidationError,
+  type DecryptedPlatformAccount,
   type PlatformAccount,
   type PlatformId,
   type SourceAdapter,
   type SyncPipeline,
+  type TargetAdapter,
   type VaultStore
 } from '../../core/src/index.js';
 import {
+  appleMusicConnectRequestSchema,
   ingestRequestSchema,
   paginationQuerySchema,
   rebindRequestSchema,
@@ -28,6 +31,7 @@ export interface ServerDependencies {
   vaultStore: VaultStore;
   syncPipeline: SyncPipeline;
   sourceAdapters?: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>;
+  targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
   defaultUserId?: string;
   logger?: boolean;
 }
@@ -63,29 +67,35 @@ function resolveUserId(request: FastifyRequest, fallback: string): string {
   return fallback;
 }
 
-function toPublicConnection(account: PlatformAccount): PublicConnectionView {
+function toPublicConnection(
+  account: PlatformAccount | DecryptedPlatformAccount
+): PublicConnectionView {
+  const hasCredentials =
+    'encryptedCredentials' in account
+      ? account.encryptedCredentials.length > 0
+      : account.credentials.length > 0;
   return {
     id: account.id,
     platform: account.platform,
     status: account.status,
     cursor: account.cursor,
     lastVerifiedAt: account.lastVerifiedAt,
-    hasCredentials: account.encryptedCredentials.length > 0,
+    hasCredentials,
     createdAt: account.createdAt,
     updatedAt: account.updatedAt
   };
 }
 
-function toAdapterMap(
-  adapters?: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>
-): Map<PlatformId, SourceAdapter> {
+function toAdapterMap<T extends { readonly id: PlatformId }>(
+  adapters?: Record<string, T> | Map<PlatformId, T>
+): Map<PlatformId, T> {
   if (!adapters) {
     return new Map();
   }
   if (adapters instanceof Map) {
     return new Map(adapters);
   }
-  const map = new Map<PlatformId, SourceAdapter>();
+  const map = new Map<PlatformId, T>();
   for (const adapter of Object.values(adapters)) {
     map.set(adapter.id, adapter);
   }
@@ -121,6 +131,7 @@ function sendError(reply: FastifyReply, statusCode: number, code: string, messag
 export function createServer(deps: ServerDependencies): FastifyInstance {
   const defaultUserId = deps.defaultUserId ?? 'local-user';
   const sourceAdapters = toAdapterMap(deps.sourceAdapters);
+  const targetAdapters = toAdapterMap(deps.targetAdapters);
   const app = Fastify({ logger: deps.logger ?? false });
 
   app.setErrorHandler((error, _request, reply) => {
@@ -143,7 +154,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return sendError(reply, 429, error.code, '平台请求触发限流，请稍后重试');
     }
     if (error instanceof DomainError) {
-      const status = error.code === 'ENTITLEMENT_DENIED' ? 403 : 400;
+      const status =
+        error.code === 'ENTITLEMENT_DENIED'
+          ? 403
+          : error.code === 'TARGET_ADAPTER_UNAVAILABLE'
+            ? 503
+            : error.code === 'UPSTREAM_TIMEOUT'
+              ? 504
+              : error.code === 'UPSTREAM_ERROR'
+                ? 502
+                : 400;
       return sendError(reply, status, error.code, error.message);
     }
     if (isFastifyBadRequestError(error)) {
@@ -263,6 +283,160 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const userId = resolveUserId(request, defaultUserId);
     const accounts = deps.vaultStore.listAccounts(userId).map(toPublicConnection);
     return reply.send({ items: accounts });
+  });
+
+  // Apple Music 凭据校验联通并加密落盘（响应绝不回显任何 Token）
+  app.post('/v1/connections/apple-music', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(appleMusicConnectRequestSchema.safeParse(request.body));
+    const appleMusicAdapter = targetAdapters.get('apple_music');
+    if (!appleMusicAdapter) {
+      throw new DomainError(
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册 Apple Music 目标适配器'
+      );
+    }
+
+    const credentialsPayload: Record<string, string> = {
+      developerToken: body.developerToken,
+      mediaUserToken: body.mediaUserToken,
+      storefront: body.storefront
+    };
+    if (body.origin !== undefined) {
+      credentialsPayload['origin'] = body.origin;
+    }
+    if (body.apiBaseUrl !== undefined) {
+      credentialsPayload['apiBaseUrl'] = body.apiBaseUrl;
+    }
+    const serializedCredentials = JSON.stringify(credentialsPayload);
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'apple_music');
+
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'apple_music',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    const checkResult = await appleMusicAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'Apple Music 授权验证未通过，请检查令牌是否有效'
+      );
+    }
+
+    const verifiedAt = Date.now();
+    const saved = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      storefront: body.storefront
+    });
+  });
+
+  // 重测已保存的 Apple Music 凭据健康状态（更新 last_verified_at 或 expired）
+  app.post('/v1/connections/apple-music/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'apple_music');
+    if (!account) {
+      throw new NotFoundError('Apple Music 账号未连接');
+    }
+
+    const appleMusicAdapter = targetAdapters.get('apple_music');
+    if (!appleMusicAdapter) {
+      throw new DomainError(
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册 Apple Music 目标适配器'
+      );
+    }
+
+    // 记录校验发起时的账户快照，避免迟到的 verify 覆盖并发重连写入的新凭据
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await appleMusicAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'apple_music');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        reason: 'Apple Music 授权已过期，请重新连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      connection: toPublicConnection(updated)
+    });
   });
 
   // 手动立即同步触发
