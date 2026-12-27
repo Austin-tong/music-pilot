@@ -288,8 +288,24 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const targetPlatform =
       body.targetPlatform ?? deps.syncPipeline.listTargetPlatforms()[0] ?? 'apple_music';
 
+    // 在拉取任何源平台数据前先校验目标账户处于 connected 状态，确保 0 源拉取、0 目标调用、0 事件
+    const targetAccount = deps.vaultStore.getAccount(userId, targetPlatform);
+    if (!targetAccount) {
+      throw new NotFoundError(`目标平台账号未连接: ${targetPlatform}`);
+    }
+    if (targetAccount.status === 'expired') {
+      throw new AuthExpiredError(targetPlatform, '目标平台授权已过期，请重新连接');
+    }
+    if (targetAccount.status !== 'connected') {
+      throw new DomainError(
+        'ACCOUNT_NOT_CONNECTED',
+        `目标平台账号当前状态为 ${targetAccount.status}，请先完成连接验证`
+      );
+    }
+
     const batches = [];
     let anyHasMore = false;
+    let aborted = false;
     let lastNextCursor: string | null = null;
     for (const sourceAdapter of candidateSources) {
       const account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
@@ -308,9 +324,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         });
         batches.push(batchResult);
 
-        // 发生 AuthExpiredError 熔断时严禁推进游标，确保重连后不会跳过未处理曲目
+        // 发生 AuthExpiredError 熔断时严禁推进游标，并立即终止所有后续源拉取
         if (batchResult.abortedByAuthExpired) {
           anyHasMore = true;
+          aborted = true;
           lastNextCursor = cursor;
           break;
         }
@@ -337,10 +354,19 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           anyHasMore = true;
         }
       }
+
+      if (aborted) {
+        break;
+      }
     }
 
     return reply.send({
-      status: batches.length > 0 ? 'completed' : 'no_connected_sources',
+      status: aborted
+        ? 'aborted'
+        : batches.length > 0
+          ? 'completed'
+          : 'no_connected_sources',
+      aborted,
       hasMore: anyHasMore,
       nextCursor: lastNextCursor,
       batches

@@ -169,6 +169,52 @@ function buildCanonicalFromTarget(
   };
 }
 
+function stripVersionSuffix(title: string): string {
+  return title
+    .normalize('NFKC')
+    .replace(/[(（[【][^()（）[\]【】]*[)）\]】]/g, ' ')
+    .replace(/\s*[-–—]\s*(?:live|cover|remix|radio\s+edit|clip|cut|instrumental|karaoke|dj).*$/i, ' ')
+    .trim();
+}
+
+function isMatchingBaseOriginal(
+  source: SourceTrackCandidate,
+  sourceVariant: VariantKind,
+  hit: TargetCatalogTrack,
+  hitVariant: VariantKind,
+  candidate: TargetCatalogTrack
+): boolean {
+  const candidateVariant = detectVariantKind(
+    candidate.title,
+    candidate.album,
+    candidate.variantKind
+  );
+  if (candidateVariant !== 'original') {
+    return false;
+  }
+  const candArtist = normalizeText(candidate.artist);
+  const candTitle = normalizeText(stripVersionSuffix(candidate.title));
+  if (!candArtist || !candTitle) {
+    return false;
+  }
+
+  const refTitles = [
+    normalizeText(stripVersionSuffix(source.title)),
+    normalizeText(stripVersionSuffix(hit.title))
+  ].filter(Boolean);
+  if (!refTitles.includes(candTitle)) {
+    return false;
+  }
+
+  // 翻唱的原版通常是另一位艺人；live/remix/伴奏等变体则必须同艺人同基础曲名才视为干扰
+  if (sourceVariant === 'cover' || hitVariant === 'cover') {
+    return true;
+  }
+
+  const refArtists = [normalizeText(source.artist), normalizeText(hit.artist)].filter(Boolean);
+  return refArtists.includes(candArtist);
+}
+
 /**
  * Seam 2 默认实现：三级控本解析漏斗（cache -> deterministic -> agent）。
  * L1/L2 路径严格保证 LLM token 为 0，L3 路径受最大轮次与只读工具白名单约束。
@@ -350,20 +396,18 @@ export class DefaultTrackResolver implements TrackResolver {
       return null;
     }
 
-    const hasOriginalCandidate = candidates.some(
-      (candidate) =>
-        detectVariantKind(candidate.title, candidate.album, candidate.variantKind) === 'original'
-    );
-
-    // 1) ISRC 精准一致；若命中本身为变体且同检索结果存在原版，则交由 L3 执行原版归一
+    // 1) ISRC 精准一致；若命中本身为变体，仅当同目录结果存在同艺人同基础曲名的原版时才交由 L3 执行原版归一
     if (normalizedSourceIsrc) {
       const isrcHit = candidates.find(
         (candidate) => normalizeIsrc(candidate.isrc) === normalizedSourceIsrc
       );
       if (isrcHit) {
         const hitVariant = detectVariantKind(isrcHit.title, isrcHit.album, isrcHit.variantKind);
+        const hasMatchingOriginal = candidates.some((candidate) =>
+          isMatchingBaseOriginal(sourceItem, sourceVariantKind, isrcHit, hitVariant, candidate)
+        );
         const shouldDeferToAgent =
-          (sourceVariantKind !== 'original' || hitVariant !== 'original') && hasOriginalCandidate;
+          (sourceVariantKind !== 'original' || hitVariant !== 'original') && hasMatchingOriginal;
         if (!shouldDeferToAgent) {
           return {
             track: isrcHit,
@@ -626,10 +670,8 @@ export class DefaultTrackResolver implements TrackResolver {
             };
           }
 
-          // 若目录候选自带有效 ISRC，强制以目录真实 ISRC 为准，防止 Agent 伪造冲突 ISRC
-          const targetIsrc = normalizeIsrc(targetTrack.isrc);
-          const resolvedIsrc =
-            targetIsrc ?? normalizeIsrc(submission.canonicalIsrc) ?? params.normalizedSourceIsrc;
+          // 仅接受来自所选目录候选或已校验来源的真实 ISRC，严禁使用 Agent 自行捏造的 ISRC
+          const resolvedIsrc = normalizeIsrc(targetTrack.isrc) ?? params.normalizedSourceIsrc;
 
           // 若 Agent 省略 canonicalVariantKind，保留候选的真实变体类型而非静默标为 original
           const detectedTargetVariant = detectVariantKind(

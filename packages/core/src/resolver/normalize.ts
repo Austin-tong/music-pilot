@@ -12,22 +12,22 @@ const LABEL_VARIANT_PATTERNS: ReadonlyArray<{ kind: VariantKind; pattern: RegExp
   {
     kind: 'live',
     pattern:
-      /(?:^|[\s\-_/])(?:live|concert|unplugged|acoustic\s+live)(?:\s+(?:at|on|in|from|ver(?:sion)?|\d{4}).*)?$|[(（[【]\s*(?:live|concert|unplugged|acoustic\s+live)(?:\s+[^)）\]】]*)?[)）\]】]|现场版?|現場版?|演唱会|演唱會/i
+      /(?:^|[\s\-_/])(?:live|concert|unplugged|acoustic\s+live)(?:\s*(?:at|on|in|from|ver(?:sion)?|版|\d{4}).*)?$|[(（[【]\s*(?:live|concert|unplugged|acoustic\s+live)(?:\s+[^)）\]】]*)?[)）\]】]|现场版?|現場版?|演唱会|演唱會/i
   },
   {
     kind: 'instrumental',
     pattern:
-      /(?:^|[\s\-_/])(?:instrumental|karaoke|off\s*vocal|accompaniment|backing\s*track)(?:\s+ver(?:sion)?)?$|[(（[【]\s*(?:instrumental|karaoke|off\s*vocal|accompaniment|backing\s*track)(?:\s+[^)）\]】]*)?[)）\]】]|纯音乐|純音樂|伴奏版?|卡拉\s*ok/i
+      /(?:^|[\s\-_/])(?:instrumental|karaoke|off\s*vocal|accompaniment|backing\s*track)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:instrumental|karaoke|off\s*vocal|accompaniment|backing\s*track)(?:\s+[^)）\]】]*)?[)）\]】]|纯音乐|純音樂|伴奏版?|卡拉\s*ok/i
   },
   {
     kind: 'remix',
     pattern:
-      /(?:^|[\s\-_/])(?:remix|remixed|dj\s*(?:版|mix|edit)?|bootleg|mashup|extended\s+mix|speed\s*up|slowed(?:\s*\+\s*reverb)?)(?:\s+ver(?:sion)?)?$|[(（[【]\s*(?:[^)）\]】]*\b)?(?:remix|remixed|mix|dj|edit|bootleg|mashup|extended|speed\s*up|slowed|reverb)\b[^)）\]】]*[)）\]】]|混音版?|电音版|電音版|加速版|降速版|dj版/i
+      /(?:^|[\s\-_/])(?:remix|remixed|radio\s+edit|club\s+edit|dj\s*(?:版|mix|edit)?|bootleg|mashup|extended\s+mix|speed\s*up|slowed(?:\s*\+\s*reverb)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:[^)）\]】]*\b)?(?:remix|remixed|mix|dj|edit|bootleg|mashup|extended|speed\s*up|slowed|reverb)\b[^)）\]】]*[)）\]】]|混音版?|电音版|電音版|加速版|降速版|dj版/i
   },
   {
     kind: 'unofficial_clip',
     pattern:
-      /[(（[【]\s*(?:clip|cut|snippet|tik\s*tok|douyin|片段|剪辑|剪輯)[^)）\]】]*[)）\]】]|片段版?|剪辑版?|剪輯版?/i
+      /(?:^|[\s\-_/])(?:clip|cut|snippet|short\s+ver(?:sion)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:clip|cut|snippet|tik\s*tok|douyin|片段|剪辑|剪輯)[^)）\]】]*[)）\]】]|片段版?|剪辑版?|剪輯版?/i
   }
 ];
 

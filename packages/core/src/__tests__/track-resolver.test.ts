@@ -638,6 +638,122 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
     }
   });
 
+  it('二轮回归：Agent 捏造未经目录/来源验证的 ISRC 必须被忽略', async () => {
+    const { gateway } = makeFakeLlm(() => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: 't-forge-isrc',
+          name: 'submit_resolution',
+          arguments: {
+            outcome: 'matched',
+            catalogTrackId: 'am-no-isrc',
+            canonicalIsrc: 'USZZZ9999999',
+            reason: '无 ISRC 候选'
+          }
+        }
+      ],
+      usage: { modelProvider: 'openai', modelId: 'gpt-4o-mini', inputTokens: 30, outputTokens: 10, latencyMs: 5 }
+    }));
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    const res = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-no-isrc-agent',
+        title: '无ISRC变体 (Live)',
+        artist: '歌手A',
+        album: null,
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-no-isrc',
+            title: '无ISRC变体 (Live)',
+            artist: '歌手A',
+            album: null,
+            releaseYear: 2024,
+            isrc: null,
+            url: null,
+            variantKind: 'live'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(res.kind).toBe('matched');
+    if (res.kind === 'matched') {
+      expect(res.canonical.isrc).toBeNull();
+    }
+  });
+
+  it('二轮回归：L2 ISRC 命中变体时不受无关艺人原版干扰；识别 Radio Edit / Clip / Live 版', async () => {
+    expect(detectVariantKind('Song - Radio Edit')).toBe('remix');
+    expect(detectVariantKind('Song - Clip')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song - Live 版')).toBe('live');
+    expect(detectVariantKind('Live and Let Die')).toBe('original');
+    expect(detectVariantKind('Cover Me')).toBe('original');
+
+    const { gateway, calls } = makeFakeLlm(() => {
+      throw new Error('无关艺人原版不应触发 L3 Agent');
+    });
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    const res = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-isrc-live',
+        title: 'A (Live)',
+        artist: 'Artist A',
+        album: null,
+        isrc: 'USAAA2400001',
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-a-live',
+            title: 'A (Live)',
+            artist: 'Artist A',
+            album: null,
+            releaseYear: 2024,
+            isrc: 'USAAA2400001',
+            url: null,
+            variantKind: 'live'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-unrelated-b',
+            title: 'B',
+            artist: 'Artist B',
+            album: null,
+            releaseYear: 2024,
+            isrc: 'USBBB2400002',
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(calls).toHaveLength(0);
+    expect(res.kind).toBe('matched');
+    if (res.kind === 'matched') {
+      expect(res.resolutionStage).toBe('deterministic');
+      expect(res.targetTrack.catalogTrackId).toBe('am-a-live');
+    }
+  });
+
   it('回归：L3 检索期间抛出 AuthExpiredError 保留已累计模型用量', async () => {
     const { gateway } = makeFakeLlm(() => ({
       text: '',

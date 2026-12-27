@@ -482,4 +482,116 @@ describe('Fastify HTTP API (L2 契约 + L3 Live 真实 HTTP + 临时 SQLite)', (
 
     expect(output).toMatch(/music-pilot server listening on http:\/\/127\.0\.0\.1:[1-9]\d*/);
   });
+
+  it('二轮回归：POST /v1/sync/run 目标未连接前置拒绝、多源熔断立即停止后续源', async () => {
+    vault.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ c: '1' }),
+      cursor: 'qs-c0'
+    });
+    vault.saveAccount({
+      userId: 'local-user',
+      platform: 'netease',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ c: '2' }),
+      cursor: 'ne-c0'
+    });
+
+    let qsCalls = 0;
+    let neCalls = 0;
+    const qsSource: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'qs', expiresAt: null }),
+      fetchLikesSince: () => {
+        qsCalls += 1;
+        return Promise.resolve({
+          items: [
+            {
+              platform: 'qishui',
+              platformTrackId: 'qs-exp',
+              title: '过期曲',
+              artist: '艺人',
+              album: null,
+              isrc: null,
+              durationMs: null,
+              url: null
+            }
+          ],
+          nextCursor: 'qs-c1',
+          hasMore: false
+        });
+      },
+      fetchAllLikesPaged: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+    };
+    const neSource: SourceAdapter = {
+      id: 'netease',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ne', expiresAt: null }),
+      fetchLikesSince: () => {
+        neCalls += 1;
+        return Promise.resolve({ items: [], nextCursor: 'ne-c1', hasMore: false });
+      },
+      fetchAllLikesPaged: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+    };
+
+    const expTarget: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: false, accountLabel: null, expiresAt: null }),
+      searchCatalog: () => Promise.reject(new AuthExpiredError('apple_music', 'token=SECRET')),
+      addToLibrary: (_acc, id) =>
+        Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    };
+
+    const p = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: expTarget }
+    });
+    const s = createServer({
+      vaultStore: vault,
+      syncPipeline: p,
+      sourceAdapters: { qishui: qsSource, netease: neSource }
+    });
+
+    // 1) 目标账户 disconnected 时 0 源拉取、0 事件
+    vault.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'disconnected',
+      plaintextCredentials: JSON.stringify({ t: 'x' })
+    });
+    const discRes = await s.inject({
+      method: 'POST',
+      url: '/v1/sync/run',
+      payload: { targetPlatform: 'apple_music' }
+    });
+    expect(discRes.statusCode).toBe(400);
+    expect(discRes.json()).toMatchObject({ error: { code: 'ACCOUNT_NOT_CONNECTED' } });
+    expect(qsCalls).toBe(0);
+    expect(neCalls).toBe(0);
+
+    // 2) 多源运行时首个源触发熔断，立刻终止第二个源并冻结游标
+    vault.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ t: 'ok' })
+    });
+    const abortRes = await s.inject({
+      method: 'POST',
+      url: '/v1/sync/run',
+      payload: { targetPlatform: 'apple_music', allowAgentFallback: false }
+    });
+    expect(abortRes.statusCode).toBe(200);
+    const body = abortRes.json<{ status: string; aborted: boolean; batches: unknown[] }>();
+    expect(body.status).toBe('aborted');
+    expect(body.aborted).toBe(true);
+    expect(body.batches).toHaveLength(1);
+    expect(qsCalls).toBe(1);
+    expect(neCalls).toBe(0);
+    expect(vault.getAccount('local-user', 'qishui')?.cursor).toBe('qs-c0');
+    await s.close();
+  });
 });

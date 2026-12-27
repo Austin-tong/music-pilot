@@ -5,6 +5,7 @@ import {
   DomainError,
   EntitlementDeniedError,
   NotFoundError,
+  RateLimitedError,
   ValidationError
 } from '../domain/errors.js';
 import { platformIdSchema, variantKindSchema } from '../domain/schemas.js';
@@ -96,6 +97,33 @@ const SAFE_AUTH_EXPIRED_MESSAGE = '目标平台授权已过期，请重新连接
 const SAFE_RESOLVE_ERROR_MESSAGE = '曲目解析失败，请稍后重试';
 const SAFE_WRITE_ERROR_MESSAGE = '目标平台写入失败，请稍后重试';
 const SAFE_PERSIST_ERROR_MESSAGE = '曲目入库校验失败，已跳过当前曲目';
+const SAFE_NOT_FOUND_MESSAGE = '目标平台未找到对应资源';
+const SAFE_CONFLICT_MESSAGE = '目标平台资源冲突，请检查后重试';
+const SAFE_RATE_LIMITED_MESSAGE = '平台请求触发限流，请稍后重试';
+const SAFE_ENTITLEMENT_DENIED_MESSAGE = '当前账户权益不允许执行此同步操作';
+
+/**
+ * 保留适配器抛出的领域错误类型与状态码，但强制替换为安全固定文案，
+ * 避免原始错误消息中的 token / 凭据透传到 HTTP 响应或事件日志。
+ */
+function sanitizeDomainError(error: unknown): DomainError | null {
+  if (error instanceof AuthExpiredError) {
+    return new AuthExpiredError(error.platform, SAFE_AUTH_EXPIRED_MESSAGE);
+  }
+  if (error instanceof RateLimitedError) {
+    return new RateLimitedError(error.retryAfterMs, SAFE_RATE_LIMITED_MESSAGE);
+  }
+  if (error instanceof ConflictError) {
+    return new ConflictError(SAFE_CONFLICT_MESSAGE);
+  }
+  if (error instanceof NotFoundError) {
+    return new NotFoundError(SAFE_NOT_FOUND_MESSAGE);
+  }
+  if (error instanceof EntitlementDeniedError) {
+    return new EntitlementDeniedError(SAFE_ENTITLEMENT_DENIED_MESSAGE);
+  }
+  return null;
+}
 
 function zeroUsage(latencyMs = 0): UsageMetrics {
   return {
@@ -314,6 +342,10 @@ export class SyncPipeline {
         throw new NotFoundError(`权威曲目不存在: ${canonicalTrackId}`);
       }
 
+      // 账户连接状态校验提前到一切幂等快捷返回与目标写入之前
+      const targetAdapter = this.requireTargetAdapter(targetPlatform);
+      const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+
       // 写前冲突校验：严禁抢占同用户另一首曲目的目标条目，且在调用 addToLibrary 前拦截
       this.assertTargetNotOwnedByAnotherTrack(userId, targetPlatform, targetCatalogId, canonicalTrackId);
 
@@ -352,9 +384,6 @@ export class SyncPipeline {
           usage: zeroUsage(latencyMs)
         };
       }
-
-      const targetAdapter = this.requireTargetAdapter(targetPlatform);
-      const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
 
       const rawTitle = options?.rawTitle ?? detail.canonical.title;
       const rawArtist = options?.rawArtist ?? detail.canonical.artist;
@@ -419,13 +448,10 @@ export class SyncPipeline {
           throw new AuthExpiredError(error.platform, SAFE_AUTH_EXPIRED_MESSAGE);
         }
 
-        // 领域冲突/不存在/权益错误直接透传，不吞成 200 failed
-        if (
-          error instanceof ConflictError ||
-          error instanceof NotFoundError ||
-          error instanceof EntitlementDeniedError
-        ) {
-          throw error;
+        // 领域冲突/不存在/权益/限流错误经脱敏后直接透传，不吞成 200 failed
+        const sanitized = sanitizeDomainError(error);
+        if (sanitized) {
+          throw sanitized;
         }
 
         this.vaultStore.recordSyncEvent({
@@ -615,6 +641,12 @@ export class SyncPipeline {
         };
       }
 
+      // 检索期间若适配器抛出领域错误（NotFound/Conflict/Entitlement/RateLimit），脱敏后直接透传
+      const sanitizedDomainErr = sanitizeDomainError(error);
+      if (sanitizedDomainErr) {
+        throw sanitizedDomainErr;
+      }
+
       if (!options.dryRun) {
         this.vaultStore.recordSyncEvent({
           userId,
@@ -646,21 +678,24 @@ export class SyncPipeline {
     if (resolution.kind === 'unavailable') {
       let canonicalId = knownCanonicalId ?? null;
       if (!options.dryRun) {
-        const canonical = this.vaultStore.upsertCanonicalTrack({
-          id: knownCanonicalId,
-          userId,
-          isrc: normalizeIsrc(sourceItem.isrc),
-          title: existingBySource?.canonical.title ?? sourceItem.title,
-          artist: existingBySource?.canonical.artist ?? sourceItem.artist,
-          album: existingBySource?.canonical.album ?? sourceItem.album,
-          variantKind: existingBySource?.canonical.variantKind ?? resolution.sourceVariantKind
-        });
-        canonicalId = canonical.id;
+        // retryUnavailable 命中 unavailable 时严禁覆盖权威曲目已有元数据（如 original -> live）
+        if (!options.forcedCanonicalTrackId) {
+          const canonical = this.vaultStore.upsertCanonicalTrack({
+            id: knownCanonicalId,
+            userId,
+            isrc: normalizeIsrc(sourceItem.isrc),
+            title: existingBySource?.canonical.title ?? sourceItem.title,
+            artist: existingBySource?.canonical.artist ?? sourceItem.artist,
+            album: existingBySource?.canonical.album ?? sourceItem.album,
+            variantKind: existingBySource?.canonical.variantKind ?? resolution.sourceVariantKind
+          });
+          canonicalId = canonical.id;
+        }
 
-        if (options.persistSourceItem) {
+        if (canonicalId && options.persistSourceItem) {
           this.vaultStore.linkPlatformItem({
             userId,
-            canonicalTrackId: canonical.id,
+            canonicalTrackId: canonicalId,
             platform: sourceItem.platform,
             role: 'source',
             platformTrackId: sourceItem.platformTrackId,
@@ -676,7 +711,7 @@ export class SyncPipeline {
 
         this.vaultStore.recordSyncEvent({
           userId,
-          canonicalTrackId: canonical.id,
+          canonicalTrackId: canonicalId,
           sourcePlatform: sourceItem.platform,
           targetPlatform: targetAdapter.id,
           resolutionStage: resolution.resolutionStage,
@@ -724,17 +759,39 @@ export class SyncPipeline {
       };
     }
 
-    // 防护：校验目标条目归属与 ISRC 冲突，防止覆盖同用户无关曲目
+    // 写前归属与冲突判定：
+    // - retryUnavailable（显式指定 forcedCanonicalTrackId）：目标 ID 或 ISRC 若归属他曲，立即抛 ConflictError（零写入、零事件）
+    // - ingestAndSync：多来源命中同一目标曲目时复用已有权威档案，不新建孤儿且不中断批次
     const safeIsrc = normalizeIsrc(resolution.canonical.isrc);
-    if (safeIsrc) {
-      const existingByIsrc = this.vaultStore.findByIsrc(userId, safeIsrc);
+    const existingTargetOwner = this.vaultStore.findByTargetId?.(
+      userId,
+      targetAdapter.id,
+      resolution.targetTrack.catalogTrackId
+    );
+    const existingIsrcOwner = safeIsrc ? this.vaultStore.findByIsrc(userId, safeIsrc) : null;
+
+    let effectiveCanonicalId = knownCanonicalId;
+    let reusingExistingCanonical = false;
+
+    if (options.forcedCanonicalTrackId) {
+      if (existingTargetOwner && existingTargetOwner.canonical.id !== options.forcedCanonicalTrackId) {
+        throw new ConflictError(
+          `目标条目 ${targetAdapter.id}:${resolution.targetTrack.catalogTrackId} 已被其他权威曲目占用`
+        );
+      }
+      if (existingIsrcOwner && existingIsrcOwner.id !== options.forcedCanonicalTrackId) {
+        throw new ConflictError('目标 ISRC 已被其他权威曲目占用');
+      }
+    } else if (existingTargetOwner) {
+      effectiveCanonicalId = existingTargetOwner.canonical.id;
+      reusingExistingCanonical = true;
+    } else if (existingIsrcOwner) {
       if (
-        existingByIsrc &&
         knownCanonicalId &&
-        existingByIsrc.id !== knownCanonicalId &&
+        existingIsrcOwner.id !== knownCanonicalId &&
         !isCompatibleTrack(
-          existingByIsrc.title,
-          existingByIsrc.artist,
+          existingIsrcOwner.title,
+          existingIsrcOwner.artist,
           resolution.canonical.title,
           resolution.canonical.artist
         )
@@ -769,25 +826,31 @@ export class SyncPipeline {
           }
         };
       }
+      effectiveCanonicalId = existingIsrcOwner.id;
+      reusingExistingCanonical = true;
     }
 
-    // 持久化单曲权威资产（对脏 releaseYear 做清洗，单曲校验异常不中断批次）
+    // 持久化单曲权威资产（复用他来源已建权威档案时不再重复覆盖其元数据；对脏 releaseYear 做清洗）
     let canonical;
     try {
-      canonical = this.vaultStore.upsertCanonicalTrack({
-        id: knownCanonicalId,
-        userId,
-        isrc: safeIsrc,
-        title: resolution.canonical.title,
-        artist: resolution.canonical.artist,
-        album: resolution.canonical.album,
-        releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
-        variantKind: resolution.canonical.variantKind
-      });
+      const reusedCanonical = existingTargetOwner?.canonical ?? existingIsrcOwner;
+      canonical =
+        reusingExistingCanonical && reusedCanonical
+          ? reusedCanonical
+          : this.vaultStore.upsertCanonicalTrack({
+              id: effectiveCanonicalId,
+              userId,
+              isrc: safeIsrc,
+              title: resolution.canonical.title,
+              artist: resolution.canonical.artist,
+              album: resolution.canonical.album,
+              releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
+              variantKind: resolution.canonical.variantKind
+            });
     } catch {
       this.vaultStore.recordSyncEvent({
         userId,
-        canonicalTrackId: knownCanonicalId ?? null,
+        canonicalTrackId: effectiveCanonicalId ?? null,
         sourcePlatform: sourceItem.platform,
         targetPlatform: targetAdapter.id,
         resolutionStage: resolution.resolutionStage,
@@ -804,7 +867,7 @@ export class SyncPipeline {
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
-          canonicalTrackId: knownCanonicalId ?? null,
+          canonicalTrackId: effectiveCanonicalId ?? null,
           resolutionStage: resolution.resolutionStage,
           status: 'failed',
           targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
@@ -994,12 +1057,9 @@ export class SyncPipeline {
         };
       }
 
-      if (
-        error instanceof ConflictError ||
-        error instanceof NotFoundError ||
-        error instanceof EntitlementDeniedError
-      ) {
-        throw error;
+      const sanitized = sanitizeDomainError(error);
+      if (sanitized) {
+        throw sanitized;
       }
 
       if (options.persistSourceItem) {

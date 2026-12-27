@@ -85,7 +85,7 @@ export default tseslint.config(
         },
         {
           selector:
-            'TSImportType > TSLiteralType > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
+            'TSImportType[source.value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
           message:
             '业务层禁止通过 import() 类型引用绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
         }

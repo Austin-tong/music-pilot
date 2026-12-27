@@ -6,6 +6,7 @@ import {
   DefaultTrackResolver,
   DomainError,
   EntitlementDeniedError,
+  NotFoundError,
   OpenSourceEntitlementGate,
   ResolverAuthExpiredError,
   SqliteVaultStore,
@@ -547,5 +548,249 @@ describe('SyncPipeline 编排与不变量', () => {
       inputTokens: 150,
       outputTokens: 45
     });
+  });
+
+  it('二轮回归：ingestAndSync 多来源命中同目标复用权威档案、不中断批次', async () => {
+    const addSpy = vi.fn((_acc, id: string) =>
+      Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    );
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: (_acc, query) => {
+        if (query.includes('歌B')) {
+          return Promise.resolve([
+            {
+              platform: 'apple_music',
+              catalogTrackId: 'am-b',
+              title: '歌B',
+              artist: '艺人B',
+              album: null,
+              releaseYear: 2024,
+              isrc: null,
+              url: null,
+              variantKind: 'original'
+            }
+          ]);
+        }
+        return Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-shared-a',
+            title: '歌A',
+            artist: '艺人A',
+            album: null,
+            releaseYear: 2020,
+            isrc: null,
+            url: null,
+            variantKind: 'original'
+          }
+        ]);
+      },
+      addToLibrary: addSpy
+    };
+
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    const first = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-a-1', '歌A', '艺人A')],
+      { targetPlatform: 'apple_music', allowAgentFallback: false }
+    );
+    const sharedId = first.results[0]?.canonicalTrackId ?? '';
+    expect(addSpy).toHaveBeenCalledTimes(1);
+
+    const second = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-a-2', '歌A', '艺人A'), trackCandidate('qs-b', '歌B', '艺人B')],
+      { targetPlatform: 'apple_music', allowAgentFallback: false }
+    );
+    expect(second.synced).toBe(2);
+    expect(second.results[0]?.canonicalTrackId).toBe(sharedId);
+    expect(second.results[0]?.skippedWrite).toBe(true);
+    expect(addSpy).toHaveBeenCalledTimes(2);
+    expect(vault.queryTracks({ userId: USER_ID }).total).toBe(2);
+    expect(vault.getTrackDetail(USER_ID, sharedId)?.sourceItems).toHaveLength(2);
+  });
+
+  it('二轮回归：retryUnavailable 冲突 409 零写入、unavailable 不覆盖原版、领域错误脱敏透传', async () => {
+    const owned = vault.upsertCanonicalTrack({
+      userId: USER_ID,
+      isrc: 'CNZ120300099',
+      title: '已占曲目',
+      artist: '艺人',
+      releaseYear: 2020,
+      variantKind: 'original'
+    });
+    vault.linkPlatformItem({
+      userId: USER_ID,
+      canonicalTrackId: owned.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-taken',
+      rawTitle: '已占曲目',
+      rawArtist: '艺人',
+      syncStatus: 'synced'
+    });
+
+    const studio = vault.upsertCanonicalTrack({
+      userId: USER_ID,
+      title: 'Studio',
+      artist: 'Band',
+      releaseYear: 2015,
+      variantKind: 'original'
+    });
+    vault.linkPlatformItem({
+      userId: USER_ID,
+      canonicalTrackId: studio.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 'qs-studio-live',
+      rawTitle: 'Studio (Live)',
+      rawArtist: 'Band',
+      variantKind: 'live',
+      syncStatus: 'unavailable'
+    });
+
+    let mode: 'unavailable' | 'conflict' | 'not_found' = 'unavailable';
+    const addSpy = vi.fn((_acc, id: string) =>
+      Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    );
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: () => {
+        if (mode === 'not_found') {
+          return Promise.reject(new NotFoundError('upstream token=DUMMY_ONLY'));
+        }
+        if (mode === 'conflict') {
+          return Promise.resolve([
+            {
+              platform: 'apple_music',
+              catalogTrackId: 'am-taken',
+              title: 'Studio (Live)',
+              artist: 'Band',
+              album: null,
+              releaseYear: 2024,
+              isrc: 'CNZ120300099',
+              url: null,
+              variantKind: 'live'
+            }
+          ]);
+        }
+        return Promise.resolve([]);
+      },
+      addToLibrary: addSpy
+    };
+
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: {
+        resolve: async (source, target, account) => {
+          const items = await target.searchCatalog(account, source.title);
+          if (items.length === 0) {
+            return {
+              kind: 'unavailable',
+              resolutionStage: 'deterministic',
+              sourceVariantKind: 'live',
+              reason: '暂无正版',
+              triedQueries: [source.title],
+              usage: { modelProvider: null, modelId: null, inputTokens: 0, outputTokens: 0, latencyMs: 1 }
+            };
+          }
+          return {
+            kind: 'matched',
+            resolutionStage: 'deterministic',
+            canonical: {
+              isrc: items[0]?.isrc ?? null,
+              title: items[0]?.title ?? source.title,
+              artist: items[0]?.artist ?? source.artist,
+              album: null,
+              releaseYear: items[0]?.releaseYear ?? null,
+              variantKind: 'live'
+            },
+            sourceVariantKind: 'live',
+            targetTrack: items[0]!,
+            reason: 'matched',
+            usage: { modelProvider: null, modelId: null, inputTokens: 0, outputTokens: 0, latencyMs: 1 }
+          };
+        }
+      },
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    // 1) unavailable 不得覆盖原版 Studio 元数据
+    const unavailRes = await pipeline.retryUnavailable(USER_ID, studio.id, 'apple_music', {
+      allowAgentFallback: false
+    });
+    expect(unavailRes.status).toBe('unavailable');
+    const studioAfter = vault.getTrackDetail(USER_ID, studio.id)?.canonical;
+    expect(studioAfter?.title).toBe('Studio');
+    expect(studioAfter?.variantKind).toBe('original');
+
+    // 2) 冲突 409 零写入、零修改原曲目 releaseYear、零新增事件
+    const eventCountBefore = vault.listSyncEvents({ userId: USER_ID }).total;
+    mode = 'conflict';
+    await expect(
+      pipeline.retryUnavailable(USER_ID, studio.id, 'apple_music', { allowAgentFallback: false })
+    ).rejects.toThrow(ConflictError);
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(vault.getTrackDetail(USER_ID, studio.id)?.canonical.releaseYear).toBe(2015);
+    expect(vault.listSyncEvents({ userId: USER_ID }).total).toBe(eventCountBefore);
+
+    // 3) 领域错误脱敏透传（不泄露 DUMMY_ONLY）
+    mode = 'not_found';
+    try {
+      await pipeline.retryUnavailable(USER_ID, studio.id, 'apple_music', { allowAgentFallback: false });
+      throw new Error('expected NotFoundError');
+    } catch (error) {
+      expect(error).toBeInstanceOf(NotFoundError);
+      expect((error as Error).message).not.toContain('DUMMY_ONLY');
+    }
+  });
+
+  it('二轮回归：rebindAndDeliver 在同目标幂等快捷返回前先校验目标账户 connected', async () => {
+    const t = vault.upsertCanonicalTrack({ userId: USER_ID, title: 'T', artist: 'A' });
+    vault.linkPlatformItem({
+      userId: USER_ID,
+      canonicalTrackId: t.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-same',
+      rawTitle: 'T',
+      rawArtist: 'A',
+      syncStatus: 'synced'
+    });
+    vault.saveAccount({
+      userId: USER_ID,
+      platform: 'apple_music',
+      status: 'disconnected',
+      plaintextCredentials: JSON.stringify({ token: 'disc' })
+    });
+
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: {
+        apple_music: {
+          id: 'apple_music',
+          checkAuth: () => Promise.resolve({ valid: false, accountLabel: null, expiresAt: null }),
+          searchCatalog: () => Promise.resolve([]),
+          addToLibrary: (_acc, id) =>
+            Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+        }
+      }
+    });
+
+    await expect(
+      pipeline.rebindAndDeliver(USER_ID, t.id, 'apple_music', 'am-same')
+    ).rejects.toThrow(DomainError);
   });
 });
