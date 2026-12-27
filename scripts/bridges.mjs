@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, openSync, closeSync, readdirSync, readFileSync, readlinkSync, realpathSync,
   renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
@@ -162,6 +162,8 @@ function healthy(service, signal, timeout = 500) {
   })
 }
 
+const isLinux = process.platform === 'linux'
+
 function bootId() { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() }
 
 function processStat(pid) {
@@ -170,22 +172,54 @@ function processStat(pid) {
   return { state: fields[0], started: fields[19] }
 }
 
-function owned(service, record) {
-  if (!record || record.port !== service.port || !Number.isSafeInteger(record.pid) ||
-      record.pid <= 1 || !/^[a-f0-9-]{36}$/.test(record.nonce)) return false
-  const root = `/proc/${record.pid}`
+function psProcessInfo(pid) {
   try {
-    const stat = processStat(record.pid)
-    const env = readFileSync(`${root}/environ`, 'utf8').split('\0')
-    return stat.state !== 'Z' && stat.started === record.started && record.boot === bootId() &&
-      statSync(root).uid === process.getuid?.() && readlinkSync(`${root}/exe`) === realpathSync(process.execPath) &&
-      readlinkSync(`${root}/cwd`) === realpathSync(service.cwd) &&
-      readFileSync(`${root}/cmdline`, 'utf8') === `${process.execPath}\0${service.entry}\0` &&
-      env.includes(`${nonceKey}=${record.nonce}`) && env.includes(`PORT=${service.port}`) && env.includes(`HOST=${host}`)
-  } catch { return false }
+    const out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'uid=,stat=,lstart=,args='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    if (!out) return undefined
+    const match = out.match(/^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/)
+    if (!match) return undefined
+    return { uid: Number(match[1]), state: match[2], started: match[3].replace(/\s+/g, ' '), args: match[4].trim() }
+  } catch { return undefined }
+}
+
+function processStartMeta(pid) {
+  if (isLinux) return { started: processStat(pid).started, boot: bootId() }
+  const info = psProcessInfo(pid)
+  if (!info || info.state.includes('Z')) return undefined
+  return { started: info.started }
+}
+
+function owned(service, record) {
+  if (!record || record.port !== service.port ||
+      (record.service !== undefined && record.service !== service.name) ||
+      !Number.isSafeInteger(record.pid) || record.pid <= 1 || !/^[a-f0-9-]{36}$/.test(record.nonce)) return false
+  if (isLinux) {
+    const root = `/proc/${record.pid}`
+    try {
+      const stat = processStat(record.pid)
+      const env = readFileSync(`${root}/environ`, 'utf8').split('\0')
+      return stat.state !== 'Z' && stat.started === record.started && record.boot === bootId() &&
+        statSync(root).uid === process.getuid?.() && readlinkSync(`${root}/exe`) === realpathSync(process.execPath) &&
+        readlinkSync(`${root}/cwd`) === realpathSync(service.cwd) &&
+        readFileSync(`${root}/cmdline`, 'utf8') === `${process.execPath}\0${service.entry}\0` &&
+        env.includes(`${nonceKey}=${record.nonce}`) && env.includes(`PORT=${service.port}`) && env.includes(`HOST=${host}`)
+    } catch { return false }
+  }
+  const info = psProcessInfo(record.pid)
+  if (!info || info.state.includes('Z')) return false
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) return false
+  if (typeof record.started !== 'string' || !record.started || info.started !== record.started) return false
+  const expected = [`${process.execPath} ${service.entry}`]
+  try { expected.push(`${realpathSync(process.execPath)} ${service.entry}`) } catch { /* ignore */ }
+  return expected.includes(info.args)
 }
 
 function ownsListener(service, record) {
+  if (!isLinux) return owned(service, record)
   const port = service.port.toString(16).toUpperCase().padStart(4, '0')
   const tcp = readFileSync('/proc/net/tcp', 'utf8').split('\n').map(row => row.trim().split(/\s+/))
   const listener = tcp.find(row => row[1] === `0100007F:${port}` && row[3] === '0A')
@@ -236,8 +270,6 @@ async function ensureService(service, signal) {
     const previous = readRecord(service)
     if (owned(service, previous)) throw new Error(`${service.name} 已启动但没有响应；请查看 ${join(service.run, 'bridge.log')}`)
     if (previous !== undefined) rmSync(service.pidFile, { force: true })
-    if (process.platform !== 'linux') throw new Error('托管桥的进程归属校验需要 Linux /proc；外部桥请使用 npm run serve')
-    const boot = bootId()
     const nonce = randomUUID()
     const tmp = join(service.run, 'tmp')
     const log = join(service.run, 'bridge.log')
@@ -256,7 +288,9 @@ async function ensureService(service, signal) {
     try {
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
       launched = true
-      record = { pid: child.pid, port: service.port, nonce, started: processStat(child.pid).started, boot }
+      const meta = processStartMeta(child.pid)
+      if (!meta) throw new Error('桥进程启动后立即退出')
+      record = { pid: child.pid, port: service.port, service: service.name, nonce, ...meta }
       writeRecord(service, record)
       const deadline = Date.now() + service.timeout
       do {

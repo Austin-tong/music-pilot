@@ -33,7 +33,8 @@ async function main(flags) {
     const config = bridgeConfig()
     if (!noBridges) started = await ensureBridges(config, { autoSetup, signal })
     const env = { ...process.env, MUSICPILOT_NETEASE_BASE: config.services[0].base,
-      MUSICPILOT_QQ_BASE: config.services[1].base, MUSICPILOT_TRUST_BRIDGE: 'enforce' }
+      MUSICPILOT_QQ_BASE: config.services[1].base,
+      MUSICPILOT_TRUST_BRIDGE: process.env.MUSICPILOT_TRUST_BRIDGE || 'enforce' }
     process.exitCode = await serve(cli, env, signal)
   } catch (error) {
     if (!signal.aborted) throw error
