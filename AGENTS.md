@@ -10,7 +10,7 @@
 所有易变外部依赖必须通过 `packages/core/src/seams/` 下的 7 个接口访问：
 1. `VaultStore`：业务层严禁直接引用 Drizzle schema 表对象或手写 SQL；数据库方言细节严格封装在 `packages/core/src/storage/sqlite/` 内。
 2. `TrackResolver`：解析结果必须显式区分 `matched` 与 `unavailable`，并携带 `resolutionStage`、`reason`、`usage` 与 `latencyMs`。
-3. `LlmGateway`：业务层严禁直接调用特定 LLM SDK（OpenAI / Anthropic / Gemini 等），必须通过面向 `@mariozechner/pi-ai` 封装的 `LlmGateway`。
+3. `LlmGateway`：业务层严禁直接调用特定 LLM SDK（OpenAI / Anthropic / Gemini 等），必须通过面向 `@earendil-works/pi-ai` 封装的 `LlmGateway`。
 4. `SourceAdapter`：国内源平台严格只读，限流必须返回结构化 `RateLimitedError`。
 5. `TargetAdapter`：目标平台写入必须幂等、只增不删，令牌失效必须抛出结构化 `AuthExpiredError`。
 6. `SecretCipher`：任何外部平台凭据落盘前必须经过加密（默认 `AES-256-GCM`、`v1:` 前缀）。

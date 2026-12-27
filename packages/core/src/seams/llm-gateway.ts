@@ -55,7 +55,7 @@ export interface LlmHealthCheckResult {
 
 /**
  * Seam 3：Provider 无关模型接口。
- * 不变量：公共契约禁止泄露任何特定 LLM SDK 类型（包括 @mariozechner/pi-ai）。
+ * 不变量：公共契约禁止泄露任何特定 LLM SDK 类型（包括 @earendil-works/pi-ai）。
  */
 export interface LlmGateway {
   completeWithTools(request: LlmCompletionRequest): Promise<LlmCompletionResponse>;

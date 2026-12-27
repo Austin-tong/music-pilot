@@ -28,18 +28,24 @@ export default tseslint.config(
     }
   },
   {
-    files: ['packages/core/src/**/*.ts'],
-    ignores: ['packages/core/src/__tests__/**/*.ts', 'packages/core/src/storage/sqlite/cli-migrate.ts'],
+    files: ['packages/core/src/**/*.ts', 'packages/server/src/**/*.ts'],
+    ignores: [
+      'packages/core/src/__tests__/**/*.ts',
+      'packages/server/src/__tests__/**/*.ts',
+      'packages/core/src/storage/sqlite/cli-migrate.ts',
+      'packages/server/src/main.ts'
+    ],
     rules: {
       'no-console': 'error'
     }
   },
   {
-    files: ['packages/core/src/**/*.ts'],
+    files: ['packages/core/src/**/*.ts', 'packages/server/src/**/*.ts'],
     ignores: [
       'packages/core/src/storage/sqlite/**/*.ts',
       'packages/core/src/llm/**/*.ts',
-      'packages/core/src/__tests__/**/*.ts'
+      'packages/core/src/__tests__/**/*.ts',
+      'packages/server/src/__tests__/**/*.ts'
     ],
     rules: {
       'no-restricted-imports': [
@@ -51,6 +57,8 @@ export default tseslint.config(
                 'drizzle-orm',
                 'drizzle-orm/*',
                 'better-sqlite3',
+                '@earendil-works/pi-ai',
+                '@earendil-works/pi-ai/*',
                 '@mariozechner/pi-ai',
                 '@mariozechner/pi-ai/*',
                 '**/storage/sqlite/schema*'
@@ -65,7 +73,7 @@ export default tseslint.config(
         'error',
         {
           selector:
-            'ImportExpression > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
+            'ImportExpression > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
           message:
             '业务层禁止通过动态 import() 绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
         }

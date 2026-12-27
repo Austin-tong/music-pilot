@@ -7,7 +7,7 @@ import type {
 } from '../index.js';
 
 describe('LlmGateway Seam (Provider 无关契约)', () => {
-  it('不依赖 @mariozechner/pi-ai 即可实现并调用 LlmGateway', async () => {
+  it('不依赖 @earendil-works/pi-ai 即可实现并调用 LlmGateway', async () => {
     const profile: LlmModelProfile = {
       profileId: 'local-default',
       provider: 'ollama',

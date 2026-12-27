@@ -14,9 +14,10 @@
     "db:migrate": "node dist/packages/core/src/storage/sqlite/cli-migrate.js"
   },
   "dependencies": {
-    "@mariozechner/pi-ai": "^0.73.1",
+    "@earendil-works/pi-ai": "^1.12.0",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.10",
     "zod": "^3.25.0"
   },
   "devDependencies": {
