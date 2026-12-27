@@ -6,9 +6,10 @@ export const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_LOGIN_MAX_ATTEMPTS = 5;
 export const DEFAULT_LOGIN_WINDOW_MS = 60 * 1000;
 export const DEFAULT_LOGIN_BLOCK_MS = 60 * 1000;
+export const DEFAULT_MAX_TRACKED_LOGIN_KEYS = 512;
 
 export interface ServerAuthOptions {
-  /** 可选管理员口令；为空或未设置时启用本机免登录模式。 */
+  /** 可选管理员口令；未设置、空串或纯空白时启用本机免登录模式。 */
   adminPassword?: string;
   /** 可选会话签名密钥；默认按实例随机生成 32 字节密钥。 */
   sessionSecret?: string | Buffer;
@@ -22,6 +23,8 @@ export interface ServerAuthOptions {
   loginWindowMs?: number;
   /** 触发限流后的封锁时长（毫秒）。 */
   loginBlockMs?: number;
+  /** 登录失败限流 Map 允许追踪的最大键数上限（防止无界增长）。 */
+  maxTrackedKeys?: number;
   /** 可注入时钟函数，便于测试过期与限流。 */
   now?: () => number;
 }
@@ -92,14 +95,25 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
- * 启动期安全防线：监听非回环地址时必须设置 MUSICPILOT_ADMIN_PASSWORD，
+ * 归一化管理员口令：未设置、空串或纯空白一律视为未配置；
+ * 有效非空白口令保留原始字符（不裁剪合法口令中的首尾空格）。
+ */
+export function normalizeAdminPassword(password: string | undefined): string | undefined {
+  if (!password || password.trim().length === 0) {
+    return undefined;
+  }
+  return password;
+}
+
+/**
+ * 启动期安全防线：监听非回环地址时必须设置有效的非空白 MUSICPILOT_ADMIN_PASSWORD，
  * 除非显式设置 MUSICPILOT_ALLOW_INSECURE_REMOTE=true。
  */
 export function validateAuthStartupConfig(input: AuthStartupValidationInput): void {
-  const hasPassword = Boolean(input.adminPassword && input.adminPassword.length > 0);
+  const hasPassword = normalizeAdminPassword(input.adminPassword) !== undefined;
   if (!isLoopbackHost(input.host) && !hasPassword && !input.allowInsecureRemote) {
     throw new Error(
-      `安全拒绝：绑定非回环地址 (${input.host}) 时必须配置 MUSICPILOT_ADMIN_PASSWORD；` +
+      `安全拒绝：绑定非回环地址 (${input.host}) 时必须配置有效的 MUSICPILOT_ADMIN_PASSWORD；` +
         '如确需在内网无口令运行，请显式设置 MUSICPILOT_ALLOW_INSECURE_REMOTE=true'
     );
   }
@@ -161,8 +175,7 @@ function isValidSessionPayload(value: unknown): value is SessionPayload {
  * - 配置 adminPassword 时启用签名 HttpOnly Cookie + Bearer Token 与登录失败速率限制。
  */
 export function createAuthController(options: ServerAuthOptions = {}): AuthController {
-  const adminPassword =
-    options.adminPassword && options.adminPassword.length > 0 ? options.adminPassword : undefined;
+  const adminPassword = normalizeAdminPassword(options.adminPassword);
   const enabled = adminPassword !== undefined;
   const mode: 'local' | 'password' = enabled ? 'password' : 'local';
   const cookieSecure = options.cookieSecure ?? false;
@@ -170,6 +183,7 @@ export function createAuthController(options: ServerAuthOptions = {}): AuthContr
   const maxLoginAttempts = options.maxLoginAttempts ?? DEFAULT_LOGIN_MAX_ATTEMPTS;
   const loginWindowMs = options.loginWindowMs ?? DEFAULT_LOGIN_WINDOW_MS;
   const loginBlockMs = options.loginBlockMs ?? DEFAULT_LOGIN_BLOCK_MS;
+  const maxTrackedKeys = Math.max(1, options.maxTrackedKeys ?? DEFAULT_MAX_TRACKED_LOGIN_KEYS);
   const now = options.now ?? (() => Date.now());
 
   const signingKey: Buffer = (() => {
@@ -195,14 +209,18 @@ export function createAuthController(options: ServerAuthOptions = {}): AuthContr
     }
   };
 
-  const pruneLoginAttempts = (currentTime: number): void => {
-    if (loginAttempts.size < 512) {
-      return;
-    }
+  const enforceLoginAttemptsCapacity = (currentTime: number): void => {
     for (const [key, entry] of loginAttempts) {
       if (entry.blockedUntil <= currentTime && currentTime - entry.windowStart > loginWindowMs) {
         loginAttempts.delete(key);
       }
+    }
+    while (loginAttempts.size >= maxTrackedKeys) {
+      const oldestKey = loginAttempts.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      loginAttempts.delete(oldestKey);
     }
   };
 
@@ -236,9 +254,13 @@ export function createAuthController(options: ServerAuthOptions = {}): AuthContr
 
   const recordLoginFailure = (clientKey: string): RateLimitCheckResult => {
     const currentTime = now();
-    pruneLoginAttempts(currentTime);
     const existing = loginAttempts.get(clientKey);
     if (!existing || currentTime - existing.windowStart > loginWindowMs) {
+      if (existing) {
+        loginAttempts.delete(clientKey);
+      } else {
+        enforceLoginAttemptsCapacity(currentTime);
+      }
       const blockedUntil = maxLoginAttempts <= 1 ? currentTime + loginBlockMs : 0;
       loginAttempts.set(clientKey, {
         failures: 1,
@@ -255,13 +277,17 @@ export function createAuthController(options: ServerAuthOptions = {}): AuthContr
     }
 
     existing.failures += 1;
+    // 更新插入顺序实现 LRU 淘汰，确保高频攻击 IP 不被轻易挤出
+    loginAttempts.delete(clientKey);
     if (existing.failures >= maxLoginAttempts) {
       existing.blockedUntil = currentTime + loginBlockMs;
+      loginAttempts.set(clientKey, existing);
       return {
         allowed: false,
         retryAfterSeconds: Math.max(1, Math.ceil(loginBlockMs / 1000))
       };
     }
+    loginAttempts.set(clientKey, existing);
     return { allowed: true, retryAfterSeconds: 0 };
   };
 

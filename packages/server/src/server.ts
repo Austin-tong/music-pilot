@@ -168,13 +168,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const auth = createAuthController(deps.auth);
   const app = Fastify({ logger: deps.logger ?? false });
 
-  // 自托管鉴权拦截：/health 与 /v1/auth/* 公开，其余 /v1/* 在启用管理员口令时必须校验会话
-  app.addHook('preHandler', async (request, reply) => {
+  // 自托管鉴权拦截：在 onRequest 阶段（请求体解析前）执行，
+  // 路径前缀归一化小写比较，确保空 JSON 请求体与 /V1/* 均优先返回 401 UNAUTHORIZED
+  app.addHook('onRequest', async (request, reply) => {
     if (!auth.enabled) {
       return;
     }
-    const pathname = getRequestPathname(request.url);
-    if (!pathname.startsWith('/v1/') || PUBLIC_AUTH_PATHS.has(pathname)) {
+    const normalizedPathname = getRequestPathname(request.url).toLowerCase();
+    if (!normalizedPathname.startsWith('/v1/') || PUBLIC_AUTH_PATHS.has(normalizedPathname)) {
       return;
     }
     if (!auth.isRequestAuthenticated(request)) {

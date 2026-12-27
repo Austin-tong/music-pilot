@@ -57,12 +57,22 @@ docker run --rm \
   alpine tar czf /backup/music-pilot-backup-$(date +%Y%m%d).tar.gz -C /data .
 docker compose start music-pilot
 
-# 恢复
-docker compose stop music-pilot
+# 恢复（先解压到暂存目录并校验 SQLite 文件头与可读性，通过后才原子替换原库并清理旧 WAL/SHM；
+# 任一步失败都会保留原库且保持服务停止，切勿无条件自动启动）
+docker compose stop music-pilot && \
 docker run --rm \
   -v music-pilot-data:/data \
-  -v "$(pwd)":/backup \
-  alpine sh -c "rm -f /data/music-pilot.sqlite* && tar xzf /backup/music-pilot-backup-YYYYMMDD.tar.gz -C /data"
+  -v "$(pwd)":/backup:ro \
+  alpine sh -eu -c '
+    stage=/data/.restore-tmp
+    rm -rf "$stage" && mkdir -p "$stage"
+    trap "rm -rf \"$stage\"" EXIT
+    tar xzf /backup/music-pilot-backup-YYYYMMDD.tar.gz -C "$stage"
+    test -s "$stage/music-pilot.sqlite"
+    test "$(head -c 15 "$stage/music-pilot.sqlite")" = "SQLite format 3"
+    mv -f "$stage/music-pilot.sqlite" /data/music-pilot.sqlite
+    rm -f /data/music-pilot.sqlite-wal /data/music-pilot.sqlite-shm
+  ' && \
 docker compose start music-pilot
 ```
 

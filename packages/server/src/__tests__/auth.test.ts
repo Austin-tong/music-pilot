@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -11,8 +12,12 @@ import {
   SyncPipeline
 } from '../../../core/src/index.js';
 import {
+  createAuthController,
   createServer,
+  DEFAULT_MAX_TRACKED_LOGIN_KEYS,
   isLoopbackHost,
+  normalizeAdminPassword,
+  resolveLlmGatewayFromEnv,
   SESSION_COOKIE_NAME,
   validateAuthStartupConfig
 } from '../index.js';
@@ -269,5 +274,149 @@ describe('可选管理员口令鉴权与启动安全防线 (ADR-0003)', () => {
     expect(() =>
       validateAuthStartupConfig({ host: '0.0.0.0', allowInsecureRemote: true })
     ).not.toThrow();
+
+    // P1 回归：空串或纯空白口令一律视为未配置有效口令，必须拒绝非回环绑定
+    expect(normalizeAdminPassword(undefined)).toBeUndefined();
+    expect(normalizeAdminPassword('')).toBeUndefined();
+    expect(normalizeAdminPassword('   \t\n  ')).toBeUndefined();
+    expect(normalizeAdminPassword('  keep spaces  ')).toBe('  keep spaces  ');
+    expect(() => validateAuthStartupConfig({ host: '0.0.0.0', adminPassword: '' })).toThrow(
+      /MUSICPILOT_ADMIN_PASSWORD/
+    );
+    expect(() => validateAuthStartupConfig({ host: '0.0.0.0', adminPassword: '   \t  ' })).toThrow(
+      /MUSICPILOT_ADMIN_PASSWORD/
+    );
+
+    // 有效口令保留原始空格，不裁剪合法口令字符
+    const spacedAuth = createAuthController({ adminPassword: '  keep spaces  ' });
+    expect(spacedAuth.enabled).toBe(true);
+    expect(spacedAuth.verifyPassword('  keep spaces  ')).toBe(true);
+    expect(spacedAuth.verifyPassword('keep spaces')).toBe(false);
+  });
+
+  it('P2/P3 回归：鉴权在 onRequest 阶段执行，空 JSON POST 与 /V1/* 大小写路径均返回 401', async () => {
+    server = buildServer({ adminPassword: ADMIN_PASSWORD });
+
+    const emptyJsonPost = await server.inject({
+      method: 'POST',
+      url: '/v1/vault/ingest',
+      headers: { 'content-type': 'application/json' },
+      payload: ''
+    });
+    expect(emptyJsonPost.statusCode).toBe(401);
+    expect(emptyJsonPost.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+
+    const upperCaseGet = await server.inject({
+      method: 'GET',
+      url: '/V1/vault/tracks'
+    });
+    expect(upperCaseGet.statusCode).toBe(401);
+    expect(upperCaseGet.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+
+    const mixedCaseGet = await server.inject({
+      method: 'GET',
+      url: '/v1/VAULT/tracks'
+    });
+    expect(mixedCaseGet.statusCode).toBe(401);
+    expect(mixedCaseGet.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+  });
+
+  it('P2 回归：loginAttempts 限流 Map 遵守硬容量上限（默认 512，LRU 淘汰最旧键）', () => {
+    expect(DEFAULT_MAX_TRACKED_LOGIN_KEYS).toBe(512);
+    const auth = createAuthController({
+      adminPassword: ADMIN_PASSWORD,
+      maxLoginAttempts: 2,
+      loginBlockMs: 60_000,
+      maxTrackedKeys: 512
+    });
+
+    // 连续触发 600 个不同 IP 失败：前 88 个最旧 IP 应被淘汰，最新 IP 仍受限流保护
+    for (let i = 0; i < 600; i += 1) {
+      auth.recordLoginFailure(`10.0.0.${i}`);
+    }
+
+    // 最旧 IP 已被淘汰，再次失败仍处于允许重试状态（第 1 次失败，未触发 2 次封锁）
+    expect(auth.checkLoginRateLimit('10.0.0.0').allowed).toBe(true);
+    expect(auth.recordLoginFailure('10.0.0.0').allowed).toBe(true);
+
+    // 最新 IP 仍在容量内，第 2 次失败应立即触发封锁
+    expect(auth.recordLoginFailure('10.0.0.599').allowed).toBe(false);
+    expect(auth.checkLoginRateLimit('10.0.0.599').allowed).toBe(false);
+  });
+
+  it('P3 回归：BYOK 环境变量与 PiAiLlmGateway 接线对齐且不泄露 apiKey', () => {
+    expect(resolveLlmGatewayFromEnv({})).toBeUndefined();
+    expect(resolveLlmGatewayFromEnv({ MUSICPILOT_LLM_MODEL: '   ' })).toBeUndefined();
+
+    const gateway = resolveLlmGatewayFromEnv({
+      MUSICPILOT_LLM_PROVIDER: 'openai',
+      MUSICPILOT_LLM_MODEL: 'gpt-4o-mini',
+      MUSICPILOT_LLM_BASE_URL: 'https://api.openai.com/v1',
+      MUSICPILOT_LLM_API_KEY: 'sk-never-leak-this-key'
+    });
+    expect(gateway).toBeDefined();
+    const profiles = gateway?.listConfiguredProfiles() ?? [];
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0]).toMatchObject({
+      profileId: 'default-byok',
+      provider: 'openai',
+      modelId: 'gpt-4o-mini',
+      isLocal: false,
+      baseUrl: 'https://api.openai.com/v1'
+    });
+    expect(JSON.stringify(profiles)).not.toContain('sk-never-leak-this-key');
+  });
+
+  it('P1 回归：恢复脚本先暂存校验归档，损坏归档不会删除原库', () => {
+    const restoreDir = mkdtempSync(join(tmpdir(), 'music-pilot-restore-test-'));
+    try {
+      const dataDir = join(restoreDir, 'data');
+      const backupDir = join(restoreDir, 'backup');
+      const srcDir = join(restoreDir, 'src');
+      execFileSync('mkdir', ['-p', dataDir, backupDir, srcDir]);
+
+      const originalDb = join(dataDir, 'music-pilot.sqlite');
+      writeFileSync(originalDb, 'SQLite format 3\0original-data');
+      writeFileSync(`${originalDb}-wal`, 'stale-wal');
+      writeFileSync(`${originalDb}-shm`, 'stale-shm');
+
+      // 构造损坏归档（不是有效 SQLite 头）
+      writeFileSync(join(srcDir, 'music-pilot.sqlite'), 'not-a-sqlite-file');
+      const badTar = join(backupDir, 'bad.tar.gz');
+      execFileSync('tar', ['czf', badTar, '-C', srcDir, 'music-pilot.sqlite']);
+
+      const restoreScript = `
+        stage="$DATA_DIR/.restore-tmp"
+        rm -rf "$stage" && mkdir -p "$stage"
+        trap 'rm -rf "$stage"' EXIT
+        tar xzf "$BACKUP_TAR" -C "$stage"
+        test -s "$stage/music-pilot.sqlite"
+        test "$(head -c 15 "$stage/music-pilot.sqlite")" = "SQLite format 3"
+        mv -f "$stage/music-pilot.sqlite" "$DATA_DIR/music-pilot.sqlite"
+        rm -f "$DATA_DIR/music-pilot.sqlite-wal" "$DATA_DIR/music-pilot.sqlite-shm"
+      `;
+
+      const badResult = spawnSync('sh', ['-eu', '-c', restoreScript], {
+        env: { ...process.env, DATA_DIR: dataDir, BACKUP_TAR: badTar }
+      });
+      expect(badResult.status).not.toBe(0);
+      expect(readFileSync(originalDb, 'utf8')).toBe('SQLite format 3\0original-data');
+      expect(existsSync(`${originalDb}-wal`)).toBe(true);
+
+      // 构造有效归档
+      writeFileSync(join(srcDir, 'music-pilot.sqlite'), 'SQLite format 3\0restored-data');
+      const goodTar = join(backupDir, 'good.tar.gz');
+      execFileSync('tar', ['czf', goodTar, '-C', srcDir, 'music-pilot.sqlite']);
+
+      const goodResult = spawnSync('sh', ['-eu', '-c', restoreScript], {
+        env: { ...process.env, DATA_DIR: dataDir, BACKUP_TAR: goodTar }
+      });
+      expect(goodResult.status).toBe(0);
+      expect(readFileSync(originalDb, 'utf8')).toBe('SQLite format 3\0restored-data');
+      expect(existsSync(`${originalDb}-wal`)).toBe(false);
+      expect(existsSync(`${originalDb}-shm`)).toBe(false);
+    } finally {
+      rmSync(restoreDir, { recursive: true, force: true });
+    }
   });
 });

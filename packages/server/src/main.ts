@@ -9,6 +9,7 @@ import {
 } from '../../core/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
 import { validateAuthStartupConfig } from './auth.js';
+import { resolveLlmGatewayFromEnv } from './llm-config.js';
 import { createServer } from './server.js';
 
 function start(): void {
@@ -38,7 +39,13 @@ function start(): void {
 
   const cipher = AesGcmSecretCipher.fromBase64Key(masterKey);
   const vaultStore = new SqliteVaultStore({ dbPath, cipher });
-  const trackResolver = new DefaultTrackResolver({ vaultStore });
+  const llmGateway = resolveLlmGatewayFromEnv({
+    MUSICPILOT_LLM_PROVIDER: process.env['MUSICPILOT_LLM_PROVIDER'],
+    MUSICPILOT_LLM_MODEL: process.env['MUSICPILOT_LLM_MODEL'],
+    MUSICPILOT_LLM_BASE_URL: process.env['MUSICPILOT_LLM_BASE_URL'],
+    MUSICPILOT_LLM_API_KEY: process.env['MUSICPILOT_LLM_API_KEY']
+  });
+  const trackResolver = new DefaultTrackResolver({ vaultStore, llmGateway });
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
   const targetAdapters = { apple_music: appleMusicAdapter };

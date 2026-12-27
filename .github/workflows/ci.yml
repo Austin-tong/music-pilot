@@ -39,3 +39,72 @@ jobs:
 
       - name: Vitest 单元、持久化与性能基准测试
         run: npm test
+
+  docker-smoke:
+    name: docker-smoke（单容器构建 / 鉴权 / 重启持久化冒烟）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建 Docker 镜像并打印体积
+        run: |
+          docker build -t music-pilot:ci .
+          docker images music-pilot:ci
+
+      - name: 启动容器并验证健康检查、鉴权防线与重启持久化
+        env:
+          CONTAINER_NAME: music-pilot-ci-smoke
+          VOLUME_NAME: music-pilot-ci-data
+        run: |
+          set -euo pipefail
+          MASTER_KEY="$(openssl rand -base64 32)"
+          ADMIN_PASSWORD="$(openssl rand -hex 16)"
+
+          docker volume create "$VOLUME_NAME"
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p 127.0.0.1:8730:8730 \
+            -v "$VOLUME_NAME:/data" \
+            -e "MUSICPILOT_MASTER_KEY=$MASTER_KEY" \
+            -e "MUSICPILOT_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
+            music-pilot:ci
+
+          wait_health() {
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8730/health >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            docker logs "$CONTAINER_NAME" || true
+            return 1
+          }
+
+          wait_health
+
+          # 未登录访问业务接口（含大小写绕过与空 JSON 请求体）必须返回 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8730/v1/vault/tracks)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8730/V1/vault/tracks)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '' http://127.0.0.1:8730/v1/vault/ingest)" = "401"
+
+          # 登录获取 Bearer Token 并访问业务接口
+          LOGIN_JSON="$(curl -fsS -X POST http://127.0.0.1:8730/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
+          TOKEN="$(printf '%s' "$LOGIN_JSON" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks)" = "200"
+
+          # 重启容器后验证健康探活与重新登录访问持久化数据正常
+          docker restart "$CONTAINER_NAME"
+          wait_health
+          LOGIN_JSON_2="$(curl -fsS -X POST http://127.0.0.1:8730/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
+          TOKEN_2="$(printf '%s' "$LOGIN_JSON_2" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN_2" http://127.0.0.1:8730/v1/vault/tracks)" = "200"
+
+      - name: 清理测试容器与临时卷
+        if: always()
+        run: |
+          docker rm -f music-pilot-ci-smoke || true
+          docker volume rm -f music-pilot-ci-data || true
