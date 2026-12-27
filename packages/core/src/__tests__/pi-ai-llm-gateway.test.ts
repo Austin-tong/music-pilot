@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it, vi } from 'vitest';
 import { PiAiLlmGateway, ValidationError, type PiAiExecutorInput } from '../index.js';
@@ -231,5 +232,113 @@ describe('PiAiLlmGateway', () => {
           defaultProfileId: 'unknown'
         })
     ).toThrow(ValidationError);
+  });
+
+  it('回归：defaultProfileId 统一 trim 匹配且保留 cachedInputTokens', async () => {
+    const gateway = new PiAiLlmGateway({
+      profiles: [
+        {
+          profileId: '  local-trim  ',
+          provider: 'ollama',
+          modelId: 'qwen2.5:7b',
+          label: 'Local Trim',
+          isLocal: true,
+          baseUrl: 'http://127.0.0.1:11434/v1'
+        }
+      ],
+      defaultProfileId: '  local-trim  ',
+      executor: () =>
+        Promise.resolve(
+          makeAssistantMessage({
+            usage: {
+              input: 25,
+              output: 10,
+              cacheRead: 75,
+              cacheWrite: 0,
+              totalTokens: 110,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+            }
+          })
+        )
+    });
+
+    const res = await gateway.completeWithTools({
+      messages: [{ role: 'user', content: 'hello' }]
+    });
+    expect(res.usage.inputTokens).toBe(100);
+    expect(res.usage.cachedInputTokens).toBe(75);
+    expect(res.usage.outputTokens).toBe(10);
+  });
+
+  it('回归：provider=openai 指定自定义 baseUrl 时走 /v1/chat/completions 而非 /v1/responses', async () => {
+    let seenPath = '';
+    let seenAuth = '';
+    const httpServer = createServer((req, res) => {
+      seenPath = req.url ?? '';
+      seenAuth = req.headers.authorization ?? '';
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'gpt-4o-mini',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }]
+        })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'gpt-4o-mini',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+            prompt_tokens_details: { cached_tokens: 75 }
+          }
+        })}\n\n`
+      );
+      res.end('data: [DONE]\n\n');
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const addr = httpServer.address();
+    if (!addr || typeof addr === 'string') {
+      httpServer.close();
+      throw new Error('loopback server address unavailable');
+    }
+
+    try {
+      const gateway = new PiAiLlmGateway({
+        profiles: [
+          {
+            profileId: 'compat-openai',
+            provider: 'openai',
+            modelId: 'gpt-4o-mini',
+            label: 'Compat OpenAI',
+            isLocal: false,
+            api: 'openai-completions',
+            baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+            apiKey: 'sk-compat-key'
+          }
+        ]
+      });
+
+      const res = await gateway.completeWithTools({
+        messages: [{ role: 'user', content: 'hi' }]
+      });
+      expect(seenPath).toBe('/v1/chat/completions');
+      expect(seenAuth).toBe('Bearer sk-compat-key');
+      expect(res.text).toBe('OK');
+      expect(res.usage.inputTokens).toBe(100);
+      expect(res.usage.cachedInputTokens).toBe(75);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        httpServer.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
   });
 });

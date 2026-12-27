@@ -1,4 +1,5 @@
 import {
+  createModels,
   createProvider,
   envApiKeyAuth,
   type Api,
@@ -223,6 +224,10 @@ function sanitizeProfile(profile: LlmProfileConfig): LlmModelProfile {
   };
 }
 
+function isCompatProfile(profile: LlmProfileConfig): boolean {
+  return profile.isLocal || Boolean(profile.baseUrl) || profile.api === 'openai-completions';
+}
+
 function buildCustomModel(profile: LlmProfileConfig): Model<Api> {
   const api: Api = profile.api ?? 'openai-completions';
   const baseUrl = profile.baseUrl ?? 'http://127.0.0.1:11434/v1';
@@ -251,9 +256,11 @@ export class PiAiLlmGateway implements LlmGateway {
   private readonly executor: PiAiExecutor | undefined;
   private readonly timeoutMs: number | undefined;
   private readonly models: MutableModels;
+  private readonly compatModels: MutableModels;
 
   constructor(options: PiAiLlmGatewayOptions) {
     this.models = builtinModels();
+    this.compatModels = createModels();
     this.executor = options.executor;
     this.timeoutMs = options.timeoutMs;
 
@@ -276,11 +283,11 @@ export class PiAiLlmGateway implements LlmGateway {
       };
       this.profiles.set(profile.profileId, profile);
 
-      // 本地或自定义 OpenAI-compatible 档案在 Models 注册表中动态挂载
-      if (profile.isLocal || profile.baseUrl) {
+      // 自定义 OpenAI-compatible / 本地档案独立挂载到 compatModels，避免被内置 openai Provider 劫持到 /v1/responses
+      if (isCompatProfile(profile)) {
         const customModel = buildCustomModel(profile);
-        if (!this.models.getProvider(profile.provider)) {
-          this.models.setProvider(
+        if (!this.compatModels.getProvider(profile.provider)) {
+          this.compatModels.setProvider(
             createProvider({
               id: profile.provider,
               name: profile.label,
@@ -295,13 +302,15 @@ export class PiAiLlmGateway implements LlmGateway {
       }
     }
 
-    if (options.defaultProfileId) {
-      if (!this.profiles.has(options.defaultProfileId)) {
+    if (options.defaultProfileId !== undefined) {
+      const trimmedDefault = options.defaultProfileId.trim();
+      if (!trimmedDefault || !this.profiles.has(trimmedDefault)) {
         throw new ValidationError(`默认 LLM 档案不存在: ${options.defaultProfileId}`);
       }
-      this.defaultProfileId = options.defaultProfileId;
+      this.defaultProfileId = trimmedDefault;
     } else {
-      this.defaultProfileId = options.profiles[0]?.profileId;
+      const firstKey = this.profiles.keys().next();
+      this.defaultProfileId = firstKey.done ? undefined : firstKey.value;
     }
   }
 
@@ -316,7 +325,7 @@ export class PiAiLlmGateway implements LlmGateway {
     const apiKey = profile.apiKey ?? (profile.isLocal ? 'local-no-key' : undefined);
     const startedAt = performance.now();
 
-    const message = await this.invokeModel({
+    const message = await this.invokeModel(profile, {
       model,
       context,
       apiKey,
@@ -328,6 +337,10 @@ export class PiAiLlmGateway implements LlmGateway {
 
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
     const { text, toolCalls } = extractTextAndToolCalls(message);
+    const cachedInputTokens = Math.max(0, Math.round(message.usage.cacheRead ?? 0));
+    const cacheWriteTokens = Math.max(0, Math.round(message.usage.cacheWrite ?? 0));
+    const uncachedInputTokens = Math.max(0, Math.round(message.usage.input ?? 0));
+    const inputTokens = uncachedInputTokens + cachedInputTokens + cacheWriteTokens;
 
     return {
       text,
@@ -336,7 +349,8 @@ export class PiAiLlmGateway implements LlmGateway {
       usage: {
         modelProvider: profile.provider,
         modelId: profile.modelId,
-        inputTokens: Math.max(0, Math.round(message.usage.input)),
+        inputTokens,
+        ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
         outputTokens: Math.max(0, Math.round(message.usage.output)),
         latencyMs
       }
@@ -385,7 +399,7 @@ export class PiAiLlmGateway implements LlmGateway {
   }
 
   private resolveProfile(profileId?: string): LlmProfileConfig {
-    const key = profileId ?? this.defaultProfileId;
+    const key = profileId !== undefined ? profileId.trim() : this.defaultProfileId;
     if (!key) {
       throw new ValidationError('未配置任何 LLM 模型档案');
     }
@@ -397,7 +411,7 @@ export class PiAiLlmGateway implements LlmGateway {
   }
 
   private resolveModel(profile: LlmProfileConfig): Model<Api> {
-    if (profile.isLocal || profile.baseUrl) {
+    if (isCompatProfile(profile)) {
       return buildCustomModel(profile);
     }
 
@@ -422,11 +436,12 @@ export class PiAiLlmGateway implements LlmGateway {
     };
   }
 
-  private async invokeModel(input: PiAiExecutorInput): Promise<AssistantMessage> {
+  private async invokeModel(profile: LlmProfileConfig, input: PiAiExecutorInput): Promise<AssistantMessage> {
     if (this.executor) {
       return this.executor(input);
     }
-    return this.models.completeSimple(input.model, input.context, {
+    const registry = isCompatProfile(profile) ? this.compatModels : this.models;
+    return registry.completeSimple(input.model, input.context, {
       apiKey: input.apiKey,
       maxTokens: input.maxTokens,
       temperature: input.temperature,

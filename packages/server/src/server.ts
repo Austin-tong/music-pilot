@@ -4,6 +4,7 @@ import {
   AuthExpiredError,
   ConflictError,
   DomainError,
+  EntitlementDeniedError,
   NotFoundError,
   RateLimitedError,
   ValidationError,
@@ -91,6 +92,22 @@ function toAdapterMap(
   return map;
 }
 
+const MAX_SYNC_PAGES_PER_RUN = 20;
+
+function isFastifyBadRequestError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as { code?: unknown; statusCode?: unknown };
+  return (
+    err.code === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
+    err.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
+    err.code === 'FST_ERR_CTP_INVALID_CONTENT_LENGTH' ||
+    err.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE' ||
+    err.statusCode === 400
+  );
+}
+
 function sendError(reply: FastifyReply, statusCode: number, code: string, message: string) {
   return reply.code(statusCode).send({
     error: { code, message }
@@ -110,6 +127,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     if (error instanceof ValidationError) {
       return sendError(reply, 400, error.code, error.message);
     }
+    if (error instanceof EntitlementDeniedError) {
+      return sendError(reply, 403, error.code, error.message);
+    }
     if (error instanceof NotFoundError) {
       return sendError(reply, 404, error.code, error.message);
     }
@@ -117,18 +137,21 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return sendError(reply, 409, error.code, error.message);
     }
     if (error instanceof AuthExpiredError) {
-      return sendError(reply, 401, error.code, error.message);
+      return sendError(reply, 401, error.code, '目标平台授权已过期，请重新连接');
     }
     if (error instanceof RateLimitedError) {
-      return sendError(reply, 429, error.code, error.message);
+      return sendError(reply, 429, error.code, '平台请求触发限流，请稍后重试');
     }
     if (error instanceof DomainError) {
       const status = error.code === 'ENTITLEMENT_DENIED' ? 403 : 400;
       return sendError(reply, status, error.code, error.message);
     }
+    if (isFastifyBadRequestError(error)) {
+      return sendError(reply, 400, 'VALIDATION_ERROR', '请求体格式不合法，请检查 JSON 内容');
+    }
 
-    const message = error instanceof Error ? error.message : '服务内部错误';
-    return sendError(reply, 500, 'INTERNAL_ERROR', message);
+    // 严禁将未知/上游原始错误消息（可能包含 token/凭据）直接返回给 HTTP 客户端
+    return sendError(reply, 500, 'INTERNAL_ERROR', '服务内部错误，请稍后重试');
   });
 
   app.setNotFoundHandler((_request, reply) => {
@@ -266,34 +289,60 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       body.targetPlatform ?? deps.syncPipeline.listTargetPlatforms()[0] ?? 'apple_music';
 
     const batches = [];
+    let anyHasMore = false;
+    let lastNextCursor: string | null = null;
     for (const sourceAdapter of candidateSources) {
       const account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
       if (!account || account.status !== 'connected') {
         continue;
       }
-      const page = await sourceAdapter.fetchLikesSince(account, account.cursor);
-      const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
-        targetPlatform,
-        dryRun: body.dryRun,
-        allowAgentFallback: body.allowAgentFallback,
-        maxAgentTurns: body.maxAgentTurns
-      });
-      if (!body.dryRun && page.nextCursor !== null) {
-        deps.vaultStore.saveAccount({
-          id: account.id,
-          userId: account.userId,
-          platform: account.platform,
-          status: account.status,
-          plaintextCredentials: account.credentials,
-          cursor: page.nextCursor,
-          lastVerifiedAt: account.lastVerifiedAt
+
+      let cursor = account.cursor;
+      for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
+        const page = await sourceAdapter.fetchLikesSince(account, cursor);
+        const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
+          targetPlatform,
+          dryRun: body.dryRun,
+          allowAgentFallback: body.allowAgentFallback,
+          maxAgentTurns: body.maxAgentTurns
         });
+        batches.push(batchResult);
+
+        // 发生 AuthExpiredError 熔断时严禁推进游标，确保重连后不会跳过未处理曲目
+        if (batchResult.abortedByAuthExpired) {
+          anyHasMore = true;
+          lastNextCursor = cursor;
+          break;
+        }
+
+        if (!body.dryRun && page.nextCursor !== null) {
+          deps.vaultStore.saveAccount({
+            id: account.id,
+            userId: account.userId,
+            platform: account.platform,
+            status: account.status,
+            plaintextCredentials: account.credentials,
+            cursor: page.nextCursor,
+            lastVerifiedAt: account.lastVerifiedAt
+          });
+        }
+
+        cursor = page.nextCursor;
+        lastNextCursor = page.nextCursor;
+
+        if (!page.hasMore || page.nextCursor === null) {
+          break;
+        }
+        if (pageIndex === MAX_SYNC_PAGES_PER_RUN - 1) {
+          anyHasMore = true;
+        }
       }
-      batches.push(batchResult);
     }
 
     return reply.send({
       status: batches.length > 0 ? 'completed' : 'no_connected_sources',
+      hasMore: anyHasMore,
+      nextCursor: lastNextCursor,
       batches
     });
   });

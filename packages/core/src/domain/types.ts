@@ -32,6 +32,7 @@ export interface UsageMetrics {
   modelProvider: string | null;
   modelId: string | null;
   inputTokens: number;
+  cachedInputTokens?: number;
   outputTokens: number;
   latencyMs: number;
 }

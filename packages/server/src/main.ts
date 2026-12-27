@@ -48,8 +48,8 @@ function start(): void {
   });
 
   server.listen({ host, port }).then(
-    () => {
-      console.log(`music-pilot server listening on http://${host}:${port}`);
+    (address) => {
+      console.log(`music-pilot server listening on ${address}`);
     },
     (error: unknown) => {
       console.error('服务启动失败:', error);

@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AesGcmSecretCipher,
   AuthExpiredError,
+  ConflictError,
   DefaultTrackResolver,
+  DomainError,
+  EntitlementDeniedError,
   OpenSourceEntitlementGate,
+  ResolverAuthExpiredError,
   SqliteVaultStore,
   SyncPipeline,
+  ValidationError,
   type SourceTrackCandidate,
   type TargetAdapter,
   type TargetCatalogTrack
@@ -285,5 +290,262 @@ describe('SyncPipeline 编排与不变量', () => {
     const detail = vault.getTrackDetail(USER_ID, canonicalId);
     expect(detail?.targetItems[0]?.platformTrackId).toBe('am-manual-999');
     expect(addSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('回归：整批前置校验非法 ISRC 零副作用，且异常消息不泄露凭据', async () => {
+    const searchSpy = vi.fn(() => Promise.resolve([] as TargetCatalogTrack[]));
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: searchSpy,
+      addToLibrary: (_acc, id) =>
+        Promise.reject(new Error(`write failed token=SECRET-${id}`))
+    };
+
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    await expect(
+      pipeline.ingestAndSync(
+        USER_ID,
+        [
+          trackCandidate('qs-ok', '晴天', '周杰伦', 'CNZ120300001'),
+          trackCandidate('qs-bad', '坏曲目', '周杰伦', 'INVALID-ISRC')
+        ],
+        { targetPlatform: 'apple_music', allowAgentFallback: false }
+      )
+    ).rejects.toThrow(ValidationError);
+    expect(searchSpy).not.toHaveBeenCalled();
+
+    // 写入异常脱敏
+    searchSpy.mockResolvedValueOnce([
+      {
+        platform: 'apple_music',
+        catalogTrackId: 'am-leak',
+        title: '晴天',
+        artist: '周杰伦',
+        album: null,
+        releaseYear: 1899, // 同时覆盖脏年份清洗不中断批次
+        isrc: 'CNZ120300001',
+        url: null,
+        variantKind: 'original'
+      }
+    ]);
+    const res = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-ok', '晴天', '周杰伦', 'CNZ120300001')],
+      { targetPlatform: 'apple_music', allowAgentFallback: false }
+    );
+    expect(res.failed).toBe(1);
+    expect(res.results[0]?.reason).not.toContain('SECRET');
+    const events = vault.listSyncEvents({ userId: USER_ID });
+    expect(events.items[0]?.reason).not.toContain('SECRET');
+  });
+
+  it('回归：非 connected 账户拒同步、EntitlementGate 覆盖三大入口', async () => {
+    const searchSpy = vi.fn(() => Promise.resolve([] as TargetCatalogTrack[]));
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: searchSpy,
+      addToLibrary: (_acc, id) =>
+        Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    };
+
+    vault.saveAccount({
+      userId: USER_ID,
+      platform: 'apple_music',
+      status: 'disconnected',
+      plaintextCredentials: JSON.stringify({ token: 'disc' })
+    });
+
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+    await expect(
+      pipeline.ingestAndSync(USER_ID, [trackCandidate('qs-1', '晴天', '周杰伦')], {
+        targetPlatform: 'apple_music',
+        allowAgentFallback: false
+      })
+    ).rejects.toThrow(DomainError);
+    expect(searchSpy).not.toHaveBeenCalled();
+
+    // EntitlementGate 拒绝三大写入口
+    const deniedPipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: {
+        checkSyncAllowance: () => ({ allowed: false, tier: 'free', remaining: 0, reason: 'quota exceeded' })
+      },
+      targetAdapters: { apple_music: targetAdapter }
+    });
+    await expect(
+      deniedPipeline.ingestAndSync(USER_ID, [trackCandidate('qs-1', '晴天', '周杰伦')], {
+        targetPlatform: 'apple_music'
+      })
+    ).rejects.toThrow(EntitlementDeniedError);
+    await expect(
+      deniedPipeline.rebindAndDeliver(USER_ID, 'non-existent', 'apple_music', 'am-1')
+    ).rejects.toThrow(EntitlementDeniedError);
+    await expect(
+      deniedPipeline.retryUnavailable(USER_ID, 'non-existent', 'apple_music')
+    ).rejects.toThrow(EntitlementDeniedError);
+  });
+
+  it('回归：无 ISRC 重复 unavailable 不产生孤儿档案、无来源重试不伪造 source item', async () => {
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: () => Promise.resolve([]),
+      addToLibrary: (_acc, id) =>
+        Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    };
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    const item = trackCandidate('qs-no-isrc', '无ISRC测试歌', '独立艺人');
+    const r1 = await pipeline.ingestAndSync(USER_ID, [item], {
+      targetPlatform: 'apple_music',
+      allowAgentFallback: false
+    });
+    const r2 = await pipeline.ingestAndSync(USER_ID, [item], {
+      targetPlatform: 'apple_music',
+      allowAgentFallback: false
+    });
+    expect(r1.results[0]?.canonicalTrackId).toBe(r2.results[0]?.canonicalTrackId);
+    expect(vault.queryTracks({ userId: USER_ID }).total).toBe(1);
+
+    // 无来源权威档案重试
+    const orphan = vault.upsertCanonicalTrack({
+      userId: USER_ID,
+      title: '纯权威曲目',
+      artist: '某歌手'
+    });
+    await pipeline.retryUnavailable(USER_ID, orphan.id, 'apple_music', {
+      allowAgentFallback: false
+    });
+    expect(vault.getTrackDetail(USER_ID, orphan.id)?.sourceItems).toHaveLength(0);
+  });
+
+  it('回归：rebind 冲突写前拦截 409、同目标幂等跳过、dryRun 零副作用', async () => {
+    const addSpy = vi.fn((_acc, id: string) =>
+      Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    );
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: (_acc, query) =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: query.includes('A') ? 'am-A' : 'am-B',
+            title: query.includes('A') ? '歌A' : '歌B',
+            artist: '歌手',
+            album: null,
+            releaseYear: 2020,
+            isrc: null,
+            url: null,
+            variantKind: 'original'
+          }
+        ]),
+      addToLibrary: addSpy
+    };
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    // dryRun 零副作用 + previewed 计数
+    const dry = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-A', '歌A', '歌手')],
+      { targetPlatform: 'apple_music', dryRun: true, allowAgentFallback: false }
+    );
+    expect(dry.previewed).toBe(1);
+    expect(dry.failed).toBe(0);
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(vault.queryTracks({ userId: USER_ID }).total).toBe(0);
+    expect(vault.listSyncEvents({ userId: USER_ID }).total).toBe(0);
+
+    // 真实入库 A 与 B
+    const batch = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-A', '歌A', '歌手'), trackCandidate('qs-B', '歌B', '歌手')],
+      { targetPlatform: 'apple_music', allowAgentFallback: false }
+    );
+    const idA = batch.results[0]?.canonicalTrackId ?? '';
+    expect(addSpy).toHaveBeenCalledTimes(2);
+
+    // 幂等 rebind 到同一目标跳过写入
+    const sameRebind = await pipeline.rebindAndDeliver(USER_ID, idA, 'apple_music', 'am-A');
+    expect(sameRebind.skippedWrite).toBe(true);
+    expect(addSpy).toHaveBeenCalledTimes(2);
+
+    // 冲突 rebind 到 B 的目标，写前抛 ConflictError 且不调 addToLibrary
+    await expect(
+      pipeline.rebindAndDeliver(USER_ID, idA, 'apple_music', 'am-B')
+    ).rejects.toThrow(ConflictError);
+    expect(addSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('回归：L3 ResolverAuthExpiredError 落库真实 agent 阶段与累计 token', async () => {
+    const pipeline = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: {
+        resolve: () =>
+          Promise.reject(
+            new ResolverAuthExpiredError(
+              'apple_music',
+              'agent',
+              {
+                modelProvider: 'openai',
+                modelId: 'gpt-4o-mini',
+                inputTokens: 150,
+                outputTokens: 45,
+                latencyMs: 320
+              },
+              'expired'
+            )
+          )
+      },
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: {
+        apple_music: {
+          id: 'apple_music',
+          checkAuth: () => Promise.resolve({ valid: false, accountLabel: null, expiresAt: null }),
+          searchCatalog: () => Promise.resolve([]),
+          addToLibrary: (_acc, id) =>
+            Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+        }
+      }
+    });
+
+    const res = await pipeline.ingestAndSync(
+      USER_ID,
+      [trackCandidate('qs-l3-auth', '过期曲目', '歌手')],
+      { targetPlatform: 'apple_music', allowAgentFallback: true }
+    );
+    expect(res.abortedByAuthExpired).toBe(true);
+    const events = vault.listSyncEvents({ userId: USER_ID });
+    expect(events.items[0]).toMatchObject({
+      resolutionStage: 'agent',
+      modelProvider: 'openai',
+      modelId: 'gpt-4o-mini',
+      inputTokens: 150,
+      outputTokens: 45
+    });
   });
 });

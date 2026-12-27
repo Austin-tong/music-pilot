@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AesGcmSecretCipher,
+  AuthExpiredError,
   DefaultTrackResolver,
   OpenSourceEntitlementGate,
   SqliteVaultStore,
@@ -273,5 +275,211 @@ describe('Fastify HTTP API (L2 契约 + L3 Live 真实 HTTP + 临时 SQLite)', (
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ status: 'no_sources_registered', batches: [] });
     await bareServer.close();
+  });
+
+  it('回归：非法 JSON 返回 400、非法 ISRC 返回 400、冲突换绑返回 409', async () => {
+    const invalidJsonRes = await fetch(`${baseUrl}/v1/vault/ingest`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{invalid-json'
+    });
+    expect(invalidJsonRes.status).toBe(400);
+    expect(await invalidJsonRes.json()).toMatchObject({
+      error: { code: 'VALIDATION_ERROR' }
+    });
+
+    const invalidIsrcRes = await fetch(`${baseUrl}/v1/vault/ingest`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetPlatform: 'apple_music',
+        items: [
+          {
+            platform: 'qishui',
+            platformTrackId: 'qs-bad-isrc',
+            title: '晴天',
+            artist: '周杰伦',
+            isrc: 'NOT-AN-ISRC'
+          }
+        ]
+      })
+    });
+    expect(invalidIsrcRes.status).toBe(400);
+    expect(await invalidIsrcRes.json()).toMatchObject({
+      error: { code: 'VALIDATION_ERROR' }
+    });
+
+    // 冲突换绑 409
+    const a = vault.upsertCanonicalTrack({ userId: 'local-user', title: 'A', artist: 'X' });
+    const b = vault.upsertCanonicalTrack({ userId: 'local-user', title: 'B', artist: 'Y' });
+    vault.linkPlatformItem({
+      userId: 'local-user',
+      canonicalTrackId: b.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-owned-by-b',
+      rawTitle: 'B',
+      rawArtist: 'Y',
+      syncStatus: 'synced'
+    });
+    const conflictRes = await fetch(`${baseUrl}/v1/vault/tracks/${a.id}/rebind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetPlatform: 'apple_music',
+        targetCatalogId: 'am-owned-by-b'
+      })
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toMatchObject({
+      error: { code: 'CONFLICT' }
+    });
+  });
+
+  it('回归：POST /v1/sync/run 多页续拉与熔断冻结游标', async () => {
+    vault.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ cookie: 'c' }),
+      cursor: 'start-cursor'
+    });
+
+    let call = 0;
+    const pagedSource: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      fetchLikesSince: () => {
+        call += 1;
+        if (call === 1) {
+          return Promise.resolve({
+            items: [
+              {
+                platform: 'qishui',
+                platformTrackId: 'qs-p1',
+                title: '晴天',
+                artist: '周杰伦',
+                album: null,
+                isrc: 'CNZ120300001',
+                durationMs: null,
+                url: null
+              }
+            ],
+            nextCursor: 'cursor-p2',
+            hasMore: true
+          });
+        }
+        return Promise.resolve({
+          items: [
+            {
+              platform: 'qishui',
+              platformTrackId: 'qs-p2',
+              title: '第二页触发过期',
+              artist: '周杰伦',
+              album: null,
+              isrc: null,
+              durationMs: null,
+              url: null
+            }
+          ],
+          nextCursor: 'cursor-p3',
+          hasMore: false
+        });
+      },
+      fetchAllLikesPaged: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+    };
+
+    const expiringTarget: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'ok', expiresAt: null }),
+      searchCatalog: (_acc, query) => {
+        if (query.includes('第二页')) {
+          return Promise.reject(new AuthExpiredError('apple_music', 'token=EXPIRED'));
+        }
+        return Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-p1',
+            title: '晴天',
+            artist: '周杰伦',
+            album: null,
+            releaseYear: 2003,
+            isrc: 'CNZ120300001',
+            url: null,
+            variantKind: 'original'
+          }
+        ]);
+      },
+      addToLibrary: (_acc, id) =>
+        Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+    };
+
+    const p = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: expiringTarget }
+    });
+    const s = createServer({
+      vaultStore: vault,
+      syncPipeline: p,
+      sourceAdapters: { qishui: pagedSource }
+    });
+
+    const runRes = await s.inject({
+      method: 'POST',
+      url: '/v1/sync/run',
+      payload: { targetPlatform: 'apple_music', allowAgentFallback: false }
+    });
+    expect(runRes.statusCode).toBe(200);
+    const body = runRes.json<{ hasMore: boolean; nextCursor: string; batches: unknown[] }>();
+    expect(body.batches).toHaveLength(2);
+    expect(body.hasMore).toBe(true);
+    // 第 1 页成功推进到 cursor-p2；第 2 页熔断必须冻结在 cursor-p2 而非推进到 cursor-p3
+    expect(body.nextCursor).toBe('cursor-p2');
+    expect(vault.getAccount('local-user', 'qishui')?.cursor).toBe('cursor-p2');
+    await s.close();
+  });
+
+  it('回归：CLI 启动 PORT=0 打印真实监听端口而非 :0', async () => {
+    const child = spawn(
+      process.execPath,
+      ['dist/packages/server/src/main.js'],
+      {
+        env: {
+          ...process.env,
+          HOST: '127.0.0.1',
+          PORT: '0',
+          MUSICPILOT_DB_PATH: join(tempDir, 'cli.db'),
+          MUSICPILOT_MASTER_KEY: Buffer.from(MASTER_KEY, 'hex').toString('base64')
+        }
+      }
+    );
+
+    const output = await new Promise<string>((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error(`timeout waiting for server listen log: ${buf}`));
+      }, 8_000);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('music-pilot server listening on')) {
+          clearTimeout(timer);
+          child.kill('SIGTERM');
+          resolve(buf);
+        }
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+      });
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    expect(output).toMatch(/music-pilot server listening on http:\/\/127\.0\.0\.1:[1-9]\d*/);
   });
 });

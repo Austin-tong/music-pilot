@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { AuthExpiredError } from '../domain/errors.js';
 import { variantKindSchema } from '../domain/schemas.js';
-import type { UsageMetrics, VariantKind } from '../domain/types.js';
+import type { ResolutionStage, UsageMetrics, VariantKind } from '../domain/types.js';
 import type { LlmGateway, LlmMessage, LlmToolDefinition } from '../seams/llm-gateway.js';
 import type { TargetAdapter, TargetCatalogTrack } from '../seams/target-adapter.js';
 import type {
@@ -19,6 +19,26 @@ export interface DefaultTrackResolverOptions {
   defaultMaxAgentTurns?: number;
 }
 
+/**
+ * 携带解析阶段与累计 token 用量的授权过期异常，
+ * 供 SyncPipeline 熔断时完整保留 L3 已消耗用量与真实阶段。
+ */
+export class ResolverAuthExpiredError extends AuthExpiredError {
+  readonly resolutionStage: ResolutionStage;
+  readonly usage: UsageMetrics;
+
+  constructor(
+    platform: string,
+    resolutionStage: ResolutionStage,
+    usage: UsageMetrics,
+    message = '目标平台授权已过期，请重新连接'
+  ) {
+    super(platform, message);
+    this.resolutionStage = resolutionStage;
+    this.usage = usage;
+  }
+}
+
 const searchToolArgsSchema = z.object({
   query: z.string().trim().min(1).max(200)
 });
@@ -32,7 +52,7 @@ const submitResolutionArgsSchema = z.discriminatedUnion('outcome', [
     canonicalAlbum: z.string().trim().min(1).nullable().optional(),
     canonicalIsrc: z.string().trim().min(1).nullable().optional(),
     canonicalReleaseYear: z.number().int().min(1900).max(2100).nullable().optional(),
-    canonicalVariantKind: variantKindSchema.default('original'),
+    canonicalVariantKind: variantKindSchema.optional(),
     sourceVariantKind: variantKindSchema.optional(),
     reason: z.string().trim().min(1)
   }),
@@ -211,13 +231,18 @@ export class DefaultTrackResolver implements TrackResolver {
       initialCandidates
     );
     if (deterministicMatch) {
+      const detectedCanonicalVariant = detectVariantKind(
+        deterministicMatch.track.title,
+        deterministicMatch.track.album,
+        deterministicMatch.track.variantKind
+      );
       return {
         kind: 'matched',
         resolutionStage: 'deterministic',
         canonical: buildCanonicalFromTarget(
           deterministicMatch.track,
           sourceItem,
-          deterministicMatch.track.variantKind
+          detectedCanonicalVariant
         ),
         sourceVariantKind,
         targetTrack: deterministicMatch.track,
@@ -325,16 +350,27 @@ export class DefaultTrackResolver implements TrackResolver {
       return null;
     }
 
-    // 1) ISRC 精准一致
+    const hasOriginalCandidate = candidates.some(
+      (candidate) =>
+        detectVariantKind(candidate.title, candidate.album, candidate.variantKind) === 'original'
+    );
+
+    // 1) ISRC 精准一致；若命中本身为变体且同检索结果存在原版，则交由 L3 执行原版归一
     if (normalizedSourceIsrc) {
       const isrcHit = candidates.find(
         (candidate) => normalizeIsrc(candidate.isrc) === normalizedSourceIsrc
       );
       if (isrcHit) {
-        return {
-          track: isrcHit,
-          reason: `ISRC 精准直配命中 (${normalizedSourceIsrc})`
-        };
+        const hitVariant = detectVariantKind(isrcHit.title, isrcHit.album, isrcHit.variantKind);
+        const shouldDeferToAgent =
+          (sourceVariantKind !== 'original' || hitVariant !== 'original') && hasOriginalCandidate;
+        if (!shouldDeferToAgent) {
+          return {
+            track: isrcHit,
+            reason: `ISRC 精准直配命中 (${normalizedSourceIsrc})`
+          };
+        }
+        return null;
       }
     }
 
@@ -407,12 +443,14 @@ export class DefaultTrackResolver implements TrackResolver {
     let modelProvider: string | null = null;
     let modelId: string | null = null;
     let inputTokens = 0;
+    let cachedInputTokens = 0;
     let outputTokens = 0;
 
     const buildUsage = (): UsageMetrics => ({
       modelProvider,
       modelId,
       inputTokens,
+      ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
       outputTokens,
       latencyMs: Math.max(0, Math.round(performance.now() - params.startedAt))
     });
@@ -449,12 +487,12 @@ export class DefaultTrackResolver implements TrackResolver {
           tools: AGENT_TOOLS,
           temperature: 0
         });
-      } catch (error) {
+      } catch {
         return {
           kind: 'unavailable',
           resolutionStage: 'agent',
           sourceVariantKind: params.sourceVariantKind,
-          reason: `Agent 调用失败: ${error instanceof Error ? error.message : String(error)}`,
+          reason: 'Agent 服务调用失败，请稍后重试',
           triedQueries: params.triedQueries,
           usage: buildUsage()
         };
@@ -463,6 +501,7 @@ export class DefaultTrackResolver implements TrackResolver {
       modelProvider = response.usage.modelProvider ?? modelProvider;
       modelId = response.usage.modelId ?? modelId;
       inputTokens += response.usage.inputTokens;
+      cachedInputTokens += response.usage.cachedInputTokens ?? 0;
       outputTokens += response.usage.outputTokens;
 
       if (response.stopReason === 'error') {
@@ -470,7 +509,7 @@ export class DefaultTrackResolver implements TrackResolver {
           kind: 'unavailable',
           resolutionStage: 'agent',
           sourceVariantKind: params.sourceVariantKind,
-          reason: `Agent 返回错误状态: ${response.text || 'unknown error'}`,
+          reason: 'Agent 返回错误状态，已安全降级',
           triedQueries: params.triedQueries,
           usage: buildUsage()
         };
@@ -481,9 +520,7 @@ export class DefaultTrackResolver implements TrackResolver {
           kind: 'unavailable',
           resolutionStage: 'agent',
           sourceVariantKind: params.sourceVariantKind,
-          reason: response.text
-            ? `Agent 未调用 submit_resolution: ${response.text.slice(0, 160)}`
-            : 'Agent 未提交结构化裁决',
+          reason: 'Agent 未提交结构化裁决',
           triedQueries: params.triedQueries,
           usage: buildUsage()
         };
@@ -518,14 +555,20 @@ export class DefaultTrackResolver implements TrackResolver {
             results = await params.targetAdapter.searchCatalog(params.targetAccount, query);
           } catch (error) {
             if (error instanceof AuthExpiredError) {
-              throw error;
+              throw new ResolverAuthExpiredError(
+                error.platform,
+                'agent',
+                buildUsage(),
+                '目标平台授权已过期，请重新连接'
+              );
             }
+            // 严禁将适配器原始异常消息（可能包含凭据/token）回传给 LLM
             messages.push({
               role: 'tool',
               toolCallId: toolCall.id,
               toolName: toolCall.name,
               content: JSON.stringify({
-                error: error instanceof Error ? error.message : String(error)
+                error: '目录检索失败，请稍后重试'
               })
             });
             continue;
@@ -583,20 +626,30 @@ export class DefaultTrackResolver implements TrackResolver {
             };
           }
 
-          const canonicalVariant = submission.canonicalVariantKind;
+          // 若目录候选自带有效 ISRC，强制以目录真实 ISRC 为准，防止 Agent 伪造冲突 ISRC
+          const targetIsrc = normalizeIsrc(targetTrack.isrc);
+          const resolvedIsrc =
+            targetIsrc ?? normalizeIsrc(submission.canonicalIsrc) ?? params.normalizedSourceIsrc;
+
+          // 若 Agent 省略 canonicalVariantKind，保留候选的真实变体类型而非静默标为 original
+          const detectedTargetVariant = detectVariantKind(
+            targetTrack.title,
+            targetTrack.album,
+            targetTrack.variantKind
+          );
+          const canonicalVariant = submission.canonicalVariantKind ?? detectedTargetVariant;
+
           return {
             kind: 'matched',
             resolutionStage: 'agent',
             canonical: {
-              isrc:
-                normalizeIsrc(submission.canonicalIsrc) ??
-                normalizeIsrc(targetTrack.isrc) ??
-                params.normalizedSourceIsrc,
+              isrc: resolvedIsrc,
               title: submission.canonicalTitle ?? targetTrack.title,
               artist: submission.canonicalArtist ?? targetTrack.artist,
-              album: submission.canonicalAlbum !== undefined
-                ? submission.canonicalAlbum
-                : (targetTrack.album ?? params.sourceItem.album),
+              album:
+                submission.canonicalAlbum !== undefined
+                  ? submission.canonicalAlbum
+                  : (targetTrack.album ?? params.sourceItem.album),
               releaseYear:
                 submission.canonicalReleaseYear !== undefined
                   ? submission.canonicalReleaseYear

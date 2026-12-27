@@ -1,10 +1,21 @@
-import { AuthExpiredError, DomainError, NotFoundError } from '../domain/errors.js';
+import { z } from 'zod';
+import {
+  AuthExpiredError,
+  ConflictError,
+  DomainError,
+  EntitlementDeniedError,
+  NotFoundError,
+  ValidationError
+} from '../domain/errors.js';
+import { platformIdSchema, variantKindSchema } from '../domain/schemas.js';
 import type {
   PlatformId,
   ResolutionStage,
   SyncStatus,
   UsageMetrics
 } from '../domain/types.js';
+import { ResolverAuthExpiredError } from '../resolver/default-track-resolver.js';
+import { normalizeIsrc, normalizeText } from '../resolver/normalize.js';
 import type { EntitlementGate } from '../seams/entitlement-gate.js';
 import type { TargetAdapter, TargetCatalogTrack } from '../seams/target-adapter.js';
 import type { SourceTrackCandidate, TrackResolver } from '../seams/track-resolver.js';
@@ -42,6 +53,7 @@ export interface BatchSyncResult {
   dryRun: boolean;
   total: number;
   synced: number;
+  previewed: number;
   skipped: number;
   unavailable: number;
   failed: number;
@@ -62,6 +74,29 @@ export interface RetryUnavailableOptions {
   maxAgentTurns?: number;
 }
 
+const strictIsrcSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/, 'ISRC 格式不合法（应为 12 位字母数字）');
+
+const sourceCandidateInputSchema = z.object({
+  platform: platformIdSchema,
+  platformTrackId: z.string().trim().min(1),
+  title: z.string().trim().min(1),
+  artist: z.string().trim().min(1),
+  album: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  isrc: strictIsrcSchema.nullable().optional().transform((v) => v ?? null),
+  durationMs: z.number().int().nonnegative().nullable().optional().transform((v) => v ?? null),
+  url: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  hintVariantKind: variantKindSchema.optional()
+});
+
+const SAFE_AUTH_EXPIRED_MESSAGE = '目标平台授权已过期，请重新连接';
+const SAFE_RESOLVE_ERROR_MESSAGE = '曲目解析失败，请稍后重试';
+const SAFE_WRITE_ERROR_MESSAGE = '目标平台写入失败，请稍后重试';
+const SAFE_PERSIST_ERROR_MESSAGE = '曲目入库校验失败，已跳过当前曲目';
+
 function zeroUsage(latencyMs = 0): UsageMetrics {
   return {
     modelProvider: null,
@@ -70,6 +105,34 @@ function zeroUsage(latencyMs = 0): UsageMetrics {
     outputTokens: 0,
     latencyMs: Math.max(0, Math.round(latencyMs))
   };
+}
+
+function sanitizeReleaseYear(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!Number.isInteger(value) || value < 1900 || value > 2100) {
+    return null;
+  }
+  return value;
+}
+
+function isCompatibleTrack(
+  aTitle: string,
+  aArtist: string,
+  bTitle: string,
+  bArtist: string
+): boolean {
+  const at = normalizeText(aTitle);
+  const bt = normalizeText(bTitle);
+  const aa = normalizeText(aArtist);
+  const ba = normalizeText(bArtist);
+  if (!at || !bt || !aa || !ba) {
+    return false;
+  }
+  const titleMatch = at === bt || at.includes(bt) || bt.includes(at);
+  const artistMatch = aa === ba || aa.includes(ba) || ba.includes(aa);
+  return titleMatch && artistMatch;
 }
 
 function toAdapterMap(
@@ -86,6 +149,21 @@ function toAdapterMap(
     map.set(adapter.id, adapter);
   }
   return map;
+}
+
+function validateSourceItems(items: SourceTrackCandidate[]): SourceTrackCandidate[] {
+  const validated: SourceTrackCandidate[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const parsed = sourceCandidateInputSchema.safeParse(items[i]);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || 'item'}: ${issue.message}`)
+        .join('; ');
+      throw new ValidationError(`第 ${i + 1} 首曲目参数校验失败: ${detail}`);
+    }
+    validated.push(parsed.data);
+  }
+  return validated;
 }
 
 /**
@@ -119,7 +197,7 @@ class KeyedMutex {
 /**
  * 核心同步编排管线：
  * 串联 EntitlementGate、VaultStore、TrackResolver 与 TargetAdapter，
- * 保障幂等只增不删、进程内串行互斥与 AuthExpiredError 熔断保护。
+ * 保障幂等只增不删、进程内串行互斥、异常脱敏与 AuthExpiredError 熔断保护。
  */
 export class SyncPipeline {
   private readonly vaultStore: VaultStore;
@@ -148,23 +226,21 @@ export class SyncPipeline {
     sourceItems: SourceTrackCandidate[],
     options: IngestAndSyncOptions
   ): Promise<BatchSyncResult> {
+    // 整批前置 Zod 校验（含严格 ISRC 格式），失败零副作用
+    const validatedItems = validateSourceItems(sourceItems);
+
     const lockKey = `${userId}:${options.targetPlatform}`;
     return this.mutex.runExclusive(lockKey, async () => {
       const dryRun = options.dryRun ?? false;
-      const allowance = this.entitlementGate.checkSyncAllowance(userId, sourceItems.length);
-      if (!allowance.allowed) {
-        throw new DomainError(
-          'ENTITLEMENT_DENIED',
-          allowance.reason ?? '当前账户权益不允许执行此同步批次'
-        );
-      }
+      this.requireAllowance(userId, validatedItems.length);
 
       const summary: BatchSyncResult = {
         userId,
         targetPlatform: options.targetPlatform,
         dryRun,
-        total: sourceItems.length,
+        total: validatedItems.length,
         synced: 0,
+        previewed: 0,
         skipped: 0,
         unavailable: 0,
         failed: 0,
@@ -172,15 +248,15 @@ export class SyncPipeline {
         results: []
       };
 
-      if (sourceItems.length === 0) {
+      if (validatedItems.length === 0) {
         return summary;
       }
 
       const targetAdapter = this.requireTargetAdapter(options.targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, options.targetPlatform);
 
-      for (let i = 0; i < sourceItems.length; i += 1) {
-        const sourceItem = sourceItems[i];
+      for (let i = 0; i < validatedItems.length; i += 1) {
+        const sourceItem = validatedItems[i];
         if (!sourceItem) {
           continue;
         }
@@ -192,7 +268,8 @@ export class SyncPipeline {
           {
             allowAgentFallback: options.allowAgentFallback ?? true,
             maxAgentTurns: options.maxAgentTurns,
-            dryRun
+            dryRun,
+            persistSourceItem: true
           }
         );
 
@@ -202,6 +279,8 @@ export class SyncPipeline {
           if (outcome.result.skippedWrite) {
             summary.skipped += 1;
           }
+        } else if (dryRun && outcome.result.status === 'pending') {
+          summary.previewed += 1;
         } else if (outcome.result.status === 'unavailable') {
           summary.unavailable += 1;
         } else {
@@ -228,21 +307,59 @@ export class SyncPipeline {
     const lockKey = `${userId}:${targetPlatform}`;
     return this.mutex.runExclusive(lockKey, async () => {
       const startedAt = performance.now();
+      this.requireAllowance(userId, 1);
+
       const detail = this.vaultStore.getTrackDetail(userId, canonicalTrackId);
       if (!detail) {
         throw new NotFoundError(`权威曲目不存在: ${canonicalTrackId}`);
       }
 
-      const targetAdapter = this.requireTargetAdapter(targetPlatform);
-      const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      // 写前冲突校验：严禁抢占同用户另一首曲目的目标条目，且在调用 addToLibrary 前拦截
+      this.assertTargetNotOwnedByAnotherTrack(userId, targetPlatform, targetCatalogId, canonicalTrackId);
+
       const sourcePlatform = detail.sourceItems[0]?.platform ?? targetPlatform;
       const sourceTrackId = detail.sourceItems[0]?.platformTrackId ?? canonicalTrackId;
+      const matchReason = options?.matchReason ?? `人工换绑至 ${targetPlatform}:${targetCatalogId}`;
+
+      // 幂等校验：当前曲目已 synced 到同一 targetCatalogId 时跳过重复写入
+      const alreadySyncedSameTarget = detail.targetItems.find(
+        (item) =>
+          item.platform === targetPlatform &&
+          item.platformTrackId === targetCatalogId &&
+          item.syncStatus === 'synced'
+      );
+      if (alreadySyncedSameTarget) {
+        const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+        this.vaultStore.recordSyncEvent({
+          userId,
+          canonicalTrackId,
+          sourcePlatform,
+          targetPlatform,
+          resolutionStage: 'cache',
+          status: 'synced',
+          reason: `${matchReason}（已绑定同一目标曲目，幂等跳过写入）`,
+          latencyMs
+        });
+        return {
+          platform: sourcePlatform,
+          platformTrackId: sourceTrackId,
+          canonicalTrackId,
+          resolutionStage: 'cache',
+          status: 'synced',
+          targetCatalogTrackId: targetCatalogId,
+          reason: `${matchReason}（幂等跳过写入）`,
+          skippedWrite: true,
+          usage: zeroUsage(latencyMs)
+        };
+      }
+
+      const targetAdapter = this.requireTargetAdapter(targetPlatform);
+      const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
 
       const rawTitle = options?.rawTitle ?? detail.canonical.title;
       const rawArtist = options?.rawArtist ?? detail.canonical.artist;
       const rawAlbum = options?.rawAlbum !== undefined ? options.rawAlbum : detail.canonical.album;
       const rawUrl = options?.rawUrl ?? null;
-      const matchReason = options?.matchReason ?? `人工换绑至 ${targetPlatform}:${targetCatalogId}`;
 
       try {
         const delivery = await targetAdapter.addToLibrary(targetAccount, targetCatalogId);
@@ -288,7 +405,7 @@ export class SyncPipeline {
       } catch (error) {
         const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
         if (error instanceof AuthExpiredError) {
-          this.markAccountExpired(targetAccount, error.message);
+          this.markAccountExpired(targetAccount);
           this.vaultStore.recordSyncEvent({
             userId,
             canonicalTrackId,
@@ -296,13 +413,21 @@ export class SyncPipeline {
             targetPlatform,
             resolutionStage: 'cache',
             status: 'failed',
-            reason: `换绑投递失败（授权已过期）: ${error.message}`,
+            reason: `换绑投递失败：${SAFE_AUTH_EXPIRED_MESSAGE}`,
             latencyMs
           });
+          throw new AuthExpiredError(error.platform, SAFE_AUTH_EXPIRED_MESSAGE);
+        }
+
+        // 领域冲突/不存在/权益错误直接透传，不吞成 200 failed
+        if (
+          error instanceof ConflictError ||
+          error instanceof NotFoundError ||
+          error instanceof EntitlementDeniedError
+        ) {
           throw error;
         }
 
-        const message = error instanceof Error ? error.message : String(error);
         this.vaultStore.recordSyncEvent({
           userId,
           canonicalTrackId,
@@ -310,7 +435,7 @@ export class SyncPipeline {
           targetPlatform,
           resolutionStage: 'cache',
           status: 'failed',
-          reason: `换绑投递失败: ${message}`,
+          reason: `换绑投递失败：${SAFE_WRITE_ERROR_MESSAGE}`,
           latencyMs
         });
 
@@ -321,7 +446,7 @@ export class SyncPipeline {
           resolutionStage: 'cache',
           status: 'failed',
           targetCatalogTrackId: targetCatalogId,
-          reason: message,
+          reason: SAFE_WRITE_ERROR_MESSAGE,
           skippedWrite: false,
           usage: zeroUsage(latencyMs)
         };
@@ -337,12 +462,15 @@ export class SyncPipeline {
   ): Promise<TrackSyncOutcome> {
     const lockKey = `${userId}:${targetPlatform}`;
     return this.mutex.runExclusive(lockKey, async () => {
+      this.requireAllowance(userId, 1);
+
       const detail = this.vaultStore.getTrackDetail(userId, canonicalTrackId);
       if (!detail) {
         throw new NotFoundError(`权威曲目不存在: ${canonicalTrackId}`);
       }
 
       const sourceItem = detail.sourceItems[0];
+      const hasSourceItem = Boolean(sourceItem);
       const candidate: SourceTrackCandidate = sourceItem
         ? {
             platform: sourceItem.platform,
@@ -379,9 +507,15 @@ export class SyncPipeline {
           allowAgentFallback: options?.allowAgentFallback ?? true,
           maxAgentTurns: options?.maxAgentTurns,
           dryRun: false,
-          forcedCanonicalTrackId: canonicalTrackId
+          forcedCanonicalTrackId: canonicalTrackId,
+          persistSourceItem: hasSourceItem
         }
       );
+
+      if (outcome.authExpired) {
+        throw new AuthExpiredError(targetPlatform, SAFE_AUTH_EXPIRED_MESSAGE);
+      }
+
       return outcome.result;
     });
   }
@@ -396,9 +530,17 @@ export class SyncPipeline {
       maxAgentTurns?: number;
       dryRun: boolean;
       forcedCanonicalTrackId?: string;
+      persistSourceItem: boolean;
     }
   ): Promise<{ result: TrackSyncOutcome; authExpired: boolean }> {
     const startedAt = performance.now();
+
+    // 若来源已入库，沿用已有权威 ID，避免无 ISRC 重跑/多次 unavailable 产生孤儿档案
+    const existingBySource =
+      !options.forcedCanonicalTrackId && options.persistSourceItem
+        ? this.vaultStore.findBySourceId(userId, sourceItem.platform, sourceItem.platformTrackId)
+        : null;
+    const knownCanonicalId = options.forcedCanonicalTrackId ?? existingBySource?.canonical.id;
 
     let resolution;
     try {
@@ -409,55 +551,92 @@ export class SyncPipeline {
       });
     } catch (error) {
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
-      if (error instanceof AuthExpiredError) {
-        this.markAccountExpired(targetAccount, error.message);
-        this.vaultStore.recordSyncEvent({
-          userId,
-          canonicalTrackId: options.forcedCanonicalTrackId ?? null,
-          sourcePlatform: sourceItem.platform,
-          targetPlatform: targetAdapter.id,
-          resolutionStage: 'deterministic',
-          status: 'failed',
-          reason: `目标平台授权过期，中止后续写入: ${error.message}`,
-          latencyMs
-        });
+      if (error instanceof ResolverAuthExpiredError) {
+        if (!options.dryRun) {
+          this.markAccountExpired(targetAccount);
+          this.vaultStore.recordSyncEvent({
+            userId,
+            canonicalTrackId: knownCanonicalId ?? null,
+            sourcePlatform: sourceItem.platform,
+            targetPlatform: targetAdapter.id,
+            resolutionStage: error.resolutionStage,
+            status: 'failed',
+            reason: SAFE_AUTH_EXPIRED_MESSAGE,
+            modelProvider: error.usage.modelProvider,
+            modelId: error.usage.modelId,
+            inputTokens: error.usage.inputTokens,
+            outputTokens: error.usage.outputTokens,
+            latencyMs: error.usage.latencyMs
+          });
+        }
         return {
           authExpired: true,
           result: {
             platform: sourceItem.platform,
             platformTrackId: sourceItem.platformTrackId,
-            canonicalTrackId: options.forcedCanonicalTrackId ?? null,
+            canonicalTrackId: knownCanonicalId ?? null,
+            resolutionStage: error.resolutionStage,
+            status: 'failed',
+            targetCatalogTrackId: null,
+            reason: SAFE_AUTH_EXPIRED_MESSAGE,
+            skippedWrite: true,
+            usage: error.usage
+          }
+        };
+      }
+
+      if (error instanceof AuthExpiredError) {
+        if (!options.dryRun) {
+          this.markAccountExpired(targetAccount);
+          this.vaultStore.recordSyncEvent({
+            userId,
+            canonicalTrackId: knownCanonicalId ?? null,
+            sourcePlatform: sourceItem.platform,
+            targetPlatform: targetAdapter.id,
+            resolutionStage: 'deterministic',
+            status: 'failed',
+            reason: SAFE_AUTH_EXPIRED_MESSAGE,
+            latencyMs
+          });
+        }
+        return {
+          authExpired: true,
+          result: {
+            platform: sourceItem.platform,
+            platformTrackId: sourceItem.platformTrackId,
+            canonicalTrackId: knownCanonicalId ?? null,
             resolutionStage: 'deterministic',
             status: 'failed',
             targetCatalogTrackId: null,
-            reason: error.message,
+            reason: SAFE_AUTH_EXPIRED_MESSAGE,
             skippedWrite: true,
             usage: zeroUsage(latencyMs)
           }
         };
       }
 
-      const message = error instanceof Error ? error.message : String(error);
-      this.vaultStore.recordSyncEvent({
-        userId,
-        canonicalTrackId: options.forcedCanonicalTrackId ?? null,
-        sourcePlatform: sourceItem.platform,
-        targetPlatform: targetAdapter.id,
-        resolutionStage: 'deterministic',
-        status: 'failed',
-        reason: `解析异常: ${message}`,
-        latencyMs
-      });
+      if (!options.dryRun) {
+        this.vaultStore.recordSyncEvent({
+          userId,
+          canonicalTrackId: knownCanonicalId ?? null,
+          sourcePlatform: sourceItem.platform,
+          targetPlatform: targetAdapter.id,
+          resolutionStage: 'deterministic',
+          status: 'failed',
+          reason: SAFE_RESOLVE_ERROR_MESSAGE,
+          latencyMs
+        });
+      }
       return {
         authExpired: false,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
-          canonicalTrackId: options.forcedCanonicalTrackId ?? null,
+          canonicalTrackId: knownCanonicalId ?? null,
           resolutionStage: 'deterministic',
           status: 'failed',
           targetCatalogTrackId: null,
-          reason: message,
+          reason: SAFE_RESOLVE_ERROR_MESSAGE,
           skippedWrite: false,
           usage: zeroUsage(latencyMs)
         }
@@ -465,33 +644,35 @@ export class SyncPipeline {
     }
 
     if (resolution.kind === 'unavailable') {
-      const canonical = options.dryRun
-        ? null
-        : this.vaultStore.upsertCanonicalTrack({
-            id: options.forcedCanonicalTrackId,
-            userId,
-            isrc: sourceItem.isrc,
-            title: sourceItem.title,
-            artist: sourceItem.artist,
-            album: sourceItem.album,
-            variantKind: resolution.sourceVariantKind
-          });
-
-      if (canonical) {
-        this.vaultStore.linkPlatformItem({
+      let canonicalId = knownCanonicalId ?? null;
+      if (!options.dryRun) {
+        const canonical = this.vaultStore.upsertCanonicalTrack({
+          id: knownCanonicalId,
           userId,
-          canonicalTrackId: canonical.id,
-          platform: sourceItem.platform,
-          role: 'source',
-          platformTrackId: sourceItem.platformTrackId,
-          rawTitle: sourceItem.title,
-          rawArtist: sourceItem.artist,
-          rawAlbum: sourceItem.album,
-          rawUrl: sourceItem.url,
-          variantKind: resolution.sourceVariantKind,
-          syncStatus: 'unavailable',
-          matchReason: resolution.reason
+          isrc: normalizeIsrc(sourceItem.isrc),
+          title: existingBySource?.canonical.title ?? sourceItem.title,
+          artist: existingBySource?.canonical.artist ?? sourceItem.artist,
+          album: existingBySource?.canonical.album ?? sourceItem.album,
+          variantKind: existingBySource?.canonical.variantKind ?? resolution.sourceVariantKind
         });
+        canonicalId = canonical.id;
+
+        if (options.persistSourceItem) {
+          this.vaultStore.linkPlatformItem({
+            userId,
+            canonicalTrackId: canonical.id,
+            platform: sourceItem.platform,
+            role: 'source',
+            platformTrackId: sourceItem.platformTrackId,
+            rawTitle: sourceItem.title,
+            rawArtist: sourceItem.artist,
+            rawAlbum: sourceItem.album,
+            rawUrl: sourceItem.url,
+            variantKind: resolution.sourceVariantKind,
+            syncStatus: 'unavailable',
+            matchReason: resolution.reason
+          });
+        }
 
         this.vaultStore.recordSyncEvent({
           userId,
@@ -514,7 +695,7 @@ export class SyncPipeline {
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
-          canonicalTrackId: canonical?.id ?? options.forcedCanonicalTrackId ?? null,
+          canonicalTrackId: canonicalId,
           resolutionStage: resolution.resolutionStage,
           status: 'unavailable',
           targetCatalogTrackId: null,
@@ -525,14 +706,14 @@ export class SyncPipeline {
       };
     }
 
-    // dryRun 仅执行解析预览，不写入 Vault 或目标库
+    // dryRun 仅执行解析预览，不写入 Vault、不写 sync_events、不调目标库写入
     if (options.dryRun) {
       return {
         authExpired: false,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
-          canonicalTrackId: options.forcedCanonicalTrackId ?? null,
+          canonicalTrackId: knownCanonicalId ?? null,
           resolutionStage: resolution.resolutionStage,
           status: 'pending',
           targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
@@ -543,16 +724,96 @@ export class SyncPipeline {
       };
     }
 
-    const canonical = this.vaultStore.upsertCanonicalTrack({
-      id: options.forcedCanonicalTrackId,
-      userId,
-      isrc: resolution.canonical.isrc,
-      title: resolution.canonical.title,
-      artist: resolution.canonical.artist,
-      album: resolution.canonical.album,
-      releaseYear: resolution.canonical.releaseYear,
-      variantKind: resolution.canonical.variantKind
-    });
+    // 防护：校验目标条目归属与 ISRC 冲突，防止覆盖同用户无关曲目
+    const safeIsrc = normalizeIsrc(resolution.canonical.isrc);
+    if (safeIsrc) {
+      const existingByIsrc = this.vaultStore.findByIsrc(userId, safeIsrc);
+      if (
+        existingByIsrc &&
+        knownCanonicalId &&
+        existingByIsrc.id !== knownCanonicalId &&
+        !isCompatibleTrack(
+          existingByIsrc.title,
+          existingByIsrc.artist,
+          resolution.canonical.title,
+          resolution.canonical.artist
+        )
+      ) {
+        const conflictReason = 'ISRC 与库中其他无关曲目冲突，已拒绝覆盖';
+        this.vaultStore.recordSyncEvent({
+          userId,
+          canonicalTrackId: knownCanonicalId,
+          sourcePlatform: sourceItem.platform,
+          targetPlatform: targetAdapter.id,
+          resolutionStage: resolution.resolutionStage,
+          status: 'failed',
+          reason: conflictReason,
+          modelProvider: resolution.usage.modelProvider,
+          modelId: resolution.usage.modelId,
+          inputTokens: resolution.usage.inputTokens,
+          outputTokens: resolution.usage.outputTokens,
+          latencyMs: resolution.usage.latencyMs
+        });
+        return {
+          authExpired: false,
+          result: {
+            platform: sourceItem.platform,
+            platformTrackId: sourceItem.platformTrackId,
+            canonicalTrackId: knownCanonicalId,
+            resolutionStage: resolution.resolutionStage,
+            status: 'failed',
+            targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
+            reason: conflictReason,
+            skippedWrite: true,
+            usage: resolution.usage
+          }
+        };
+      }
+    }
+
+    // 持久化单曲权威资产（对脏 releaseYear 做清洗，单曲校验异常不中断批次）
+    let canonical;
+    try {
+      canonical = this.vaultStore.upsertCanonicalTrack({
+        id: knownCanonicalId,
+        userId,
+        isrc: safeIsrc,
+        title: resolution.canonical.title,
+        artist: resolution.canonical.artist,
+        album: resolution.canonical.album,
+        releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
+        variantKind: resolution.canonical.variantKind
+      });
+    } catch {
+      this.vaultStore.recordSyncEvent({
+        userId,
+        canonicalTrackId: knownCanonicalId ?? null,
+        sourcePlatform: sourceItem.platform,
+        targetPlatform: targetAdapter.id,
+        resolutionStage: resolution.resolutionStage,
+        status: 'failed',
+        reason: SAFE_PERSIST_ERROR_MESSAGE,
+        modelProvider: resolution.usage.modelProvider,
+        modelId: resolution.usage.modelId,
+        inputTokens: resolution.usage.inputTokens,
+        outputTokens: resolution.usage.outputTokens,
+        latencyMs: resolution.usage.latencyMs
+      });
+      return {
+        authExpired: false,
+        result: {
+          platform: sourceItem.platform,
+          platformTrackId: sourceItem.platformTrackId,
+          canonicalTrackId: knownCanonicalId ?? null,
+          resolutionStage: resolution.resolutionStage,
+          status: 'failed',
+          targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
+          reason: SAFE_PERSIST_ERROR_MESSAGE,
+          skippedWrite: true,
+          usage: resolution.usage
+        }
+      };
+    }
 
     const detail = this.vaultStore.getTrackDetail(userId, canonical.id);
     const alreadySyncedTarget = detail?.targetItems.find(
@@ -560,20 +821,22 @@ export class SyncPipeline {
     );
 
     if (alreadySyncedTarget) {
-      this.vaultStore.linkPlatformItem({
-        userId,
-        canonicalTrackId: canonical.id,
-        platform: sourceItem.platform,
-        role: 'source',
-        platformTrackId: sourceItem.platformTrackId,
-        rawTitle: sourceItem.title,
-        rawArtist: sourceItem.artist,
-        rawAlbum: sourceItem.album,
-        rawUrl: sourceItem.url,
-        variantKind: resolution.sourceVariantKind,
-        syncStatus: 'synced',
-        matchReason: resolution.reason
-      });
+      if (options.persistSourceItem) {
+        this.vaultStore.linkPlatformItem({
+          userId,
+          canonicalTrackId: canonical.id,
+          platform: sourceItem.platform,
+          role: 'source',
+          platformTrackId: sourceItem.platformTrackId,
+          rawTitle: sourceItem.title,
+          rawArtist: sourceItem.artist,
+          rawAlbum: sourceItem.album,
+          rawUrl: sourceItem.url,
+          variantKind: resolution.sourceVariantKind,
+          syncStatus: 'synced',
+          matchReason: resolution.reason
+        });
+      }
 
       this.vaultStore.recordSyncEvent({
         userId,
@@ -606,25 +869,35 @@ export class SyncPipeline {
       };
     }
 
-    // 写入目标库（只增不删、幂等）
+    // 写前冲突校验：目标目录 ID 若已归属另一首曲目，抛出 ConflictError 不调 addToLibrary
     const targetTrack: TargetCatalogTrack = resolution.targetTrack;
+    this.assertTargetNotOwnedByAnotherTrack(
+      userId,
+      targetAdapter.id,
+      targetTrack.catalogTrackId,
+      canonical.id
+    );
+
+    // 写入目标库（只增不删、幂等）
     try {
       const addResult = await targetAdapter.addToLibrary(targetAccount, targetTrack.catalogTrackId);
 
-      this.vaultStore.linkPlatformItem({
-        userId,
-        canonicalTrackId: canonical.id,
-        platform: sourceItem.platform,
-        role: 'source',
-        platformTrackId: sourceItem.platformTrackId,
-        rawTitle: sourceItem.title,
-        rawArtist: sourceItem.artist,
-        rawAlbum: sourceItem.album,
-        rawUrl: sourceItem.url,
-        variantKind: resolution.sourceVariantKind,
-        syncStatus: 'synced',
-        matchReason: resolution.reason
-      });
+      if (options.persistSourceItem) {
+        this.vaultStore.linkPlatformItem({
+          userId,
+          canonicalTrackId: canonical.id,
+          platform: sourceItem.platform,
+          role: 'source',
+          platformTrackId: sourceItem.platformTrackId,
+          rawTitle: sourceItem.title,
+          rawArtist: sourceItem.artist,
+          rawAlbum: sourceItem.album,
+          rawUrl: sourceItem.url,
+          variantKind: resolution.sourceVariantKind,
+          syncStatus: 'synced',
+          matchReason: resolution.reason
+        });
+      }
 
       this.vaultStore.linkPlatformItem({
         userId,
@@ -674,21 +947,23 @@ export class SyncPipeline {
       };
     } catch (error) {
       if (error instanceof AuthExpiredError) {
-        this.markAccountExpired(targetAccount, error.message);
-        this.vaultStore.linkPlatformItem({
-          userId,
-          canonicalTrackId: canonical.id,
-          platform: sourceItem.platform,
-          role: 'source',
-          platformTrackId: sourceItem.platformTrackId,
-          rawTitle: sourceItem.title,
-          rawArtist: sourceItem.artist,
-          rawAlbum: sourceItem.album,
-          rawUrl: sourceItem.url,
-          variantKind: resolution.sourceVariantKind,
-          syncStatus: 'failed',
-          matchReason: `目标平台授权过期: ${error.message}`
-        });
+        this.markAccountExpired(targetAccount);
+        if (options.persistSourceItem) {
+          this.vaultStore.linkPlatformItem({
+            userId,
+            canonicalTrackId: canonical.id,
+            platform: sourceItem.platform,
+            role: 'source',
+            platformTrackId: sourceItem.platformTrackId,
+            rawTitle: sourceItem.title,
+            rawArtist: sourceItem.artist,
+            rawAlbum: sourceItem.album,
+            rawUrl: sourceItem.url,
+            variantKind: resolution.sourceVariantKind,
+            syncStatus: 'failed',
+            matchReason: SAFE_AUTH_EXPIRED_MESSAGE
+          });
+        }
         this.vaultStore.recordSyncEvent({
           userId,
           canonicalTrackId: canonical.id,
@@ -696,7 +971,7 @@ export class SyncPipeline {
           targetPlatform: targetAdapter.id,
           resolutionStage: resolution.resolutionStage,
           status: 'failed',
-          reason: `目标平台授权过期，中止后续写入: ${error.message}`,
+          reason: SAFE_AUTH_EXPIRED_MESSAGE,
           modelProvider: resolution.usage.modelProvider,
           modelId: resolution.usage.modelId,
           inputTokens: resolution.usage.inputTokens,
@@ -712,28 +987,37 @@ export class SyncPipeline {
             resolutionStage: resolution.resolutionStage,
             status: 'failed',
             targetCatalogTrackId: targetTrack.catalogTrackId,
-            reason: error.message,
+            reason: SAFE_AUTH_EXPIRED_MESSAGE,
             skippedWrite: false,
             usage: resolution.usage
           }
         };
       }
 
-      const message = error instanceof Error ? error.message : String(error);
-      this.vaultStore.linkPlatformItem({
-        userId,
-        canonicalTrackId: canonical.id,
-        platform: sourceItem.platform,
-        role: 'source',
-        platformTrackId: sourceItem.platformTrackId,
-        rawTitle: sourceItem.title,
-        rawArtist: sourceItem.artist,
-        rawAlbum: sourceItem.album,
-        rawUrl: sourceItem.url,
-        variantKind: resolution.sourceVariantKind,
-        syncStatus: 'failed',
-        matchReason: `写入目标平台失败: ${message}`
-      });
+      if (
+        error instanceof ConflictError ||
+        error instanceof NotFoundError ||
+        error instanceof EntitlementDeniedError
+      ) {
+        throw error;
+      }
+
+      if (options.persistSourceItem) {
+        this.vaultStore.linkPlatformItem({
+          userId,
+          canonicalTrackId: canonical.id,
+          platform: sourceItem.platform,
+          role: 'source',
+          platformTrackId: sourceItem.platformTrackId,
+          rawTitle: sourceItem.title,
+          rawArtist: sourceItem.artist,
+          rawAlbum: sourceItem.album,
+          rawUrl: sourceItem.url,
+          variantKind: resolution.sourceVariantKind,
+          syncStatus: 'failed',
+          matchReason: SAFE_WRITE_ERROR_MESSAGE
+        });
+      }
       this.vaultStore.recordSyncEvent({
         userId,
         canonicalTrackId: canonical.id,
@@ -741,7 +1025,7 @@ export class SyncPipeline {
         targetPlatform: targetAdapter.id,
         resolutionStage: resolution.resolutionStage,
         status: 'failed',
-        reason: `写入目标平台失败: ${message}`,
+        reason: SAFE_WRITE_ERROR_MESSAGE,
         modelProvider: resolution.usage.modelProvider,
         modelId: resolution.usage.modelId,
         inputTokens: resolution.usage.inputTokens,
@@ -757,11 +1041,34 @@ export class SyncPipeline {
           resolutionStage: resolution.resolutionStage,
           status: 'failed',
           targetCatalogTrackId: targetTrack.catalogTrackId,
-          reason: message,
+          reason: SAFE_WRITE_ERROR_MESSAGE,
           skippedWrite: false,
           usage: resolution.usage
         }
       };
+    }
+  }
+
+  private assertTargetNotOwnedByAnotherTrack(
+    userId: string,
+    platform: PlatformId,
+    targetCatalogId: string,
+    canonicalTrackId: string
+  ): void {
+    const owner = this.vaultStore.findByTargetId?.(userId, platform, targetCatalogId);
+    if (owner && owner.canonical.id !== canonicalTrackId) {
+      throw new ConflictError(
+        `目标条目 ${platform}:${targetCatalogId} 已被其他权威曲目占用`
+      );
+    }
+  }
+
+  private requireAllowance(userId: string, count: number): void {
+    const allowance = this.entitlementGate.checkSyncAllowance(userId, count);
+    if (!allowance.allowed) {
+      throw new EntitlementDeniedError(
+        allowance.reason ?? '当前账户权益不允许执行此同步操作'
+      );
     }
   }
 
@@ -782,12 +1089,18 @@ export class SyncPipeline {
       throw new NotFoundError(`目标平台账号未连接: ${platform}`);
     }
     if (account.status === 'expired') {
-      throw new AuthExpiredError(platform, `目标平台账号已过期，请重新连接: ${platform}`);
+      throw new AuthExpiredError(platform, SAFE_AUTH_EXPIRED_MESSAGE);
+    }
+    if (account.status !== 'connected') {
+      throw new DomainError(
+        'ACCOUNT_NOT_CONNECTED',
+        `目标平台账号当前状态为 ${account.status}，请先完成连接验证`
+      );
     }
     return account;
   }
 
-  private markAccountExpired(account: DecryptedPlatformAccount, _reason: string): void {
+  private markAccountExpired(account: DecryptedPlatformAccount): void {
     this.vaultStore.saveAccount({
       id: account.id,
       userId: account.userId,

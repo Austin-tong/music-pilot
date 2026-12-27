@@ -112,6 +112,11 @@ export interface VaultStore {
     platform: PlatformId,
     platformTrackId: string
   ): { canonical: CanonicalTrack; item: PlatformItem } | null;
+  findByTargetId?(
+    userId: string,
+    platform: PlatformId,
+    platformTrackId: string
+  ): { canonical: CanonicalTrack; item: PlatformItem } | null;
   findByIsrc(userId: string, isrc: string): CanonicalTrack | null;
   queryTracks(query: TrackQuery): PagedResult<TrackSummary>;
   getTrackDetail(userId: string, canonicalTrackId: string): TrackDetail | null;

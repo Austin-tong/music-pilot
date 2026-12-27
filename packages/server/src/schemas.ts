@@ -7,13 +7,19 @@ import {
 
 const nonEmptyText = z.string().trim().min(1);
 
+const strictIsrcSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/, 'ISRC 格式不合法（应为 12 位字母数字）');
+
 export const sourceTrackCandidateSchema = z.object({
   platform: platformIdSchema,
   platformTrackId: nonEmptyText,
   title: nonEmptyText,
   artist: nonEmptyText,
   album: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
-  isrc: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  isrc: strictIsrcSchema.nullable().optional().transform((v) => v ?? null),
   durationMs: z.number().int().nonnegative().nullable().optional().transform((v) => v ?? null),
   url: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
   hintVariantKind: variantKindSchema.optional()

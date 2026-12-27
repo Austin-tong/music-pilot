@@ -76,6 +76,18 @@ export default tseslint.config(
             'ImportExpression > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
           message:
             '业务层禁止通过动态 import() 绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
+        },
+        {
+          selector:
+            'ImportExpression > TemplateLiteral[expressions.length=0] > TemplateElement[value.cooked=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
+          message:
+            '业务层禁止通过模板字面量动态 import() 绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
+        },
+        {
+          selector:
+            'TSImportType > TSLiteralType > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@earendil-works\\/pi-ai(\\/.*)?|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
+          message:
+            '业务层禁止通过 import() 类型引用绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
         }
       ]
     }

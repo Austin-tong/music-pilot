@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AesGcmSecretCipher,
+  AuthExpiredError,
   DefaultTrackResolver,
+  detectVariantKind,
+  hasVariantNoise,
+  ResolverAuthExpiredError,
   SqliteVaultStore,
   type DecryptedPlatformAccount,
   type LlmCompletionRequest,
@@ -468,5 +472,217 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
     expect(res2.resolutionStage).toBe('agent');
     expect(res2.reason).toContain('最大轮次上限');
     expect(res2.usage.inputTokens).toBe(60);
+  });
+
+  it('回归：规范化区分正文词与版本标签、支持全角/繁体且 hasVariantNoise 无状态', () => {
+    expect(detectVariantKind('Live and Let Die')).toBe('original');
+    expect(detectVariantKind('Cover Me')).toBe('original');
+    expect(detectVariantKind('晴天 (Ｌｉｖｅ)')).toBe('live');
+    expect(detectVariantKind('晴天（ＤＪ版）')).toBe('remix');
+    expect(detectVariantKind('红豆 現場版')).toBe('live');
+    expect(detectVariantKind('红豆 [Cover]')).toBe('cover');
+    expect(detectVariantKind('晴天 伴奏')).toBe('instrumental');
+
+    expect([
+      hasVariantNoise('Track (Remastered)'),
+      hasVariantNoise('Track (Remastered)'),
+      hasVariantNoise('Track (Remastered)'),
+      hasVariantNoise('Track (Remastered)')
+    ]).toEqual([true, true, true, true]);
+  });
+
+  it('回归：ISRC 命中变体且存在原版时交由 L3 归一，不直接在 L2 锁死变体', async () => {
+    const { gateway, calls } = makeFakeLlm(() => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: 't-orig',
+          name: 'submit_resolution',
+          arguments: {
+            outcome: 'matched',
+            catalogTrackId: 'am-orig',
+            sourceVariantKind: 'cover',
+            reason: '存在原版，归一到原版'
+          }
+        }
+      ],
+      usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 40, outputTokens: 15, latencyMs: 5 }
+    }));
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    const res = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-var-isrc',
+        title: '红豆 (Cover)',
+        artist: '某翻唱',
+        album: null,
+        isrc: 'HKC019800101',
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-cover',
+            title: '红豆 (Cover)',
+            artist: '某翻唱',
+            album: null,
+            releaseYear: 2022,
+            isrc: 'HKC019800101',
+            url: null,
+            variantKind: 'cover'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '红豆',
+            artist: '王菲',
+            album: '唱游',
+            releaseYear: 1998,
+            isrc: 'HKC019800100',
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(calls).toHaveLength(1);
+    expect(res.kind).toBe('matched');
+    if (res.kind === 'matched') {
+      expect(res.resolutionStage).toBe('agent');
+      expect(res.targetTrack.catalogTrackId).toBe('am-orig');
+    }
+  });
+
+  it('回归：Agent 省略 canonicalVariantKind 保留候选变体、强制使用目录真实 ISRC、且异常消息脱敏', async () => {
+    const { gateway } = makeFakeLlm((req, idx) => {
+      if (idx === 0) {
+        return {
+          text: '',
+          stopReason: 'tool_use',
+          toolCalls: [
+            {
+              id: 't-search-fail',
+              name: 'search_target_catalog',
+              arguments: { query: 'broken query' }
+            }
+          ],
+          usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 30, outputTokens: 10, latencyMs: 5 }
+        };
+      }
+      // 断言上一步检索错误没有泄露 token 到 LLM 上下文
+      expect(JSON.stringify(req.messages)).not.toContain('SUPER-SECRET-TOKEN');
+      return {
+        text: '',
+        stopReason: 'tool_use',
+        toolCalls: [
+          {
+            id: 't-submit',
+            name: 'submit_resolution',
+            arguments: {
+              outcome: 'matched',
+              catalogTrackId: 'am-live-real',
+              canonicalIsrc: 'ZZZ999999999',
+              reason: '独立官方 Live'
+            }
+          }
+        ],
+        usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 40, outputTokens: 12, latencyMs: 5 }
+      };
+    });
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    const res = await resolver.resolve(
+      {
+        platform: 'netease',
+        platformTrackId: 'ne-live-isrc',
+        title: 'Hotel California (Live)',
+        artist: 'Eagles',
+        album: null,
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget((query) => {
+        if (query === 'broken query') {
+          return Promise.reject(new Error('upstream failed token=SUPER-SECRET-TOKEN'));
+        }
+        return Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-live-real',
+            title: 'Hotel California (Live)',
+            artist: 'Eagles',
+            album: 'Hell Freezes Over',
+            releaseYear: 1994,
+            isrc: 'USEE19400001',
+            url: null,
+            variantKind: 'live'
+          }
+        ]);
+      }),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(res.kind).toBe('matched');
+    if (res.kind === 'matched') {
+      expect(res.canonical.variantKind).toBe('live');
+      expect(res.canonical.isrc).toBe('USEE19400001');
+    }
+  });
+
+  it('回归：L3 检索期间抛出 AuthExpiredError 保留已累计模型用量', async () => {
+    const { gateway } = makeFakeLlm(() => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: 't-search-exp',
+          name: 'search_target_catalog',
+          arguments: { query: 'retry query' }
+        }
+      ],
+      usage: { modelProvider: 'openai', modelId: 'gpt-4o-mini', inputTokens: 88, outputTokens: 22, latencyMs: 10 }
+    }));
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    await expect(
+      resolver.resolve(
+        {
+          platform: 'qishui',
+          platformTrackId: 'qs-l3-exp',
+          title: '需要 L3 的歌',
+          artist: '歌手',
+          album: null,
+          isrc: null,
+          durationMs: null,
+          url: null
+        },
+        makeFakeTarget((query) => {
+          if (query === 'retry query') {
+            return Promise.reject(new AuthExpiredError('apple_music', 'token=LEAKED'));
+          }
+          return Promise.resolve([]);
+        }),
+        account,
+        { userId: USER_ID, allowAgentFallback: true }
+      )
+    ).rejects.toMatchObject({
+      name: ResolverAuthExpiredError.name,
+      resolutionStage: 'agent',
+      usage: {
+        modelProvider: 'openai',
+        modelId: 'gpt-4o-mini',
+        inputTokens: 88,
+        outputTokens: 22
+      }
+    });
   });
 });

@@ -1,5 +1,6 @@
 export {
   DefaultTrackResolver,
+  ResolverAuthExpiredError,
   type DefaultTrackResolverOptions
 } from './default-track-resolver.js';
 export {
