@@ -3,18 +3,49 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'state/**', '.agents/**', '**/*.d.ts', 'eslint.config.mjs']
+    ignores: [
+      'dist/**',
+      'packages/web/dist/**',
+      'node_modules/**',
+      'state/**',
+      '.agents/**',
+      '**/*.d.ts',
+      'eslint.config.mjs'
+    ]
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked.map((cfg) => ({
     ...cfg,
-    files: ['packages/**/*.ts', 'vitest.config.ts']
+    files: ['packages/**/*.ts', 'vitest.config.ts'],
+    ignores: ['packages/web/**']
+  })),
+  ...tseslint.configs.recommendedTypeChecked.map((cfg) => ({
+    ...cfg,
+    files: ['packages/web/src/**/*.{ts,tsx}', 'packages/web/vite.config.ts']
   })),
   {
     files: ['packages/**/*.ts', 'vitest.config.ts'],
+    ignores: ['packages/web/**'],
     languageOptions: {
       parserOptions: {
         project: ['./tsconfig.typecheck.json'],
+        tsconfigRootDir: import.meta.dirname
+      }
+    },
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }
+      ]
+    }
+  },
+  {
+    files: ['packages/web/src/**/*.{ts,tsx}', 'packages/web/vite.config.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: ['./packages/web/tsconfig.json'],
         tsconfigRootDir: import.meta.dirname
       }
     },

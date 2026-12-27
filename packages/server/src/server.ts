@@ -23,6 +23,7 @@ import {
   trackIdParamsSchema,
   tracksQueryParamsSchema
 } from './schemas.js';
+import { resolveDefaultWebDistDir, tryServeWebAsset } from './static.js';
 
 export interface ServerDependencies {
   vaultStore: VaultStore;
@@ -30,6 +31,8 @@ export interface ServerDependencies {
   sourceAdapters?: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>;
   defaultUserId?: string;
   logger?: boolean;
+  /** 可选：自定义 Web 控制台构建产物目录；默认自动探测 packages/web/dist。设为 null 可显式禁用静态托管。 */
+  webDistDir?: string | null;
 }
 
 export interface PublicConnectionView {
@@ -154,7 +157,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return sendError(reply, 500, 'INTERNAL_ERROR', '服务内部错误，请稍后重试');
   });
 
-  app.setNotFoundHandler((_request, reply) => {
+  const webDistDir =
+    deps.webDistDir === undefined ? resolveDefaultWebDistDir() : deps.webDistDir;
+
+  app.setNotFoundHandler((request, reply) => {
+    if (webDistDir && tryServeWebAsset(webDistDir, request, reply)) {
+      return reply;
+    }
     return sendError(reply, 404, 'NOT_FOUND', '请求的接口不存在');
   });
 
