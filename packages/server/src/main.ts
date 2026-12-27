@@ -7,6 +7,7 @@ import {
   SyncPipeline,
   SyncScheduler
 } from '../../core/src/index.js';
+import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
 import { createServer } from './server.js';
 
@@ -35,7 +36,11 @@ function start(): void {
   });
 
   const qishuiSourceAdapter = new QishuiSourceAdapter();
-  const sourceAdapters = { qishui: qishuiSourceAdapter };
+  const neteaseSourceAdapter = new NeteaseSourceAdapter();
+  const sourceAdapters = {
+    qishui: qishuiSourceAdapter,
+    netease: neteaseSourceAdapter
+  };
   const syncScheduler = new SyncScheduler({
     vaultStore,
     syncPipeline,
@@ -49,6 +54,7 @@ function start(): void {
     sourceAdapters,
     targetAdapters,
     qishuiSourceAdapter,
+    neteaseSourceAdapter,
     syncScheduler,
     logger: true
   });
