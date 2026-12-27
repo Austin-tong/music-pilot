@@ -181,21 +181,24 @@ function parseSong(raw: unknown): SourceTrackCandidate | null {
 
 /**
  * 合并 /likelist 与「喜欢的音乐」歌单 ID：
- * - /likelist 存在滞后时，歌单往往已能读到最新收藏；
- * - 歌单独有的新曲目按歌单原始顺序置于前端，并保留 /likelist 中其余曲目，去重不漏歌。
+ * - 以歌单真实顺序（最新在前）作为主顺序，避免 /likelist 滞后时乱序；
+ * - 若 /likelist 存在歌单尚未同步的新曲目，则置于前端去重保留，绝不漏歌。
  */
 function mergeLikedTrackIds(likelistIds: string[], playlistIds: string[]): string[] {
-  const likelistSet = new Set(likelistIds);
+  if (playlistIds.length === 0) {
+    return likelistIds;
+  }
+  const playlistSet = new Set(playlistIds);
   const merged: string[] = [];
   const seen = new Set<string>();
 
-  for (const id of playlistIds) {
-    if (!likelistSet.has(id) && !seen.has(id)) {
+  for (const id of likelistIds) {
+    if (!playlistSet.has(id) && !seen.has(id)) {
       seen.add(id);
       merged.push(id);
     }
   }
-  for (const id of likelistIds) {
+  for (const id of playlistIds) {
     if (!seen.has(id)) {
       seen.add(id);
       merged.push(id);
@@ -332,51 +335,53 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     }
 
     const anchorSet = getBaselineAnchorSet(baseline);
-    const newIds: string[] = [];
+    const allNewIds: string[] = [];
     const maxScan = this.pageSize * this.maxDeltaPages;
-    let hitAnchor = false;
-    let reachedEnd = false;
 
-    for (let i = 0; i < mergedIds.length && i < maxScan; i += 1) {
-      const id = mergedIds[i];
-      if (!id) {
-        continue;
-      }
+    for (const id of mergedIds) {
       if (anchorSet.has(id)) {
-        hitAnchor = true;
         break;
       }
-      newIds.push(id);
-    }
-
-    if (hitAnchor || mergedIds.length <= maxScan) {
-      reachedEnd = true;
+      allNewIds.push(id);
     }
 
     // 无新增曲目（包括取消最新首曲但第 2..20 首仍命中窗口的情况）：保持原游标不变
-    if (newIds.length === 0) {
+    if (allNewIds.length === 0) {
       return {
         items: [],
         nextCursor: cursor,
-        hasMore: !reachedEnd
+        hasMore: false
       };
     }
 
-    const items = await this.fetchSongDetails(credentials, newIds);
+    // 超过单轮扫描上限时，从靠近旧锚点的最老一批向最新方向推进，确保下轮无重复、不漏歌
+    const hasMore = allNewIds.length > maxScan;
+    const batchStartIndex = hasMore ? allNewIds.length - maxScan : 0;
+    const batchIds = hasMore ? allNewIds.slice(batchStartIndex) : allNewIds;
 
-    if (!reachedEnd) {
-      return {
-        items,
-        nextCursor: cursor,
-        hasMore: true
-      };
+    const detailMap = await this.fetchSongDetailMap(credentials, batchIds);
+    const missingIds = batchIds.filter((id) => !detailMap.has(id));
+    if (missingIds.length > 0) {
+      // 详情部分缺失时拒绝推进锚点，抛出可重试上游错误，避免永久漏歌
+      throw new DomainError(
+        'UPSTREAM_ERROR',
+        `网易云曲目详情部分缺失（missing=${String(missingIds.length)}），已保留原游标等待重试`
+      );
     }
 
-    const newAnchorIds = mergedIds.slice(0, DEFAULT_ANCHOR_WINDOW_SIZE);
+    const items: SourceTrackCandidate[] = [];
+    for (const id of batchIds) {
+      const found = detailMap.get(id);
+      if (found) {
+        items.push(found);
+      }
+    }
+
+    const newAnchorIds = mergedIds.slice(batchStartIndex, batchStartIndex + DEFAULT_ANCHOR_WINDOW_SIZE);
     return {
       items,
       nextCursor: serializeBaselineCursor(newAnchorIds[0] ?? null, this.now(), newAnchorIds),
-      hasMore: false
+      hasMore
     };
   }
 
@@ -501,7 +506,10 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     const seen = new Set<string>();
     for (const rawId of payload.ids) {
       const id = asIdString(rawId);
-      if (id && !seen.has(id)) {
+      if (!id) {
+        throw new DomainError('UPSTREAM_ERROR', '网易云喜爱列表响应包含非法曲目 ID');
+      }
+      if (!seen.has(id)) {
         seen.add(id);
         ids.push(id);
       }
@@ -544,13 +552,17 @@ export class NeteaseSourceAdapter implements SourceAdapter {
 
       let addedThisPage = 0;
       for (const rawSong of payload.songs) {
-        if (rawSong && typeof rawSong === 'object') {
-          const id = asIdString((rawSong as { id?: unknown }).id);
-          if (id && !seen.has(id)) {
-            seen.add(id);
-            ids.push(id);
-            addedThisPage += 1;
-          }
+        if (!rawSong || typeof rawSong !== 'object') {
+          throw new DomainError('UPSTREAM_ERROR', '网易云喜欢的音乐歌单包含非法曲目条目');
+        }
+        const id = asIdString((rawSong as { id?: unknown }).id);
+        if (!id) {
+          throw new DomainError('UPSTREAM_ERROR', '网易云喜欢的音乐歌单包含非法曲目 ID');
+        }
+        if (!seen.has(id)) {
+          seen.add(id);
+          ids.push(id);
+          addedThisPage += 1;
         }
       }
 
@@ -608,10 +620,10 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     return null;
   }
 
-  private async fetchSongDetails(
+  private async fetchSongDetailMap(
     credentials: NeteaseCredentials,
     ids: string[]
-  ): Promise<SourceTrackCandidate[]> {
+  ): Promise<Map<string, SourceTrackCandidate>> {
     const byId = new Map<string, SourceTrackCandidate>();
 
     for (let offset = 0; offset < ids.length; offset += SONG_DETAIL_BATCH_SIZE) {
@@ -640,6 +652,14 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       }
     }
 
+    return byId;
+  }
+
+  private async fetchSongDetails(
+    credentials: NeteaseCredentials,
+    ids: string[]
+  ): Promise<SourceTrackCandidate[]> {
+    const byId = await this.fetchSongDetailMap(credentials, ids);
     const ordered: SourceTrackCandidate[] = [];
     for (const id of ids) {
       const found = byId.get(id);
@@ -710,17 +730,19 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     if (code === undefined || code === null) {
       return;
     }
-    const numeric = typeof code === 'number' ? code : Number(code);
-    if (!Number.isFinite(numeric) || numeric === 200) {
+    if (typeof code !== 'number' || !Number.isFinite(code)) {
+      throw new DomainError('UPSTREAM_ERROR', '网易云接口返回非法响应状态码');
+    }
+    if (code === 200) {
       return;
     }
-    if (RATE_LIMIT_CODES.has(numeric)) {
+    if (RATE_LIMIT_CODES.has(code)) {
       const retryAfterMs = parseRetryAfterMs(retryAfterHeader, this.defaultRetryAfterMs);
       throw new RateLimitedError(retryAfterMs, '网易云平台风控限流，已按退避策略延后重试');
     }
-    if (AUTH_EXPIRED_CODES.has(numeric)) {
+    if (AUTH_EXPIRED_CODES.has(code)) {
       throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
     }
-    throw new DomainError('UPSTREAM_ERROR', `网易云接口返回异常状态码（code=${String(numeric)}）`);
+    throw new DomainError('UPSTREAM_ERROR', `网易云接口返回异常状态码（code=${String(code)}）`);
   }
 }

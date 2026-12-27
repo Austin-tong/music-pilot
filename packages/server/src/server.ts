@@ -562,47 +562,78 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         };
       }
 
-      // 确认登录成功：先校验 uid，再加密落盘并立即建立基线游标
-      neteaseQrSessions.delete(params.sessionId);
-      const identity = await neteaseSourceAdapter.verifyCookie(poll.cookie, poll.bridgeBaseUrl);
+      // 确认登录成功：慢确认期间保留会话，待校验与基线完成后单次落盘再清理会话；若期间已被并发更新则丢弃旧写回
+      const snapshot = deps.vaultStore.getAccount(userId, 'netease');
+      const snapshotId = snapshot?.id ?? null;
+      const snapshotUpdatedAt = snapshot?.updatedAt ?? null;
+      const snapshotCredentials = snapshot?.credentials ?? null;
+
+      let identity: { uid: string; nickname: string; bridgeBaseUrl: string };
+      let plaintextCredentials: string;
+      let baselineCursor: string | null = null;
+      let baselineEstablished = false;
+
+      try {
+        identity = await neteaseSourceAdapter.verifyCookie(poll.cookie, poll.bridgeBaseUrl);
+        const now = Date.now();
+        plaintextCredentials = serializeNeteaseCredentials({
+          cookie: poll.cookie,
+          uid: identity.uid,
+          bridgeBaseUrl: identity.bridgeBaseUrl,
+          nickname: identity.nickname || undefined,
+          expiresAt: null
+        });
+
+        const probeAccount: DecryptedPlatformAccount = {
+          id: snapshot?.id ?? 'probe',
+          userId,
+          platform: 'netease',
+          status: 'connected',
+          credentials: plaintextCredentials,
+          cursor: null,
+          lastVerifiedAt: now,
+          createdAt: snapshot?.createdAt ?? now,
+          updatedAt: now
+        };
+
+        try {
+          const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+          baselineCursor = baseline.nextCursor;
+          baselineEstablished = true;
+        } catch {
+          // 基线拉取失败不影响已成功校验的加密连接，后续调度器会继续执行 baseline-only
+        }
+      } finally {
+        neteaseQrSessions.delete(params.sessionId);
+      }
+
+      const latest = deps.vaultStore.getAccount(userId, 'netease');
+      if (
+        (latest?.id ?? null) !== snapshotId ||
+        (latest?.updatedAt ?? null) !== snapshotUpdatedAt ||
+        (latest?.credentials ?? null) !== snapshotCredentials
+      ) {
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: '账号已在其他请求中更新，已忽略过期扫码写回',
+          baselineEstablished: false,
+          accountLabel: identity.nickname || identity.uid,
+          account: latest ? toPublicConnection(latest) : null
+        };
+      }
+
       const now = Date.now();
-      const plaintextCredentials = serializeNeteaseCredentials({
-        cookie: poll.cookie,
-        uid: identity.uid,
-        bridgeBaseUrl: identity.bridgeBaseUrl,
-        nickname: identity.nickname || undefined,
-        expiresAt: null
-      });
-      let account = deps.vaultStore.saveAccount({
+      const account = deps.vaultStore.saveAccount({
+        id: snapshot?.id,
         userId,
         platform: 'netease',
         status: 'connected',
         plaintextCredentials,
-        cursor: null,
+        cursor: baselineCursor,
         lastVerifiedAt: now,
         now
       });
-
-      let baselineEstablished = false;
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'netease');
-        if (decrypted) {
-          const baseline = await neteaseSourceAdapter.fetchLikesSince(decrypted, null);
-          account = deps.vaultStore.saveAccount({
-            id: account.id,
-            userId,
-            platform: 'netease',
-            status: 'connected',
-            plaintextCredentials,
-            cursor: baseline.nextCursor,
-            lastVerifiedAt: now,
-            now
-          });
-          baselineEstablished = true;
-        }
-      } catch {
-        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
-      }
 
       deps.syncScheduler?.resumeSource('netease');
 
@@ -632,6 +663,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const identity = await neteaseSourceAdapter.verifyCookie(body.cookie, bridgeBaseUrl);
     const now = Date.now();
     const existing = deps.vaultStore.getAccount(userId, 'netease');
+    const existingUid = existing
+      ? (parseNeteaseCredentials(existing.credentials)?.uid ?? null)
+      : null;
+    const uidChanged = existingUid !== null && existingUid !== identity.uid;
     const plaintextCredentials = serializeNeteaseCredentials({
       cookie: body.cookie,
       uid: identity.uid,
@@ -641,39 +676,42 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       expiresAt: null
     });
 
-    let account = deps.vaultStore.saveAccount({
+    const preserveExistingCursor =
+      !uidChanged && existing?.cursor !== null && existing?.cursor !== undefined;
+    let cursorToSave: string | null = preserveExistingCursor ? existing.cursor : null;
+    let baselineEstablished = preserveExistingCursor;
+
+    if (!preserveExistingCursor) {
+      const probeAccount: DecryptedPlatformAccount = {
+        id: existing?.id ?? 'probe',
+        userId,
+        platform: 'netease',
+        status: 'connected',
+        credentials: plaintextCredentials,
+        cursor: null,
+        lastVerifiedAt: now,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now
+      };
+      try {
+        const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+        cursorToSave = baseline.nextCursor;
+        baselineEstablished = true;
+      } catch {
+        // 基线拉取失败不影响已建立的加密连接，且换绑新 UID 时绝不保留旧游标
+      }
+    }
+
+    const account = deps.vaultStore.saveAccount({
       id: existing?.id,
       userId,
       platform: 'netease',
       status: 'connected',
       plaintextCredentials,
-      cursor: existing?.cursor ?? null,
+      cursor: cursorToSave,
       lastVerifiedAt: now,
       now
     });
-
-    let baselineEstablished = existing?.cursor !== null && existing?.cursor !== undefined;
-    if (!baselineEstablished) {
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'netease');
-        if (decrypted) {
-          const baseline = await neteaseSourceAdapter.fetchLikesSince(decrypted, null);
-          account = deps.vaultStore.saveAccount({
-            id: account.id,
-            userId,
-            platform: 'netease',
-            status: 'connected',
-            plaintextCredentials,
-            cursor: baseline.nextCursor,
-            lastVerifiedAt: now,
-            now
-          });
-          baselineEstablished = true;
-        }
-      } catch {
-        // 基线拉取失败不影响已建立的加密连接
-      }
-    }
 
     deps.syncScheduler?.resumeSource('netease');
 

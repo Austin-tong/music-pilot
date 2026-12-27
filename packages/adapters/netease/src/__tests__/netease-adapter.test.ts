@@ -520,4 +520,212 @@ describe('NeteaseSourceAdapter 只读采集与边界保护', () => {
     expect(page2.hasMore).toBe(false);
     expect(page2.nextCursor).toBeNull();
   });
+
+  it('回归 #3：/login/status 返回非数字 data.code（如 "bad"）时抛 UPSTREAM_ERROR', async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        jsonResponse({
+          data: { code: 'bad', account: { id: 123456789 }, profile: { nickname: '异常' } }
+        })
+      )
+    );
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    let caught: unknown;
+    try {
+      await adapter.verifyCookie(SECRET_COOKIE, TEST_BRIDGE);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_ERROR');
+  });
+
+  it('回归 #4：畸形 ids 数组（如 [null, "bad", {}]）抛 UPSTREAM_ERROR 绝不建空基线', async () => {
+    let malformed = true;
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(
+          jsonResponse({ code: 200, ids: malformed ? [null, 'bad', {}] : [201, 200] })
+        );
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        return Promise.resolve(jsonResponse({ code: 200, songs: [{ id: 201 }, { id: 200 }] }));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    let caught: unknown;
+    try {
+      await adapter.fetchLikesSince(makeAccount(null), null);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_ERROR');
+
+    malformed = false;
+    const baseline = await adapter.fetchLikesSince(makeAccount(null), null);
+    expect(baseline.items).toEqual([]);
+    expect(baseline.nextCursor).toBeTruthy();
+  });
+
+  it('回归 #5：超过单轮扫描上限（1001 首新增）从最老一批推进，无重复且不漏第 1001 首', async () => {
+    const initialCursor = serializeBaselineCursor('1', 1_700_000_000_000, ['1']);
+    const allIds = Array.from({ length: 1002 }, (_, i) => 1002 - i); // [1002, 1001, ..., 2, 1]
+
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: allIds }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const limit = Number(url.searchParams.get('limit') ?? '500');
+        return Promise.resolve(
+          jsonResponse({ code: 200, songs: allIds.slice(offset, offset + limit).map((id) => ({ id })) })
+        );
+      }
+      if (url.pathname === '/song/detail') {
+        const reqIds = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            songs: reqIds.map((id) => ({ id: Number(id), name: `歌-${id}`, ar: [{ name: 'A' }], dt: 1000 }))
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      pageSize: 50,
+      maxDeltaPages: 20
+    });
+
+    const round1 = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    expect(round1.items).toHaveLength(1000);
+    expect(round1.hasMore).toBe(true);
+    expect(round1.items[0]?.platformTrackId).toBe('1001');
+    expect(round1.items[999]?.platformTrackId).toBe('2');
+
+    const round2 = await adapter.fetchLikesSince(makeAccount(round1.nextCursor), round1.nextCursor);
+    expect(round2.items).toHaveLength(1);
+    expect(round2.hasMore).toBe(false);
+    expect(round2.items[0]?.platformTrackId).toBe('1002');
+
+    const collected = new Set([...round1.items, ...round2.items].map((i) => i.platformTrackId));
+    expect(collected.size).toBe(1001);
+    expect(collected.has('2')).toBe(true);
+    expect(collected.has('1002')).toBe(true);
+  });
+
+  it('回归 #6：/song/detail 部分缺失时抛 UPSTREAM_ERROR 不推进锚点，恢复后补回', async () => {
+    const initialCursor = serializeBaselineCursor('1', 1_700_000_000_000, ['1']);
+    let dropMiddle = true;
+
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: [4, 3, 2, 1] }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        return Promise.resolve(
+          jsonResponse({ code: 200, songs: [{ id: 4 }, { id: 3 }, { id: 2 }, { id: 1 }] })
+        );
+      }
+      if (url.pathname === '/song/detail') {
+        const reqIds = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        const filtered = dropMiddle ? reqIds.filter((id) => id !== '3') : reqIds;
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            songs: filtered.map((id) => ({ id: Number(id), name: `歌-${id}`, ar: [{ name: 'A' }], dt: 1000 }))
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    let caught: unknown;
+    try {
+      await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_ERROR');
+
+    dropMiddle = false;
+    const recovered = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    expect(recovered.items.map((i) => i.platformTrackId)).toEqual(['4', '3', '2']);
+  });
+
+  it('回归 #7：/likelist 滞后 [4,2,1] 而歌单为 [4,3,2,1] 时按完整歌单顺序返回 [4,3]', async () => {
+    const initialCursor = serializeBaselineCursor('2', 1_700_000_000_000, ['2', '1']);
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: [4, 2, 1] }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        return Promise.resolve(
+          jsonResponse({ code: 200, songs: [{ id: 4 }, { id: 3 }, { id: 2 }, { id: 1 }] })
+        );
+      }
+      if (url.pathname === '/song/detail') {
+        const reqIds = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            songs: reqIds.map((id) => ({ id: Number(id), name: `歌-${id}`, ar: [{ name: 'A' }], dt: 1000 }))
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    expect(result.items.map((i) => i.platformTrackId)).toEqual(['4', '3']);
+  });
 });
