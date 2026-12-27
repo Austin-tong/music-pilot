@@ -367,7 +367,7 @@ describe('可选管理员口令鉴权与启动安全防线 (ADR-0003)', () => {
     expect(JSON.stringify(profiles)).not.toContain('sk-never-leak-this-key');
   });
 
-  it('P1 回归：恢复脚本先暂存校验归档，损坏归档不会删除原库', () => {
+  it('P1 回归：恢复脚本通过 PRAGMA integrity_check 校验（完好归档/坏 tar/截断 100 字节 SQLite）', () => {
     const restoreDir = mkdtempSync(join(tmpdir(), 'music-pilot-restore-test-'));
     try {
       const dataDir = join(restoreDir, 'data');
@@ -375,15 +375,24 @@ describe('可选管理员口令鉴权与启动安全防线 (ADR-0003)', () => {
       const srcDir = join(restoreDir, 'src');
       execFileSync('mkdir', ['-p', dataDir, backupDir, srcDir]);
 
+      // 生成真实的原始 SQLite 库与待恢复 SQLite 库
       const originalDb = join(dataDir, 'music-pilot.sqlite');
-      writeFileSync(originalDb, 'SQLite format 3\0original-data');
+      const origStore = new SqliteVaultStore({
+        dbPath: originalDb,
+        cipher: new AesGcmSecretCipher(Buffer.from(MASTER_KEY_HEX, 'hex'))
+      });
+      origStore.upsertCanonicalTrack({
+        userId: 'local-user',
+        title: 'Original Track',
+        artist: 'Original Artist',
+        album: null,
+        isrc: null,
+        variantKind: 'original'
+      });
+      origStore.close();
+      const origBytes = readFileSync(originalDb);
       writeFileSync(`${originalDb}-wal`, 'stale-wal');
       writeFileSync(`${originalDb}-shm`, 'stale-shm');
-
-      // 构造损坏归档（不是有效 SQLite 头）
-      writeFileSync(join(srcDir, 'music-pilot.sqlite'), 'not-a-sqlite-file');
-      const badTar = join(backupDir, 'bad.tar.gz');
-      execFileSync('tar', ['czf', badTar, '-C', srcDir, 'music-pilot.sqlite']);
 
       const restoreScript = `
         stage="$DATA_DIR/.restore-tmp"
@@ -391,30 +400,71 @@ describe('可选管理员口令鉴权与启动安全防线 (ADR-0003)', () => {
         trap 'rm -rf "$stage"' EXIT
         tar xzf "$BACKUP_TAR" -C "$stage"
         test -s "$stage/music-pilot.sqlite"
-        test "$(head -c 15 "$stage/music-pilot.sqlite")" = "SQLite format 3"
+        node -e '
+          const Database = require("better-sqlite3");
+          const db = new Database(process.env.DATA_DIR + "/.restore-tmp/music-pilot.sqlite", { readonly: true, fileMustExist: true });
+          try {
+            const res = db.pragma("integrity_check", { simple: true });
+            if (res !== "ok") throw new Error("integrity_check failed: " + res);
+          } finally {
+            db.close();
+          }
+        '
         mv -f "$stage/music-pilot.sqlite" "$DATA_DIR/music-pilot.sqlite"
         rm -f "$DATA_DIR/music-pilot.sqlite-wal" "$DATA_DIR/music-pilot.sqlite-shm"
       `;
 
-      const badResult = spawnSync('sh', ['-eu', '-c', restoreScript], {
+      // 1) 坏 tar 归档：必须非零退出且保留原库
+      const badTar = join(backupDir, 'bad-tar.tar.gz');
+      writeFileSync(badTar, 'not-a-valid-tar-archive');
+      const badTarRes = spawnSync('sh', ['-eu', '-c', restoreScript], {
         env: { ...process.env, DATA_DIR: dataDir, BACKUP_TAR: badTar }
       });
-      expect(badResult.status).not.toBe(0);
-      expect(readFileSync(originalDb, 'utf8')).toBe('SQLite format 3\0original-data');
+      expect(badTarRes.status).not.toBe(0);
+      expect(readFileSync(originalDb).equals(origBytes)).toBe(true);
       expect(existsSync(`${originalDb}-wal`)).toBe(true);
+      expect(existsSync(join(dataDir, '.restore-tmp'))).toBe(false);
 
-      // 构造有效归档
-      writeFileSync(join(srcDir, 'music-pilot.sqlite'), 'SQLite format 3\0restored-data');
+      // 2) 合法 tar 但内含截断到 100 字节的损坏 SQLite：必须非零退出且保留原库
+      writeFileSync(join(srcDir, 'music-pilot.sqlite'), origBytes.subarray(0, 100));
+      const truncatedTar = join(backupDir, 'truncated-sqlite.tar.gz');
+      execFileSync('tar', ['czf', truncatedTar, '-C', srcDir, 'music-pilot.sqlite']);
+      const truncatedRes = spawnSync('sh', ['-eu', '-c', restoreScript], {
+        env: { ...process.env, DATA_DIR: dataDir, BACKUP_TAR: truncatedTar }
+      });
+      expect(truncatedRes.status).not.toBe(0);
+      expect(readFileSync(originalDb).equals(origBytes)).toBe(true);
+      expect(existsSync(`${originalDb}-wal`)).toBe(true);
+      expect(existsSync(join(dataDir, '.restore-tmp'))).toBe(false);
+
+      // 3) 完好 SQLite 归档：退出 0、原子替换并清理旧 -wal/-shm
+      const goodSrcDb = join(srcDir, 'music-pilot.sqlite');
+      rmSync(goodSrcDb, { force: true });
+      const goodStore = new SqliteVaultStore({
+        dbPath: goodSrcDb,
+        cipher: new AesGcmSecretCipher(Buffer.from(MASTER_KEY_HEX, 'hex'))
+      });
+      goodStore.upsertCanonicalTrack({
+        userId: 'local-user',
+        title: 'Restored Track',
+        artist: 'Restored Artist',
+        album: null,
+        isrc: null,
+        variantKind: 'original'
+      });
+      goodStore.close();
+      const goodBytes = readFileSync(goodSrcDb);
       const goodTar = join(backupDir, 'good.tar.gz');
       execFileSync('tar', ['czf', goodTar, '-C', srcDir, 'music-pilot.sqlite']);
 
-      const goodResult = spawnSync('sh', ['-eu', '-c', restoreScript], {
+      const goodRes = spawnSync('sh', ['-eu', '-c', restoreScript], {
         env: { ...process.env, DATA_DIR: dataDir, BACKUP_TAR: goodTar }
       });
-      expect(goodResult.status).toBe(0);
-      expect(readFileSync(originalDb, 'utf8')).toBe('SQLite format 3\0restored-data');
+      expect(goodRes.status).toBe(0);
+      expect(readFileSync(originalDb).equals(goodBytes)).toBe(true);
       expect(existsSync(`${originalDb}-wal`)).toBe(false);
       expect(existsSync(`${originalDb}-shm`)).toBe(false);
+      expect(existsSync(join(dataDir, '.restore-tmp'))).toBe(false);
     } finally {
       rmSync(restoreDir, { recursive: true, force: true });
     }

@@ -51,7 +51,7 @@ jobs:
           docker build -t music-pilot:ci .
           docker images music-pilot:ci
 
-      - name: 启动容器并验证健康检查、鉴权防线与重启持久化
+      - name: 启动容器并验证拒启防线、鉴权登出与重建容器持久化
         env:
           CONTAINER_NAME: music-pilot-ci-smoke
           VOLUME_NAME: music-pilot-ci-data
@@ -60,14 +60,27 @@ jobs:
           MASTER_KEY="$(openssl rand -base64 32)"
           ADMIN_PASSWORD="$(openssl rand -hex 16)"
 
-          docker volume create "$VOLUME_NAME"
-          docker run -d \
-            --name "$CONTAINER_NAME" \
-            -p 127.0.0.1:8730:8730 \
-            -v "$VOLUME_NAME:/data" \
+          # 1) 非回环地址无口令启动必须非零退出拒绝启动
+          if docker run --rm \
+            -e "HOST=0.0.0.0" \
             -e "MUSICPILOT_MASTER_KEY=$MASTER_KEY" \
-            -e "MUSICPILOT_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
-            music-pilot:ci
+            music-pilot:ci; then
+            echo "错误：非回环无口令启动应当被拒绝"
+            exit 1
+          fi
+
+          # 2) 使用命名卷与口令启动容器
+          docker volume create "$VOLUME_NAME"
+          run_container() {
+            docker run -d \
+              --name "$CONTAINER_NAME" \
+              -p 127.0.0.1:8730:8730 \
+              -v "$VOLUME_NAME:/data" \
+              -e "MUSICPILOT_MASTER_KEY=$MASTER_KEY" \
+              -e "MUSICPILOT_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
+              music-pilot:ci
+          }
+          run_container
 
           wait_health() {
             for _ in $(seq 1 30); do
@@ -82,26 +95,60 @@ jobs:
 
           wait_health
 
-          # 未登录访问业务接口（含大小写绕过与空 JSON 请求体）必须返回 401
+          # 3) 未登录访问业务接口（含大小写绕过与空 JSON 请求体）必须返回 401
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8730/v1/vault/tracks)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8730/V1/vault/tracks)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '' http://127.0.0.1:8730/v1/vault/ingest)" = "401"
 
-          # 登录获取 Bearer Token 并访问业务接口
-          LOGIN_JSON="$(curl -fsS -X POST http://127.0.0.1:8730/v1/auth/login \
+          # 4) 登录获取 Cookie 与 Bearer Token 并访问业务接口
+          COOKIE_JAR="$(mktemp)"
+          trap 'rm -f "$COOKIE_JAR"' EXIT
+          LOGIN_JSON="$(curl -fsS -c "$COOKIE_JAR" -X POST http://127.0.0.1:8730/v1/auth/login \
             -H 'Content-Type: application/json' \
             -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
           TOKEN="$(printf '%s' "$LOGIN_JSON" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" http://127.0.0.1:8730/v1/vault/tracks)" = "200"
 
-          # 重启容器后验证健康探活与重新登录访问持久化数据正常
-          docker restart "$CONTAINER_NAME"
+          # 5) 写入一条真实持久化曲目记录（仅测试占位数据）
+          docker exec "$CONTAINER_NAME" node -e "
+            import('./dist/packages/core/src/index.js').then(({ AesGcmSecretCipher, SqliteVaultStore }) => {
+              const store = new SqliteVaultStore({
+                dbPath: process.env.MUSICPILOT_DB_PATH,
+                cipher: AesGcmSecretCipher.fromBase64Key(process.env.MUSICPILOT_MASTER_KEY)
+              });
+              try {
+                store.upsertCanonicalTrack({
+                  userId: 'local-user',
+                  title: 'CI Smoke Track',
+                  artist: 'CI Artist',
+                  album: 'CI Album',
+                  isrc: 'USCI02600001',
+                  variantKind: 'original'
+                });
+              } finally {
+                store.close();
+              }
+            });
+          "
+          TRACKS_BEFORE="$(curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks)"
+          printf '%s' "$TRACKS_BEFORE" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (d.total !== 1 || d.items[0]?.title !== 'CI Smoke Track') process.exit(1);"
+
+          # 6) 登出后旧 Bearer Token 与旧 Cookie 再次访问必须返回 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/auth/logout)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" http://127.0.0.1:8730/v1/vault/tracks)" = "401"
+
+          # 7) 删除并重建容器挂载同一命名卷，登录后验证曲目数据持久化仍在
+          docker rm -f "$CONTAINER_NAME"
+          run_container
           wait_health
           LOGIN_JSON_2="$(curl -fsS -X POST http://127.0.0.1:8730/v1/auth/login \
             -H 'Content-Type: application/json' \
             -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
           TOKEN_2="$(printf '%s' "$LOGIN_JSON_2" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN_2" http://127.0.0.1:8730/v1/vault/tracks)" = "200"
+          TRACKS_AFTER="$(curl -fsS -H "Authorization: Bearer $TOKEN_2" http://127.0.0.1:8730/v1/vault/tracks)"
+          printf '%s' "$TRACKS_AFTER" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (d.total !== 1 || d.items[0]?.title !== 'CI Smoke Track') process.exit(1);"
 
       - name: 清理测试容器与临时卷
         if: always()

@@ -57,19 +57,27 @@ docker run --rm \
   alpine tar czf /backup/music-pilot-backup-$(date +%Y%m%d).tar.gz -C /data .
 docker compose start music-pilot
 
-# 恢复（先解压到暂存目录并校验 SQLite 文件头与可读性，通过后才原子替换原库并清理旧 WAL/SHM；
-# 任一步失败都会保留原库且保持服务停止，切勿无条件自动启动）
+# 恢复（使用 music-pilot 镜像内置 node + better-sqlite3 在暂存目录只读执行 PRAGMA integrity_check，
+# 校验结果为 ok 后才原子替换原库并清理旧 WAL/SHM；损坏或截断归档会立即非零退出并保留原库）
 docker compose stop music-pilot && \
-docker run --rm \
-  -v music-pilot-data:/data \
+docker compose run --rm --no-deps --entrypoint sh \
   -v "$(pwd)":/backup:ro \
-  alpine sh -eu -c '
+  music-pilot -eu -c '
     stage=/data/.restore-tmp
     rm -rf "$stage" && mkdir -p "$stage"
     trap "rm -rf \"$stage\"" EXIT
     tar xzf /backup/music-pilot-backup-YYYYMMDD.tar.gz -C "$stage"
     test -s "$stage/music-pilot.sqlite"
-    test "$(head -c 15 "$stage/music-pilot.sqlite")" = "SQLite format 3"
+    node -e "
+      const Database = require(\"better-sqlite3\");
+      const db = new Database(\"/data/.restore-tmp/music-pilot.sqlite\", { readonly: true, fileMustExist: true });
+      try {
+        const res = db.pragma(\"integrity_check\", { simple: true });
+        if (res !== \"ok\") throw new Error(\"integrity_check failed: \" + res);
+      } finally {
+        db.close();
+      }
+    "
     mv -f "$stage/music-pilot.sqlite" /data/music-pilot.sqlite
     rm -f /data/music-pilot.sqlite-wal /data/music-pilot.sqlite-shm
   ' && \
