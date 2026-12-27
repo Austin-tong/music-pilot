@@ -6,6 +6,7 @@
   "include": [
     "packages/core/src/**/*.ts",
     "packages/server/src/**/*.ts",
+    "packages/adapters/qishui/src/**/*.ts",
     "packages/adapters/apple-music/src/**/*.ts",
     "vitest.config.ts",
     "packages/core/drizzle.config.ts"

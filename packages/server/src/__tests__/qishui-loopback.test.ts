@@ -1,0 +1,483 @@
+import http from 'node:http';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AesGcmSecretCipher,
+  DEFAULT_SCHEDULER_INTERVAL_MS,
+  DefaultTrackResolver,
+  OpenSourceEntitlementGate,
+  SqliteVaultStore,
+  SyncPipeline,
+  SyncScheduler,
+  type TargetAdapter
+} from '../../../core/src/index.js';
+import {
+  QishuiQrLoginClient,
+  QishuiSourceAdapter
+} from '../../../adapters/qishui/src/index.js';
+import { createServer } from '../server.js';
+
+const MOCK_SESSION_ID = 'loopback_secret_session_42';
+
+interface MockTrack {
+  id: string;
+  name: string;
+  artists: Array<{ name: string }>;
+  album: { name: string };
+  duration: number;
+  isrc?: string;
+}
+
+describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + SyncScheduler', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('完整跑通 扫码 -> 建基线 -> 新增点赞 -> 调度器增量捕获 -> 分批导入历史，且无明文泄露/无残留定时器/耗时<50ms', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mp-qishui-loopback-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'vault.db');
+
+    let likedTracks: MockTrack[] = [
+      {
+        id: 'old-2',
+        name: '历史老歌二',
+        artists: [{ name: '歌手乙' }],
+        album: { name: '老专辑二' },
+        duration: 210,
+        isrc: 'CNB012400002'
+      },
+      {
+        id: 'old-1',
+        name: '历史老歌一',
+        artists: [{ name: '歌手甲' }],
+        album: { name: '老专辑一' },
+        duration: 195,
+        isrc: 'CNA012400001'
+      }
+    ];
+
+    let collectionRequestCount = 0;
+    const mockServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+
+      if (url.pathname === '/passport/web/get_qrcode/') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: 'success',
+            data: {
+              error_code: 0,
+              token: 'loopback-qr-token',
+              qrcode_index_url: `http://127.0.0.1/qr/loopback`,
+              is_frontier: true
+            }
+          })
+        );
+        return;
+      }
+
+      if (url.pathname === '/passport/web/check_qrconnect/') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: 'success',
+            data: {
+              error_code: 0,
+              status: 'confirmed',
+              redirect_url: '/passport/callback?ok=1'
+            }
+          })
+        );
+        return;
+      }
+
+      if (url.pathname === '/passport/callback') {
+        res.writeHead(302, {
+          location: '/',
+          'set-cookie': `sessionid=${MOCK_SESSION_ID}; Path=/; HttpOnly`
+        });
+        res.end();
+        return;
+      }
+
+      if (url.pathname === '/') {
+        // 真实汽水行为：终点返回 404，但上一步 Cookie 必须已捕获
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+
+      if (url.pathname === '/luna/pc/me') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status_code: 0,
+            my_info: { id: '555666', nickname: '回环测试用户' }
+          })
+        );
+        return;
+      }
+
+      if (url.pathname === '/luna/pc/user/collection/mixed') {
+        collectionRequestCount += 1;
+        const count = Number(url.searchParams.get('count') ?? '50');
+        const cursor = url.searchParams.get('cursor') ?? '';
+        const start = cursor ? Number(cursor) : 0;
+        const slice = likedTracks.slice(start, start + count);
+        const nextIdx = start + slice.length;
+        const hasMore = nextIdx < likedTracks.length;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status_code: 0,
+            total_num: likedTracks.length,
+            has_more: hasMore,
+            next_cursor: hasMore ? String(nextIdx) : null,
+            mixed_collections: slice.map((playable) => ({ playable }))
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      mockServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = mockServer.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to bind mock server');
+    }
+    const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('fedcba9876543210fedcba9876543210').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath, cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'AM', expiresAt: null })),
+      searchCatalog: vi.fn((_acc, query: string) => {
+        const matched = likedTracks.find(
+          (t) =>
+            (t.isrc && query.includes(t.isrc)) ||
+            query.includes(t.name)
+        );
+        if (!matched) {
+          return Promise.resolve([]);
+        }
+        return Promise.resolve([
+          {
+            platform: 'apple_music' as const,
+            catalogTrackId: `am-${matched.id}`,
+            title: matched.name,
+            artist: matched.artists[0]?.name ?? '未知艺人',
+            album: matched.album.name,
+            releaseYear: 2024,
+            isrc: matched.isrc ?? null,
+            url: null,
+            variantKind: 'original' as const
+          }
+        ]);
+      }),
+      addToLibrary: vi.fn((_acc, id: string) =>
+        Promise.resolve({
+          catalogTrackId: id,
+          added: true,
+          alreadyPresent: false
+        })
+      )
+    };
+
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate,
+      targetAdapters: { apple_music: targetAdapter }
+    });
+
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'am-loopback-token' })
+    });
+
+    const qishuiQrClient = new QishuiQrLoginClient({
+      baseUrl,
+      allowedRedirectHosts: ['127.0.0.1'],
+      minPollIntervalMs: 0
+    });
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ baseUrl });
+
+    let virtualNow = Date.now();
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      targetPlatform: 'apple_music',
+      now: () => virtualNow
+    });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiQrClient,
+      qishuiSourceAdapter,
+      syncScheduler: scheduler
+    });
+
+    try {
+      await app.ready();
+      const loopbackStart = performance.now();
+
+      // 1. 启动扫码
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/qr/start'
+      });
+      expect(startRes.statusCode).toBe(200);
+      const startBody = startRes.json<{ sessionId: string; qrUrl: string }>();
+      expect(startBody.sessionId).toBeTruthy();
+
+      // 2. 轮询确认（捕获 302 -> 404 Cookie，加密落库，建立 baseline）
+      const pollRes = await app.inject({
+        method: 'GET',
+        url: `/v1/connections/qishui/qr/${startBody.sessionId}`
+      });
+      expect(pollRes.statusCode).toBe(200);
+      const pollRaw = pollRes.body;
+      expect(pollRaw).not.toContain(MOCK_SESSION_ID);
+      const pollBody = pollRes.json<{
+        status: string;
+        baselineEstablished: boolean;
+        account: { status: string; cursor: string | null };
+      }>();
+      expect(pollBody.status).toBe('confirmed');
+      expect(pollBody.baselineEstablished).toBe(true);
+      expect(pollBody.account.cursor).toBeTruthy();
+
+      // 验证落盘是 v1: 密文，不含明文 sessionid
+      const listed = vaultStore.listAccounts('local-user');
+      const qsRaw = listed.find((a) => a.platform === 'qishui');
+      expect(qsRaw?.encryptedCredentials.startsWith('v1:')).toBe(true);
+      expect(qsRaw?.encryptedCredentials).not.toContain(MOCK_SESSION_ID);
+
+      // 基线建立后 Vault 尚无历史曲目
+      expect(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(0);
+
+      // 3. 无新增巡检 Perf：<= 2 次请求
+      collectionRequestCount = 0;
+      const noopStart = performance.now();
+      const noopTick = await scheduler.tickSource('qishui');
+      const noopElapsedMs = performance.now() - noopStart;
+      expect(noopTick.status).toBe('completed');
+      expect(noopTick.fetchedCount).toBe(0);
+      const noopRequests = collectionRequestCount;
+      expect(noopRequests).toBeLessThanOrEqual(2);
+
+      // 4. 用户在汽水新点赞 1 首 -> 调度器增量捕获进入 Vault
+      likedTracks = [
+        {
+          id: 'new-3',
+          name: '新增点赞新歌',
+          artists: [{ name: '歌手丙' }],
+          album: { name: '新专辑' },
+          duration: 230,
+          isrc: 'CNC012400003'
+        },
+        ...likedTracks
+      ];
+      virtualNow += DEFAULT_SCHEDULER_INTERVAL_MS;
+      const deltaStart = performance.now();
+      const deltaTick = await scheduler.tickSource('qishui');
+      const deltaElapsedMs = performance.now() - deltaStart;
+      expect(deltaTick.status).toBe('completed');
+      expect(deltaTick.fetchedCount).toBe(1);
+      expect(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(1);
+
+      // 5. 分批导入历史我喜欢
+      const badImportRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 0, pageSize: 200 }
+      });
+      expect(badImportRes.statusCode).toBe(400);
+
+      const importRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 1, pageSize: 2, targetPlatform: 'apple_music', cursor: '1' }
+      });
+      expect(importRes.statusCode).toBe(200);
+      const importBody = importRes.json<{
+        importedCount: number;
+        hasMore: boolean;
+      }>();
+      expect(importBody.importedCount).toBe(2);
+      expect(importBody.hasMore).toBe(false);
+      expect(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(3);
+
+      const elapsedMs = performance.now() - loopbackStart;
+      console.log(
+        `[perf] qishui-loopback: total=${elapsedMs.toFixed(2)}ms, noop=${noopElapsedMs.toFixed(2)}ms, delta=${deltaElapsedMs.toFixed(2)}ms, noopRequests=${String(noopRequests)}`
+      );
+      expect(noopElapsedMs).toBeLessThan(50);
+      expect(deltaElapsedMs).toBeLessThan(50);
+      expect(elapsedMs).toBeLessThan(200);
+
+      // 6. 确认无残留定时器
+      await scheduler.stop();
+      expect(scheduler.getActiveTimerCount()).toBe(0);
+    } finally {
+      await scheduler.stop();
+      await app.close();
+      vaultStore.close();
+      await new Promise<void>((resolve) => {
+        mockServer.close(() => resolve());
+      });
+    }
+  });
+
+  it('回归 #1 & #9：未注册目标适配器返回 503；慢确认并发防重入；main.ts 完整接线双适配器', async () => {
+    const mainSource = readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
+    expect(mainSource).toContain('QishuiSourceAdapter');
+    expect(mainSource).toContain('AppleMusicWebAdapter');
+    expect(mainSource).toContain('targetAdapters');
+    expect(mainSource).toContain('sourceAdapters');
+    expect(mainSource).toContain('SyncScheduler');
+    expect(mainSource).toContain('syncScheduler.stop()');
+    expect(mainSource).toContain('syncScheduler.start()');
+
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    // 故意不注册任何 targetAdapter
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    let releasePoll!: () => void;
+    let markEnteredPoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+    const enteredPoll = new Promise<void>((resolve) => {
+      markEnteredPoll = resolve;
+    });
+    let pollCalls = 0;
+
+    const qrFetch = vi.fn((input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname === '/passport/web/get_qrcode/') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ message: 'success', data: { error_code: 0, token: 'tok-slow' } }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.pathname === '/passport/web/check_qrconnect/') {
+        pollCalls += 1;
+        markEnteredPoll();
+        return pollGate.then(
+          () =>
+            new Response(
+              JSON.stringify({
+                message: 'success',
+                data: { error_code: 0, status: 'confirmed' }
+              }),
+              {
+                status: 200,
+                headers: { 'set-cookie': 'sessionid=slow_session_1; Path=/' }
+              }
+            )
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ status_code: 0, mixed_collections: [], has_more: false }),
+          { status: 200 }
+        )
+      );
+    }) as unknown as typeof fetch;
+
+    const qishuiQrClient = new QishuiQrLoginClient({
+      baseUrl: 'https://api.qishui.com',
+      fetchImpl: qrFetch,
+      minPollIntervalMs: 0
+    });
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qrFetch });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiQrClient,
+      qishuiSourceAdapter
+    });
+
+    try {
+      const startRes = await app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+      const { sessionId } = startRes.json<{ sessionId: string }>();
+
+      // 并发发起 2 次慢轮询，只允许触发 1 次上游确认
+      const p1 = app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+      await enteredPoll;
+      const p2 = await app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+      expect(p2.statusCode).toBe(200);
+      expect(p2.json<{ status: string; cooling: boolean }>().cooling).toBe(true);
+
+      releasePoll();
+      const r1 = await p1;
+      expect(r1.statusCode).toBe(200);
+      expect(pollCalls).toBe(1);
+
+      // 无目标适配器时 import-history 应返回 503 TARGET_ADAPTER_UNAVAILABLE
+      vaultStore.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          sessionId: 's1',
+          cookie: 'sessionid=s1',
+          platformUserId: '1',
+          device: { deviceId: '1', installId: '2', aid: '386088' }
+        })
+      });
+      const importRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 1, pageSize: 10 }
+      });
+      expect(importRes.statusCode).toBe(503);
+      expect(importRes.json<{ error: { code: string } }>().error.code).toBe(
+        'TARGET_ADAPTER_UNAVAILABLE'
+      );
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+});

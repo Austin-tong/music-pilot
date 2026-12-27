@@ -4,8 +4,10 @@ import {
   DefaultTrackResolver,
   OpenSourceEntitlementGate,
   SqliteVaultStore,
-  SyncPipeline
+  SyncPipeline,
+  SyncScheduler
 } from '../../core/src/index.js';
+import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
 import { createServer } from './server.js';
 
 function start(): void {
@@ -32,14 +34,27 @@ function start(): void {
     targetAdapters
   });
 
+  const qishuiSourceAdapter = new QishuiSourceAdapter();
+  const sourceAdapters = { qishui: qishuiSourceAdapter };
+  const syncScheduler = new SyncScheduler({
+    vaultStore,
+    syncPipeline,
+    sourceAdapters,
+    targetPlatform: 'apple_music'
+  });
+
   const server = createServer({
     vaultStore,
     syncPipeline,
+    sourceAdapters,
     targetAdapters,
+    qishuiSourceAdapter,
+    syncScheduler,
     logger: true
   });
 
   const shutdown = async () => {
+    await syncScheduler.stop();
     await server.close();
     vaultStore.close();
     process.exit(0);
@@ -54,12 +69,15 @@ function start(): void {
 
   server.listen({ host, port }).then(
     (address) => {
+      syncScheduler.start();
       console.log(`music-pilot server listening on ${address}`);
     },
     (error: unknown) => {
       console.error('服务启动失败:', error);
-      vaultStore.close();
-      process.exit(1);
+      void syncScheduler.stop().finally(() => {
+        vaultStore.close();
+        process.exit(1);
+      });
     }
   );
 }
