@@ -34,6 +34,7 @@ export function openSqliteConnection(dbPath: string): Database.Database {
     mkdirSync(dirname(resolve(dbPath)), { recursive: true });
   }
   const sqlite = new Database(dbPath);
+  sqlite.pragma('busy_timeout = 5000');
   sqlite.pragma('journal_mode = WAL');
   sqlite.pragma('foreign_keys = ON');
   return sqlite;
@@ -41,51 +42,53 @@ export function openSqliteConnection(dbPath: string): Database.Database {
 
 /**
  * 执行幂等 SQL 迁移并记录已应用文件至 __schema_migrations。
+ * 使用 BEGIN IMMEDIATE 事务避免多连接并发启动冲突。
  */
 export function runSqliteMigrations(
   sqlite: Database.Database,
   migrationsDir = resolveMigrationsDir()
 ): string[] {
-  sqlite.exec(`
-    CREATE TABLE IF NOT EXISTS "__schema_migrations" (
-      "filename" text PRIMARY KEY NOT NULL,
-      "applied_at" integer NOT NULL
-    );
-  `);
-
-  const appliedRows = sqlite
-    .prepare('SELECT filename FROM "__schema_migrations"')
-    .all() as Array<{ filename: string }>;
-  const applied = new Set(appliedRows.map((row) => row.filename));
-
   const files = readdirSync(migrationsDir)
     .filter((file) => file.endsWith('.sql'))
     .sort();
 
-  const newlyApplied: string[] = [];
-  const insertMigration = sqlite.prepare(
-    'INSERT INTO "__schema_migrations" (filename, applied_at) VALUES (?, ?)'
-  );
+  const applyAll = sqlite.transaction(() => {
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS "__schema_migrations" (
+        "filename" text PRIMARY KEY NOT NULL,
+        "applied_at" integer NOT NULL
+      );
+    `);
 
-  for (const file of files) {
-    if (applied.has(file)) {
-      continue;
-    }
-    const sqlText = readFileSync(join(migrationsDir, file), 'utf8');
-    const statements = sqlText
-      .split('--> statement-breakpoint')
-      .map((chunk) => chunk.trim())
-      .filter((chunk) => chunk.length > 0);
+    const appliedRows = sqlite
+      .prepare('SELECT filename FROM "__schema_migrations"')
+      .all() as Array<{ filename: string }>;
+    const applied = new Set(appliedRows.map((row) => row.filename));
 
-    const tx = sqlite.transaction(() => {
+    const newlyApplied: string[] = [];
+    const insertMigration = sqlite.prepare(
+      'INSERT INTO "__schema_migrations" (filename, applied_at) VALUES (?, ?)'
+    );
+
+    for (const file of files) {
+      if (applied.has(file)) {
+        continue;
+      }
+      const sqlText = readFileSync(join(migrationsDir, file), 'utf8');
+      const statements = sqlText
+        .split('--> statement-breakpoint')
+        .map((chunk) => chunk.trim())
+        .filter((chunk) => chunk.length > 0);
+
       for (const stmt of statements) {
         sqlite.exec(stmt);
       }
       insertMigration.run(file, Date.now());
-    });
-    tx();
-    newlyApplied.push(file);
-  }
+      newlyApplied.push(file);
+    }
 
-  return newlyApplied;
+    return newlyApplied;
+  });
+
+  return applyAll.immediate();
 }

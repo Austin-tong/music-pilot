@@ -39,12 +39,26 @@ describe('AesGcmSecretCipher (SecretCipher Seam)', () => {
     expect(() => cipher.decrypt(tampered)).toThrow(SecretCipherError);
   });
 
-  it('拒绝非法密钥长度与损坏前缀', () => {
+  it('拒绝非法密钥长度、损坏前缀与非严格 Base64 字符', () => {
     expect(() => new AesGcmSecretCipher(randomBytes(16))).toThrow(
       SecretCipherError
     );
     const cipher = AesGcmSecretCipher.fromHexKey('ab'.repeat(32));
     expect(() => cipher.decrypt('v2:invalid')).toThrow(SecretCipherError);
     expect(() => cipher.decrypt('plaintext')).toThrow(SecretCipherError);
+    expect(() => cipher.decrypt('v1:AAAA!@#$')).toThrow(SecretCipherError);
+    expect(() => cipher.decrypt('v1:AAA')).toThrow(SecretCipherError);
+    expect(() => cipher.decrypt('v1:AA==AA==')).toThrow(SecretCipherError);
+    expect(() => AesGcmSecretCipher.fromBase64Key('invalid-key!@#')).toThrow(
+      SecretCipherError
+    );
+    expect(() =>
+      AesGcmSecretCipher.fromBase64Key(randomBytes(32).toString('base64') + ' ')
+    ).not.toThrow();
+    expect(() =>
+      AesGcmSecretCipher.fromBase64Key(
+        Buffer.alloc(32, 0xfb).toString('base64').replace(/\+/g, '-')
+      )
+    ).toThrow(SecretCipherError);
   });
 });

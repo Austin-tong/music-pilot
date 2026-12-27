@@ -54,7 +54,7 @@ const nullableText = z
   .transform((value) => value ?? null);
 
 export const upsertCanonicalTrackInputSchema = z.object({
-  id: nonEmptyText.optional(),
+  id: z.string().uuid().optional(),
   userId: nonEmptyText,
   isrc: z
     .string()
@@ -68,12 +68,12 @@ export const upsertCanonicalTrackInputSchema = z.object({
   artist: nonEmptyText,
   album: nullableText,
   releaseYear: z.number().int().min(1900).max(2100).nullable().optional().transform((value) => value ?? null),
-  variantKind: variantKindSchema.default('original'),
+  variantKind: variantKindSchema.optional(),
   now: z.number().int().nonnegative().optional()
 });
 
 export const linkPlatformItemInputSchema = z.object({
-  id: nonEmptyText.optional(),
+  id: z.string().uuid().optional(),
   userId: nonEmptyText,
   canonicalTrackId: nonEmptyText,
   platform: platformIdSchema,
@@ -104,7 +104,7 @@ export const rebindTargetItemInputSchema = z.object({
 });
 
 export const recordSyncEventInputSchema = z.object({
-  id: nonEmptyText.optional(),
+  id: z.string().uuid().optional(),
   userId: nonEmptyText,
   canonicalTrackId: nonEmptyText.nullable().optional().transform((value) => value ?? null),
   sourcePlatform: platformIdSchema,
@@ -121,7 +121,7 @@ export const recordSyncEventInputSchema = z.object({
 });
 
 export const saveAccountInputSchema = z.object({
-  id: nonEmptyText.optional(),
+  id: z.string().uuid().optional(),
   userId: nonEmptyText,
   platform: platformIdSchema,
   status: accountStatusSchema,

@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import { and, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { ZodError } from 'zod';
-import { NotFoundError, ValidationError } from '../../domain/errors.js';
+import { ConflictError, NotFoundError, ValidationError } from '../../domain/errors.js';
 import {
   linkPlatformItemInputSchema,
   listSyncEventsInputSchema,
@@ -154,103 +154,71 @@ function computeAggregateStatus(
   return 'pending';
 }
 
+function escapeLikeAsciiLower(keyword: string): string {
+  // SQLite 内置 LOWER() 仅折叠 ASCII A-Z；先折叠 ASCII 再转义 LIKE 通配符
+  return keyword
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase())
+    .replace(/[\\%_]/g, '\\$&');
+}
+
 function buildStatusCondition(status: SyncStatus): SQL {
-  // 利用 Covering Index (user_id, canonical_track_id, role, sync_status) 仅做单次聚合判断
+  const hasTargetSynced = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'target'
+      AND pi.sync_status = 'synced'
+  )`;
+  const hasTargetFailed = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'target'
+      AND pi.sync_status = 'failed'
+  )`;
+  const hasTargetUnavailable = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'target'
+      AND pi.sync_status = 'unavailable'
+  )`;
+  const hasSourceUnavailable = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'source'
+      AND pi.sync_status = 'unavailable'
+  )`;
+  const hasSourceFailed = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'source'
+      AND pi.sync_status = 'failed'
+  )`;
+  const hasSourceSuppressed = sql`EXISTS (
+    SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
+    WHERE pi.user_id = ${canonicalTracks.userId}
+      AND pi.canonical_track_id = ${canonicalTracks.id}
+      AND pi.role = 'source'
+      AND pi.sync_status = 'suppressed'
+  )`;
+
+  // 与 computeAggregateStatus 严格一一对应，保证状态划分互斥且完备
   if (status === 'synced') {
-    return sql`EXISTS (
-      SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-      WHERE pi.user_id = ${canonicalTracks.userId}
-        AND pi.canonical_track_id = ${canonicalTracks.id}
-        AND pi.role = 'target'
-        AND pi.sync_status = 'synced'
-    )`;
+    return hasTargetSynced;
   }
   if (status === 'failed') {
-    return sql`(
-      NOT EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.role = 'target'
-          AND pi.sync_status = 'synced'
-      )
-      AND (
-        EXISTS (
-          SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-          WHERE pi.user_id = ${canonicalTracks.userId}
-            AND pi.canonical_track_id = ${canonicalTracks.id}
-            AND pi.role = 'target'
-            AND pi.sync_status = 'failed'
-        )
-        OR (
-          NOT EXISTS (
-            SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-            WHERE pi.user_id = ${canonicalTracks.userId}
-              AND pi.canonical_track_id = ${canonicalTracks.id}
-              AND pi.role = 'target'
-              AND pi.sync_status = 'unavailable'
-          )
-          AND EXISTS (
-            SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-            WHERE pi.user_id = ${canonicalTracks.userId}
-              AND pi.canonical_track_id = ${canonicalTracks.id}
-              AND pi.role = 'source'
-              AND pi.sync_status = 'failed'
-          )
-        )
-      )
-    )`;
+    return sql`(NOT ${hasTargetSynced} AND (${hasTargetFailed} OR (NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND ${hasSourceFailed})))`;
   }
   if (status === 'unavailable') {
-    return sql`(
-      NOT EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.role = 'target'
-          AND pi.sync_status IN ('synced', 'failed')
-      )
-      AND EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.sync_status = 'unavailable'
-      )
-    )`;
+    return sql`(NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND (${hasTargetUnavailable} OR ${hasSourceUnavailable}))`;
   }
   if (status === 'suppressed') {
-    return sql`(
-      NOT EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.role = 'target'
-          AND pi.sync_status IN ('synced', 'failed', 'unavailable')
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.role = 'source'
-          AND pi.sync_status IN ('failed', 'unavailable')
-      )
-      AND EXISTS (
-        SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-        WHERE pi.user_id = ${canonicalTracks.userId}
-          AND pi.canonical_track_id = ${canonicalTracks.id}
-          AND pi.role = 'source'
-          AND pi.sync_status = 'suppressed'
-      )
-    )`;
+    return sql`(NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND NOT ${hasSourceFailed} AND ${hasSourceSuppressed})`;
   }
-  return sql`(
-    NOT EXISTS (
-      SELECT 1 FROM platform_items pi INDEXED BY idx_platform_items_user_canonical
-      WHERE pi.user_id = ${canonicalTracks.userId}
-        AND pi.canonical_track_id = ${canonicalTracks.id}
-        AND pi.sync_status IN ('synced', 'failed', 'unavailable', 'suppressed')
-    )
-  )`;
+  return sql`(NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND NOT ${hasSourceFailed} AND NOT ${hasSourceSuppressed})`;
 }
 
 export interface SqliteVaultStoreOptions {
@@ -281,241 +249,261 @@ export class SqliteVaultStore implements VaultStore {
     const parsed = parseOrThrow(upsertCanonicalTrackInputSchema.safeParse(input));
     const now = parsed.now ?? Date.now();
 
-    if (parsed.isrc) {
-      const existingByIsrc = this.db
-        .select()
-        .from(canonicalTracks)
-        .where(
-          and(
-            eq(canonicalTracks.userId, parsed.userId),
-            eq(canonicalTracks.isrc, parsed.isrc)
-          )
-        )
-        .get();
-
-      if (existingByIsrc) {
-        this.db
-          .update(canonicalTracks)
-          .set({
-            title: parsed.title,
-            artist: parsed.artist,
-            album: parsed.album ?? existingByIsrc.album,
-            releaseYear: parsed.releaseYear ?? existingByIsrc.releaseYear,
-            updatedAt: now
-          })
-          .where(
-            and(
-              eq(canonicalTracks.id, existingByIsrc.id),
-              eq(canonicalTracks.userId, parsed.userId)
-            )
-          )
-          .run();
-
-        const refreshed = this.db
+    const tx = this.sqlite.transaction(() => {
+      if (parsed.isrc) {
+        const existingByIsrc = this.db
           .select()
           .from(canonicalTracks)
           .where(
             and(
-              eq(canonicalTracks.id, existingByIsrc.id),
-              eq(canonicalTracks.userId, parsed.userId)
+              eq(canonicalTracks.userId, parsed.userId),
+              eq(canonicalTracks.isrc, parsed.isrc)
             )
           )
           .get();
-        if (!refreshed) {
-          throw new NotFoundError(`权威曲目更新后未找到: ${existingByIsrc.id}`);
-        }
-        return toCanonicalTrack(refreshed);
-      }
-    }
 
-    if (parsed.id) {
-      const existingById = this.db
+        if (existingByIsrc) {
+          this.db
+            .update(canonicalTracks)
+            .set({
+              title: parsed.title,
+              artist: parsed.artist,
+              album: parsed.album ?? existingByIsrc.album,
+              releaseYear: parsed.releaseYear ?? existingByIsrc.releaseYear,
+              variantKind: parsed.variantKind ?? existingByIsrc.variantKind,
+              updatedAt: now
+            })
+            .where(
+              and(
+                eq(canonicalTracks.id, existingByIsrc.id),
+                eq(canonicalTracks.userId, parsed.userId)
+              )
+            )
+            .run();
+
+          const refreshed = this.db
+            .select()
+            .from(canonicalTracks)
+            .where(
+              and(
+                eq(canonicalTracks.id, existingByIsrc.id),
+                eq(canonicalTracks.userId, parsed.userId)
+              )
+            )
+            .get();
+          if (!refreshed) {
+            throw new NotFoundError(`权威曲目更新后未找到: ${existingByIsrc.id}`);
+          }
+          return toCanonicalTrack(refreshed);
+        }
+      }
+
+      if (parsed.id) {
+        const existingById = this.db
+          .select()
+          .from(canonicalTracks)
+          .where(eq(canonicalTracks.id, parsed.id))
+          .get();
+
+        if (existingById) {
+          if (existingById.userId !== parsed.userId) {
+            throw new ConflictError(`曲目主键已被占用: ${parsed.id}`);
+          }
+          this.db
+            .update(canonicalTracks)
+            .set({
+              isrc: parsed.isrc ?? existingById.isrc,
+              title: parsed.title,
+              artist: parsed.artist,
+              album: parsed.album ?? existingById.album,
+              releaseYear: parsed.releaseYear ?? existingById.releaseYear,
+              variantKind: parsed.variantKind ?? existingById.variantKind,
+              updatedAt: now
+            })
+            .where(
+              and(
+                eq(canonicalTracks.id, existingById.id),
+                eq(canonicalTracks.userId, parsed.userId)
+              )
+            )
+            .run();
+
+          const refreshed = this.db
+            .select()
+            .from(canonicalTracks)
+            .where(
+              and(
+                eq(canonicalTracks.id, existingById.id),
+                eq(canonicalTracks.userId, parsed.userId)
+              )
+            )
+            .get();
+          if (!refreshed) {
+            throw new NotFoundError(`权威曲目更新后未找到: ${existingById.id}`);
+          }
+          return toCanonicalTrack(refreshed);
+        }
+      }
+
+      const id = parsed.id ?? randomUUID();
+      this.db
+        .insert(canonicalTracks)
+        .values({
+          id,
+          userId: parsed.userId,
+          isrc: parsed.isrc,
+          title: parsed.title,
+          artist: parsed.artist,
+          album: parsed.album,
+          releaseYear: parsed.releaseYear,
+          variantKind: parsed.variantKind ?? 'original',
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null
+        })
+        .run();
+
+      const created = this.db
         .select()
         .from(canonicalTracks)
         .where(
           and(
-            eq(canonicalTracks.id, parsed.id),
+            eq(canonicalTracks.id, id),
             eq(canonicalTracks.userId, parsed.userId)
           )
         )
         .get();
-
-      if (existingById) {
-        this.db
-          .update(canonicalTracks)
-          .set({
-            isrc: parsed.isrc ?? existingById.isrc,
-            title: parsed.title,
-            artist: parsed.artist,
-            album: parsed.album ?? existingById.album,
-            releaseYear: parsed.releaseYear ?? existingById.releaseYear,
-            variantKind: parsed.variantKind,
-            updatedAt: now
-          })
-          .where(
-            and(
-              eq(canonicalTracks.id, existingById.id),
-              eq(canonicalTracks.userId, parsed.userId)
-            )
-          )
-          .run();
-
-        const refreshed = this.db
-          .select()
-          .from(canonicalTracks)
-          .where(
-            and(
-              eq(canonicalTracks.id, existingById.id),
-              eq(canonicalTracks.userId, parsed.userId)
-            )
-          )
-          .get();
-        if (!refreshed) {
-          throw new NotFoundError(`权威曲目更新后未找到: ${existingById.id}`);
-        }
-        return toCanonicalTrack(refreshed);
+      if (!created) {
+        throw new NotFoundError(`权威曲目创建失败: ${id}`);
       }
-    }
+      return toCanonicalTrack(created);
+    });
 
-    const id = parsed.id ?? randomUUID();
-    this.db
-      .insert(canonicalTracks)
-      .values({
-        id,
-        userId: parsed.userId,
-        isrc: parsed.isrc,
-        title: parsed.title,
-        artist: parsed.artist,
-        album: parsed.album,
-        releaseYear: parsed.releaseYear,
-        variantKind: parsed.variantKind,
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null
-      })
-      .run();
-
-    const created = this.db
-      .select()
-      .from(canonicalTracks)
-      .where(
-        and(
-          eq(canonicalTracks.id, id),
-          eq(canonicalTracks.userId, parsed.userId)
-        )
-      )
-      .get();
-    if (!created) {
-      throw new NotFoundError(`权威曲目创建失败: ${id}`);
-    }
-    return toCanonicalTrack(created);
+    return tx.immediate();
   }
 
   linkPlatformItem(input: LinkPlatformItemInput): PlatformItem {
     const parsed = parseOrThrow(linkPlatformItemInputSchema.safeParse(input));
     const now = parsed.now ?? Date.now();
 
-    const ownerTrack = this.db
-      .select({ id: canonicalTracks.id })
-      .from(canonicalTracks)
-      .where(
-        and(
-          eq(canonicalTracks.id, parsed.canonicalTrackId),
-          eq(canonicalTracks.userId, parsed.userId)
-        )
-      )
-      .get();
-    if (!ownerTrack) {
-      throw new NotFoundError(`目标权威曲目不存在或无权访问: ${parsed.canonicalTrackId}`);
-    }
-
-    const existing = this.db
-      .select()
-      .from(platformItems)
-      .where(
-        and(
-          eq(platformItems.userId, parsed.userId),
-          eq(platformItems.platform, parsed.platform),
-          eq(platformItems.role, parsed.role),
-          eq(platformItems.platformTrackId, parsed.platformTrackId)
-        )
-      )
-      .get();
-
-    if (existing) {
-      this.db
-        .update(platformItems)
-        .set({
-          canonicalTrackId: parsed.canonicalTrackId,
-          rawTitle: parsed.rawTitle,
-          rawArtist: parsed.rawArtist,
-          rawAlbum: parsed.rawAlbum ?? existing.rawAlbum,
-          rawUrl: parsed.rawUrl ?? existing.rawUrl,
-          variantKind: parsed.variantKind,
-          syncStatus: parsed.syncStatus,
-          matchReason: parsed.matchReason ?? existing.matchReason,
-          updatedAt: now
-        })
+    const tx = this.sqlite.transaction(() => {
+      const ownerTrack = this.db
+        .select({ id: canonicalTracks.id })
+        .from(canonicalTracks)
         .where(
           and(
-            eq(platformItems.id, existing.id),
-            eq(platformItems.userId, parsed.userId)
+            eq(canonicalTracks.id, parsed.canonicalTrackId),
+            eq(canonicalTracks.userId, parsed.userId)
           )
         )
-        .run();
+        .get();
+      if (!ownerTrack) {
+        throw new NotFoundError(
+          `目标权威曲目不存在或无权访问: ${parsed.canonicalTrackId}`
+        );
+      }
 
-      const updated = this.db
+      const existing = this.db
         .select()
         .from(platformItems)
         .where(
           and(
-            eq(platformItems.id, existing.id),
+            eq(platformItems.userId, parsed.userId),
+            eq(platformItems.platform, parsed.platform),
+            eq(platformItems.role, parsed.role),
+            eq(platformItems.platformTrackId, parsed.platformTrackId)
+          )
+        )
+        .get();
+
+      if (existing) {
+        this.db
+          .update(platformItems)
+          .set({
+            canonicalTrackId: parsed.canonicalTrackId,
+            rawTitle: parsed.rawTitle,
+            rawArtist: parsed.rawArtist,
+            rawAlbum: parsed.rawAlbum ?? existing.rawAlbum,
+            rawUrl: parsed.rawUrl ?? existing.rawUrl,
+            variantKind: parsed.variantKind,
+            syncStatus: parsed.syncStatus,
+            matchReason: parsed.matchReason ?? existing.matchReason,
+            updatedAt: now
+          })
+          .where(
+            and(
+              eq(platformItems.id, existing.id),
+              eq(platformItems.userId, parsed.userId)
+            )
+          )
+          .run();
+
+        const updated = this.db
+          .select()
+          .from(platformItems)
+          .where(
+            and(
+              eq(platformItems.id, existing.id),
+              eq(platformItems.userId, parsed.userId)
+            )
+          )
+          .get();
+        if (!updated) {
+          throw new NotFoundError(`平台条目更新失败: ${existing.id}`);
+        }
+        return toPlatformItem(updated);
+      }
+
+      const id = parsed.id ?? randomUUID();
+      if (parsed.id) {
+        const collision = this.db
+          .select({ userId: platformItems.userId })
+          .from(platformItems)
+          .where(eq(platformItems.id, parsed.id))
+          .get();
+        if (collision && collision.userId !== parsed.userId) {
+          throw new ConflictError(`平台条目主键已被占用: ${parsed.id}`);
+        }
+      }
+
+      this.db
+        .insert(platformItems)
+        .values({
+          id,
+          userId: parsed.userId,
+          canonicalTrackId: parsed.canonicalTrackId,
+          platform: parsed.platform,
+          role: parsed.role,
+          platformTrackId: parsed.platformTrackId,
+          rawTitle: parsed.rawTitle,
+          rawArtist: parsed.rawArtist,
+          rawAlbum: parsed.rawAlbum,
+          rawUrl: parsed.rawUrl,
+          variantKind: parsed.variantKind,
+          syncStatus: parsed.syncStatus,
+          matchReason: parsed.matchReason,
+          createdAt: now,
+          updatedAt: now
+        })
+        .run();
+
+      const created = this.db
+        .select()
+        .from(platformItems)
+        .where(
+          and(
+            eq(platformItems.id, id),
             eq(platformItems.userId, parsed.userId)
           )
         )
         .get();
-      if (!updated) {
-        throw new NotFoundError(`平台条目更新失败: ${existing.id}`);
+      if (!created) {
+        throw new NotFoundError(`平台条目创建失败: ${id}`);
       }
-      return toPlatformItem(updated);
-    }
+      return toPlatformItem(created);
+    });
 
-    const id = parsed.id ?? randomUUID();
-    this.db
-      .insert(platformItems)
-      .values({
-        id,
-        userId: parsed.userId,
-        canonicalTrackId: parsed.canonicalTrackId,
-        platform: parsed.platform,
-        role: parsed.role,
-        platformTrackId: parsed.platformTrackId,
-        rawTitle: parsed.rawTitle,
-        rawArtist: parsed.rawArtist,
-        rawAlbum: parsed.rawAlbum,
-        rawUrl: parsed.rawUrl,
-        variantKind: parsed.variantKind,
-        syncStatus: parsed.syncStatus,
-        matchReason: parsed.matchReason,
-        createdAt: now,
-        updatedAt: now
-      })
-      .run();
-
-    const created = this.db
-      .select()
-      .from(platformItems)
-      .where(
-        and(
-          eq(platformItems.id, id),
-          eq(platformItems.userId, parsed.userId)
-        )
-      )
-      .get();
-    if (!created) {
-      throw new NotFoundError(`平台条目创建失败: ${id}`);
-    }
-    return toPlatformItem(created);
+    return tx.immediate();
   }
 
   findBySourceId(
@@ -581,13 +569,13 @@ export class SqliteVaultStore implements VaultStore {
     ];
 
     if (parsed.keyword && parsed.keyword.length > 0) {
-      const pattern = `%${parsed.keyword.toLowerCase()}%`;
+      const pattern = `%${escapeLikeAsciiLower(parsed.keyword)}%`;
       conditions.push(
         sql`(
-          LOWER(${canonicalTracks.title}) LIKE ${pattern}
-          OR LOWER(${canonicalTracks.artist}) LIKE ${pattern}
-          OR LOWER(COALESCE(${canonicalTracks.album}, '')) LIKE ${pattern}
-          OR LOWER(COALESCE(${canonicalTracks.isrc}, '')) LIKE ${pattern}
+          LOWER(${canonicalTracks.title}) LIKE ${pattern} ESCAPE '\\'
+          OR LOWER(${canonicalTracks.artist}) LIKE ${pattern} ESCAPE '\\'
+          OR LOWER(COALESCE(${canonicalTracks.album}, '')) LIKE ${pattern} ESCAPE '\\'
+          OR LOWER(COALESCE(${canonicalTracks.isrc}, '')) LIKE ${pattern} ESCAPE '\\'
         )`
       );
     }
@@ -756,18 +744,42 @@ export class SqliteVaultStore implements VaultStore {
         );
       }
 
-      const existingTarget = this.db
+      const existingByTargetId = this.db
         .select()
         .from(platformItems)
         .where(
           and(
             eq(platformItems.userId, parsed.userId),
-            eq(platformItems.canonicalTrackId, parsed.canonicalTrackId),
             eq(platformItems.platform, parsed.platform),
-            eq(platformItems.role, 'target')
+            eq(platformItems.role, 'target'),
+            eq(platformItems.platformTrackId, parsed.newPlatformTrackId)
           )
         )
         .get();
+
+      if (
+        existingByTargetId &&
+        existingByTargetId.canonicalTrackId !== parsed.canonicalTrackId
+      ) {
+        throw new ConflictError(
+          `目标条目 ${parsed.platform}:${parsed.newPlatformTrackId} 已被其他权威曲目占用`
+        );
+      }
+
+      const existingTarget =
+        existingByTargetId ??
+        this.db
+          .select()
+          .from(platformItems)
+          .where(
+            and(
+              eq(platformItems.userId, parsed.userId),
+              eq(platformItems.canonicalTrackId, parsed.canonicalTrackId),
+              eq(platformItems.platform, parsed.platform),
+              eq(platformItems.role, 'target')
+            )
+          )
+          .get();
 
       let savedId: string;
       if (existingTarget) {
@@ -842,7 +854,7 @@ export class SqliteVaultStore implements VaultStore {
       return toPlatformItem(updated);
     });
 
-    return tx();
+    return tx.immediate();
   }
 
   recordSyncEvent(input: RecordSyncEventInput): SyncEvent {
@@ -850,35 +862,57 @@ export class SqliteVaultStore implements VaultStore {
     const createdAt = parsed.createdAt ?? Date.now();
     const id = parsed.id ?? randomUUID();
 
-    this.db
-      .insert(syncEvents)
-      .values({
-        id,
-        userId: parsed.userId,
-        canonicalTrackId: parsed.canonicalTrackId,
-        sourcePlatform: parsed.sourcePlatform,
-        targetPlatform: parsed.targetPlatform,
-        resolutionStage: parsed.resolutionStage,
-        status: parsed.status,
-        reason: parsed.reason,
-        modelProvider: parsed.modelProvider,
-        modelId: parsed.modelId,
-        inputTokens: parsed.inputTokens,
-        outputTokens: parsed.outputTokens,
-        latencyMs: parsed.latencyMs,
-        createdAt
-      })
-      .run();
+    const tx = this.sqlite.transaction(() => {
+      if (parsed.canonicalTrackId !== null) {
+        const ownerTrack = this.db
+          .select({ id: canonicalTracks.id })
+          .from(canonicalTracks)
+          .where(
+            and(
+              eq(canonicalTracks.id, parsed.canonicalTrackId),
+              eq(canonicalTracks.userId, parsed.userId)
+            )
+          )
+          .get();
+        if (!ownerTrack) {
+          throw new NotFoundError(
+            `关联权威曲目不存在或无权访问: ${parsed.canonicalTrackId}`
+          );
+        }
+      }
 
-    const created = this.db
-      .select()
-      .from(syncEvents)
-      .where(and(eq(syncEvents.id, id), eq(syncEvents.userId, parsed.userId)))
-      .get();
-    if (!created) {
-      throw new NotFoundError(`同步事件记录失败: ${id}`);
-    }
-    return toSyncEvent(created);
+      this.db
+        .insert(syncEvents)
+        .values({
+          id,
+          userId: parsed.userId,
+          canonicalTrackId: parsed.canonicalTrackId,
+          sourcePlatform: parsed.sourcePlatform,
+          targetPlatform: parsed.targetPlatform,
+          resolutionStage: parsed.resolutionStage,
+          status: parsed.status,
+          reason: parsed.reason,
+          modelProvider: parsed.modelProvider,
+          modelId: parsed.modelId,
+          inputTokens: parsed.inputTokens,
+          outputTokens: parsed.outputTokens,
+          latencyMs: parsed.latencyMs,
+          createdAt
+        })
+        .run();
+
+      const created = this.db
+        .select()
+        .from(syncEvents)
+        .where(and(eq(syncEvents.id, id), eq(syncEvents.userId, parsed.userId)))
+        .get();
+      if (!created) {
+        throw new NotFoundError(`同步事件记录失败: ${id}`);
+      }
+      return toSyncEvent(created);
+    });
+
+    return tx.immediate();
   }
 
   listSyncEvents(input: ListSyncEventsInput): PagedResult<SyncEvent> {
@@ -915,68 +949,82 @@ export class SqliteVaultStore implements VaultStore {
     const now = parsed.now ?? Date.now();
     const encryptedCredentials = this.cipher.encrypt(parsed.plaintextCredentials);
 
-    const existing = this.db
-      .select()
-      .from(platformAccounts)
-      .where(
-        and(
-          eq(platformAccounts.userId, parsed.userId),
-          eq(platformAccounts.platform, parsed.platform)
-        )
-      )
-      .get();
-
-    let savedId: string;
-    if (existing) {
-      savedId = existing.id;
-      this.db
-        .update(platformAccounts)
-        .set({
-          status: parsed.status,
-          encryptedCredentials,
-          cursor: parsed.cursor ?? existing.cursor,
-          lastVerifiedAt: parsed.lastVerifiedAt ?? existing.lastVerifiedAt,
-          updatedAt: now
-        })
+    const tx = this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(platformAccounts)
         .where(
           and(
-            eq(platformAccounts.id, existing.id),
+            eq(platformAccounts.userId, parsed.userId),
+            eq(platformAccounts.platform, parsed.platform)
+          )
+        )
+        .get();
+
+      let savedId: string;
+      if (existing) {
+        savedId = existing.id;
+        this.db
+          .update(platformAccounts)
+          .set({
+            status: parsed.status,
+            encryptedCredentials,
+            cursor: parsed.cursor ?? existing.cursor,
+            lastVerifiedAt: parsed.lastVerifiedAt ?? existing.lastVerifiedAt,
+            updatedAt: now
+          })
+          .where(
+            and(
+              eq(platformAccounts.id, existing.id),
+              eq(platformAccounts.userId, parsed.userId)
+            )
+          )
+          .run();
+      } else {
+        savedId = parsed.id ?? randomUUID();
+        if (parsed.id) {
+          const collision = this.db
+            .select({ userId: platformAccounts.userId })
+            .from(platformAccounts)
+            .where(eq(platformAccounts.id, parsed.id))
+            .get();
+          if (collision && collision.userId !== parsed.userId) {
+            throw new ConflictError(`账户主键已被占用: ${parsed.id}`);
+          }
+        }
+        this.db
+          .insert(platformAccounts)
+          .values({
+            id: savedId,
+            userId: parsed.userId,
+            platform: parsed.platform,
+            status: parsed.status,
+            encryptedCredentials,
+            cursor: parsed.cursor,
+            lastVerifiedAt: parsed.lastVerifiedAt,
+            createdAt: now,
+            updatedAt: now
+          })
+          .run();
+      }
+
+      const row = this.db
+        .select()
+        .from(platformAccounts)
+        .where(
+          and(
+            eq(platformAccounts.id, savedId),
             eq(platformAccounts.userId, parsed.userId)
           )
         )
-        .run();
-    } else {
-      savedId = parsed.id ?? randomUUID();
-      this.db
-        .insert(platformAccounts)
-        .values({
-          id: savedId,
-          userId: parsed.userId,
-          platform: parsed.platform,
-          status: parsed.status,
-          encryptedCredentials,
-          cursor: parsed.cursor,
-          lastVerifiedAt: parsed.lastVerifiedAt,
-          createdAt: now,
-          updatedAt: now
-        })
-        .run();
-    }
+        .get();
+      if (!row) {
+        throw new NotFoundError(`平台账户保存失败: ${savedId}`);
+      }
+      return toPlatformAccount(row);
+    });
 
-    const row = this.db
-      .select()
-      .from(platformAccounts)
-      .where(
-        and(
-          eq(platformAccounts.id, savedId),
-          eq(platformAccounts.userId, parsed.userId)
-        )
-      )
-      .get();
-    if (!row) {
-      throw new NotFoundError(`平台账户保存失败: ${savedId}`);
-    }
-    return toPlatformAccount(row);
+    return tx.immediate();
   }
 
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null {

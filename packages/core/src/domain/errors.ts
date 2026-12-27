@@ -24,6 +24,12 @@ export class NotFoundError extends DomainError {
   }
 }
 
+export class ConflictError extends DomainError {
+  constructor(message: string, options?: ErrorOptions) {
+    super('CONFLICT', message, options);
+  }
+}
+
 export class RateLimitedError extends DomainError {
   readonly retryAfterMs: number;
 

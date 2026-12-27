@@ -6,10 +6,12 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AesGcmSecretCipher,
+  ConflictError,
   NotFoundError,
   SecretCipherError,
   SqliteVaultStore,
   ValidationError,
+  type SyncStatus,
   type VaultStore
 } from '../index.js';
 
@@ -349,7 +351,7 @@ describe('SqliteVaultStore (VaultStore Seam)', () => {
     expect(page2.items.map((e) => e.reason)).toEqual(['event-3', 'event-2']);
   });
 
-  it('边界 Zod 校验拦截非法 ISRC 与空标题', () => {
+  it('边界 Zod 校验拦截非法 ISRC、空标题与非 UUID 主键', () => {
     expect(() =>
       store.upsertCanonicalTrack({
         userId: 'user-a',
@@ -366,5 +368,303 @@ describe('SqliteVaultStore (VaultStore Seam)', () => {
         artist: '歌手'
       })
     ).toThrow(ValidationError);
+
+    expect(() =>
+      store.upsertCanonicalTrack({
+        id: 'not-a-uuid',
+        userId: 'user-a',
+        title: '测试',
+        artist: '歌手'
+      })
+    ).toThrow(ValidationError);
+
+    expect(() =>
+      store.recordSyncEvent({
+        id: 'bad-event-id',
+        userId: 'user-a',
+        sourcePlatform: 'qishui',
+        resolutionStage: 'cache',
+        status: 'synced'
+      })
+    ).toThrow(ValidationError);
+  });
+
+  it('recordSyncEvent 拦截跨用户或不存在的 canonicalTrackId，允许 null', () => {
+    const trackB = store.upsertCanonicalTrack({
+      userId: 'user-b',
+      title: 'User B Song',
+      artist: 'Artist B'
+    });
+
+    expect(() =>
+      store.recordSyncEvent({
+        userId: 'user-a',
+        canonicalTrackId: trackB.id,
+        sourcePlatform: 'qishui',
+        resolutionStage: 'cache',
+        status: 'synced'
+      })
+    ).toThrow(NotFoundError);
+
+    expect(() =>
+      store.recordSyncEvent({
+        userId: 'user-a',
+        canonicalTrackId: '00000000-0000-4000-8000-000000000000',
+        sourcePlatform: 'qishui',
+        resolutionStage: 'cache',
+        status: 'synced'
+      })
+    ).toThrow(NotFoundError);
+
+    expect(store.listSyncEvents({ userId: 'user-a' }).total).toBe(0);
+
+    const nullTrackEvent = store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: null,
+      sourcePlatform: 'qishui',
+      resolutionStage: 'agent',
+      status: 'failed',
+      reason: '解析前失败'
+    });
+    expect(nullTrackEvent.canonicalTrackId).toBeNull();
+    expect(store.listSyncEvents({ userId: 'user-a' }).total).toBe(1);
+  });
+
+  it('rebindTargetItem 在目标已被其他曲目占用时抛 ConflictError 且保留原绑定', () => {
+    const track1 = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Track 1',
+      artist: 'Artist'
+    });
+    const track2 = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Track 2',
+      artist: 'Artist'
+    });
+
+    const target1 = store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: track1.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-occupied',
+      rawTitle: 'Track 1',
+      rawArtist: 'Artist',
+      syncStatus: 'synced'
+    });
+
+    expect(() =>
+      store.rebindTargetItem({
+        userId: 'user-a',
+        canonicalTrackId: track2.id,
+        platform: 'apple_music',
+        newPlatformTrackId: 'am-occupied',
+        rawTitle: 'Track 2',
+        rawArtist: 'Artist'
+      })
+    ).toThrow(ConflictError);
+
+    // 原绑定保持不变
+    expect(store.getTrackDetail('user-a', track1.id)?.targetItems[0]?.id).toBe(
+      target1.id
+    );
+
+    // 同曲目幂等换绑到自身当前目标 ID
+    const idempotent = store.rebindTargetItem({
+      userId: 'user-a',
+      canonicalTrackId: track1.id,
+      platform: 'apple_music',
+      newPlatformTrackId: 'am-occupied',
+      rawTitle: 'Track 1 (Remastered)',
+      rawArtist: 'Artist',
+      syncStatus: 'synced'
+    });
+    expect(idempotent.id).toBe(target1.id);
+    expect(idempotent.rawTitle).toBe('Track 1 (Remastered)');
+  });
+
+  it('upsertCanonicalTrack 命中 ISRC 时正确更新显式 variantKind，跨用户复用主键抛 ConflictError', () => {
+    const first = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      isrc: 'USAAA2300001',
+      title: 'Song A',
+      artist: 'Artist A',
+      variantKind: 'original'
+    });
+
+    const updated = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      isrc: 'USAAA2300001',
+      title: 'Song A',
+      artist: 'Artist A',
+      variantKind: 'live'
+    });
+    expect(updated.id).toBe(first.id);
+    expect(updated.variantKind).toBe('live');
+
+    // 未显式传 variantKind 时保留已有值
+    const preserved = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      isrc: 'USAAA2300001',
+      title: 'Song A (v2)',
+      artist: 'Artist A'
+    });
+    expect(preserved.variantKind).toBe('live');
+
+    expect(() =>
+      store.upsertCanonicalTrack({
+        id: first.id,
+        userId: 'user-b',
+        title: 'Collision',
+        artist: 'Attacker'
+      })
+    ).toThrow(ConflictError);
+  });
+
+  it('queryTracks 状态筛选与 aggregateStatus 严格互斥一致（含 pending 与 mixed source）', () => {
+    const tSynced = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'T-Synced',
+      artist: 'A'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSynced.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 's-1',
+      rawTitle: 'T-Synced',
+      rawArtist: 'A',
+      syncStatus: 'failed'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSynced.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 't-1',
+      rawTitle: 'T-Synced',
+      rawArtist: 'A',
+      syncStatus: 'synced'
+    });
+
+    const tMixedUnavail = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'T-MixedUnavail',
+      artist: 'A'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tMixedUnavail.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 's-2a',
+      rawTitle: 'T-MixedUnavail',
+      rawArtist: 'A',
+      syncStatus: 'failed'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tMixedUnavail.id,
+      platform: 'netease',
+      role: 'source',
+      platformTrackId: 's-2b',
+      rawTitle: 'T-MixedUnavail',
+      rawArtist: 'A',
+      syncStatus: 'unavailable'
+    });
+
+    const tFailed = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'T-Failed',
+      artist: 'A'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tFailed.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 's-3',
+      rawTitle: 'T-Failed',
+      rawArtist: 'A',
+      syncStatus: 'failed'
+    });
+
+    const tPending = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'T-Pending',
+      artist: 'A'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tPending.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 's-4',
+      rawTitle: 'T-Pending',
+      rawArtist: 'A',
+      syncStatus: 'pending'
+    });
+
+    const tSuppressed = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'T-Suppressed',
+      artist: 'A'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSuppressed.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 's-5',
+      rawTitle: 'T-Suppressed',
+      rawArtist: 'A',
+      syncStatus: 'suppressed'
+    });
+
+    const expected: Record<SyncStatus, string[]> = {
+      synced: ['T-Synced'],
+      unavailable: ['T-MixedUnavail'],
+      failed: ['T-Failed'],
+      pending: ['T-Pending'],
+      suppressed: ['T-Suppressed']
+    };
+
+    let sum = 0;
+    for (const [status, titles] of Object.entries(expected) as Array<
+      [SyncStatus, string[]]
+    >) {
+      const res = store.queryTracks({ userId: 'user-a', status });
+      expect(res.total).toBe(titles.length);
+      expect(res.items.map((item) => item.canonical.title)).toEqual(titles);
+      expect(res.items.every((item) => item.aggregateStatus === status)).toBe(
+        true
+      );
+      sum += res.total;
+    }
+    expect(sum).toBe(store.queryTracks({ userId: 'user-a' }).total);
+  });
+
+  it('queryTracks 按字面值转义 LIKE 通配符并支持非 ASCII 字符 Été', () => {
+    store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '100% Pure_Love\\Remix',
+      artist: 'DJ'
+    });
+    store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '1000 PureXLoveARemix',
+      artist: 'DJ'
+    });
+    store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Été d Amour',
+      artist: 'Chanteuse'
+    });
+
+    expect(store.queryTracks({ userId: 'user-a', keyword: '100%' }).total).toBe(1);
+    expect(store.queryTracks({ userId: 'user-a', keyword: 'Pure_Love' }).total).toBe(1);
+    expect(store.queryTracks({ userId: 'user-a', keyword: 'Love\\Remix' }).total).toBe(1);
+    expect(store.queryTracks({ userId: 'user-a', keyword: 'Été' }).total).toBe(1);
   });
 });

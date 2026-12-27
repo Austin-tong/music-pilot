@@ -120,4 +120,88 @@ describe('SqliteVaultStore Live 磁盘持久化与重启回读', () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('多连接并发 migrate / upsert / link / saveAccount 零异常且返回同一记录', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'music-pilot-concurrent-'));
+    const dbPath = join(tempDir, 'vault-concurrent.sqlite');
+    const key = randomBytes(32);
+
+    try {
+      // 并发执行迁移
+      const conns = Array.from({ length: 4 }, () => openSqliteConnection(dbPath));
+      await Promise.all(
+        conns.map((conn) => Promise.resolve().then(() => runSqliteMigrations(conn)))
+      );
+      for (const conn of conns) {
+        expect(conn.pragma('busy_timeout', { simple: true })).toBe(5000);
+        conn.close();
+      }
+
+      // 多连接并发写入同一业务键
+      const stores = Array.from(
+        { length: 4 },
+        () =>
+          new SqliteVaultStore({
+            dbPath,
+            cipher: new AesGcmSecretCipher(key)
+          })
+      );
+      try {
+        const tracks = await Promise.all(
+          stores.map((s) =>
+            Promise.resolve().then(() =>
+              s.upsertCanonicalTrack({
+                userId: 'concurrent-user',
+                isrc: 'CNZ102399999',
+                title: '并发测试',
+                artist: '测试艺人'
+              })
+            )
+          )
+        );
+        const firstTrackId = tracks[0]?.id;
+        expect(tracks.every((t) => t.id === firstTrackId)).toBe(true);
+
+        const items = await Promise.all(
+          stores.map((s) =>
+            Promise.resolve().then(() =>
+              s.linkPlatformItem({
+                userId: 'concurrent-user',
+                canonicalTrackId: firstTrackId ?? '',
+                platform: 'qishui',
+                role: 'source',
+                platformTrackId: 'qs-concurrent-1',
+                rawTitle: '并发测试',
+                rawArtist: '测试艺人',
+                syncStatus: 'synced'
+              })
+            )
+          )
+        );
+        const firstItemId = items[0]?.id;
+        expect(items.every((i) => i.id === firstItemId)).toBe(true);
+
+        const accounts = await Promise.all(
+          stores.map((s) =>
+            Promise.resolve().then(() =>
+              s.saveAccount({
+                userId: 'concurrent-user',
+                platform: 'qishui',
+                status: 'connected',
+                plaintextCredentials: 'concurrent-secret'
+              })
+            )
+          )
+        );
+        const firstAccountId = accounts[0]?.id;
+        expect(accounts.every((a) => a.id === firstAccountId)).toBe(true);
+      } finally {
+        for (const s of stores) {
+          s.close();
+        }
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,4 +1,3 @@
-import type { Api, Model, Tool } from '@mariozechner/pi-ai';
 import type { UsageMetrics } from '../domain/types.js';
 
 export interface LlmModelProfile {
@@ -7,7 +6,14 @@ export interface LlmModelProfile {
   modelId: string;
   label: string;
   isLocal: boolean;
-  model: Model<Api>;
+  baseUrl?: string | null;
+}
+
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  /** JSON Schema 参数定义，Provider 无关。 */
+  parameters: Record<string, unknown>;
 }
 
 export interface LlmToolCall {
@@ -24,15 +30,15 @@ export interface LlmMessage {
   toolCalls?: LlmToolCall[];
 }
 
-export interface LlmCompleteRequest {
+export interface LlmCompletionRequest {
   profileId?: string;
   messages: LlmMessage[];
-  tools?: Tool[];
+  tools?: LlmToolDefinition[];
   maxTokens?: number;
   temperature?: number;
 }
 
-export interface ModelTurnResult {
+export interface LlmCompletionResponse {
   text: string;
   toolCalls: LlmToolCall[];
   stopReason: 'stop' | 'tool_use' | 'length' | 'error';
@@ -48,11 +54,11 @@ export interface LlmHealthCheckResult {
 }
 
 /**
- * Seam 3：Provider 无关模型接口（面向 @mariozechner/pi-ai 封装）。
- * 抹平本地 OpenAI 兼容模型与云端 Provider 的鉴权、工具调用与 usage 字段差异。
+ * Seam 3：Provider 无关模型接口。
+ * 不变量：公共契约禁止泄露任何特定 LLM SDK 类型（包括 @mariozechner/pi-ai）。
  */
 export interface LlmGateway {
-  completeWithTools(request: LlmCompleteRequest): Promise<ModelTurnResult>;
+  completeWithTools(request: LlmCompletionRequest): Promise<LlmCompletionResponse>;
   listConfiguredProfiles(): LlmModelProfile[];
   healthCheck(profileId?: string): Promise<LlmHealthCheckResult>;
 }

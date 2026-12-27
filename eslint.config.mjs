@@ -36,17 +36,38 @@ export default tseslint.config(
   },
   {
     files: ['packages/core/src/**/*.ts'],
-    ignores: ['packages/core/src/storage/sqlite/**/*.ts', 'packages/core/src/__tests__/**/*.ts'],
+    ignores: [
+      'packages/core/src/storage/sqlite/**/*.ts',
+      'packages/core/src/llm/**/*.ts',
+      'packages/core/src/__tests__/**/*.ts'
+    ],
     rules: {
       'no-restricted-imports': [
         'error',
         {
           patterns: [
             {
-              group: ['drizzle-orm', 'drizzle-orm/*', 'better-sqlite3', '**/storage/sqlite/schema*'],
-              message: '业务层禁止直接引用 Drizzle、SQLite 驱动或数据库表对象，请通过 VaultStore Seam 访问。'
+              group: [
+                'drizzle-orm',
+                'drizzle-orm/*',
+                'better-sqlite3',
+                '@mariozechner/pi-ai',
+                '@mariozechner/pi-ai/*',
+                '**/storage/sqlite/schema*'
+              ],
+              message:
+                '业务层禁止直接引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK，请通过 Seam 访问。'
             }
           ]
+        }
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'ImportExpression > Literal[value=/^(drizzle-orm(\\/.*)?|better-sqlite3|@mariozechner\\/pi-ai(\\/.*)?|.*storage\\/sqlite\\/schema.*)$/]',
+          message:
+            '业务层禁止通过动态 import() 绕过 Seam 边界引用 Drizzle、SQLite 驱动、数据库表对象或特定 LLM SDK。'
         }
       ]
     }
