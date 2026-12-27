@@ -27,7 +27,7 @@ const LABEL_VARIANT_PATTERNS: ReadonlyArray<{ kind: VariantKind; pattern: RegExp
   {
     kind: 'unofficial_clip',
     pattern:
-      /(?:^|[\s\-_/])(?:clip|cut|snippet|short\s+ver(?:sion)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:clip|cut|snippet|tik\s*tok|douyin|片段|剪辑|剪輯)[^)）\]】]*[)）\]】]|片段版?|剪辑版?|剪輯版?/i
+      /(?:[-_/]\s*|\b(?:short|radio|tik\s*tok|douyin)\s+)(?:clip|cut|snippet|short\s+ver(?:sion)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:clip|cut|snippet|tik\s*tok|douyin|片段|剪辑|剪輯)[^)）\]】]*[)）\]】]|片段版?|剪辑版?|剪輯版?/i
   }
 ];
 

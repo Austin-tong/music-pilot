@@ -700,11 +700,50 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
     expect(detectVariantKind('Song - Live 版')).toBe('live');
     expect(detectVariantKind('Live and Let Die')).toBe('original');
     expect(detectVariantKind('Cover Me')).toBe('original');
+    expect(detectVariantKind('Not Now John', 'The Final Cut')).toBe('original');
+    expect(detectVariantKind('First Cut')).toBe('original');
+    expect(detectVariantKind('Song (Cut)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song - Short Cut')).toBe('unofficial_clip');
 
     const { gateway, calls } = makeFakeLlm(() => {
       throw new Error('无关艺人原版不应触发 L3 Agent');
     });
     const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+    const finalCutRes = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-final-cut',
+        title: 'Not Now John',
+        artist: 'Pink Floyd',
+        album: 'The Final Cut',
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-not-now-john',
+            title: 'Not Now John',
+            artist: 'Pink Floyd',
+            album: 'The Final Cut',
+            releaseYear: 1983,
+            isrc: null,
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: false }
+    );
+    expect(finalCutRes.kind).toBe('matched');
+    if (finalCutRes.kind === 'matched') {
+      expect(finalCutRes.resolutionStage).toBe('deterministic');
+      expect(finalCutRes.targetTrack.catalogTrackId).toBe('am-not-now-john');
+    }
+
     const res = await resolver.resolve(
       {
         platform: 'qishui',
