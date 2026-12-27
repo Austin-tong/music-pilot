@@ -1,27 +1,54 @@
-import tseslint from 'typescript-eslint'
+import eslint from '@eslint/js';
+import tseslint from 'typescript-eslint';
 
-export default [
-  { ignores: ['dist/', 'state/', 'coverage/'] },
-  { linterOptions: { reportUnusedDisableDirectives: 'error' } },
+export default tseslint.config(
   {
-    files: ['src/**/*.ts', 'tests/**/*.ts'],
+    ignores: ['dist/**', 'node_modules/**', 'state/**', '.agents/**', '**/*.d.ts', 'eslint.config.mjs']
+  },
+  eslint.configs.recommended,
+  ...tseslint.configs.recommendedTypeChecked.map((cfg) => ({
+    ...cfg,
+    files: ['packages/**/*.ts', 'vitest.config.ts']
+  })),
+  {
+    files: ['packages/**/*.ts', 'vitest.config.ts'],
     languageOptions: {
-      parser: tseslint.parser,
       parserOptions: {
-        project: './tsconfig.typecheck.json',
-        tsconfigRootDir: import.meta.dirname,
-      },
+        project: ['./tsconfig.typecheck.json'],
+        tsconfigRootDir: import.meta.dirname
+      }
     },
-    plugins: { '@typescript-eslint': tseslint.plugin },
     rules: {
-      '@typescript-eslint/no-floating-promises': 'error',
       '@typescript-eslint/no-explicit-any': 'error',
-      // Audited legacy sites are counted per file in eslint-suppressions.json.
-      '@typescript-eslint/no-non-null-assertion': 'error',
-    },
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }
+      ]
+    }
   },
   {
-    files: ['src/**/*.{ts,js,mjs,cjs}'],
-    rules: { 'no-console': 'error' },
+    files: ['packages/core/src/**/*.ts'],
+    ignores: ['packages/core/src/__tests__/**/*.ts', 'packages/core/src/storage/sqlite/cli-migrate.ts'],
+    rules: {
+      'no-console': 'error'
+    }
   },
-]
+  {
+    files: ['packages/core/src/**/*.ts'],
+    ignores: ['packages/core/src/storage/sqlite/**/*.ts', 'packages/core/src/__tests__/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['drizzle-orm', 'drizzle-orm/*', 'better-sqlite3', '**/storage/sqlite/schema*'],
+              message: '业务层禁止直接引用 Drizzle、SQLite 驱动或数据库表对象，请通过 VaultStore Seam 访问。'
+            }
+          ]
+        }
+      ]
+    }
+  }
+);

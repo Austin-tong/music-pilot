@@ -1,0 +1,147 @@
+import { z } from 'zod';
+
+/**
+ * 统一边界校验 Schema（对外写操作必须经由 Zod 校验）。
+ */
+
+export const platformIdSchema = z.enum([
+  'qishui',
+  'netease',
+  'qq',
+  'apple_music',
+  'spotify'
+]);
+
+export const platformItemRoleSchema = z.enum(['source', 'target']);
+
+export const variantKindSchema = z.enum([
+  'original',
+  'cover',
+  'live',
+  'instrumental',
+  'remix',
+  'unofficial_clip'
+]);
+
+export const syncStatusSchema = z.enum([
+  'pending',
+  'synced',
+  'unavailable',
+  'failed',
+  'suppressed'
+]);
+
+export const resolutionStageSchema = z.enum([
+  'cache',
+  'deterministic',
+  'agent'
+]);
+
+export const accountStatusSchema = z.enum([
+  'connected',
+  'expired',
+  'error',
+  'disconnected'
+]);
+
+const nonEmptyText = z.string().trim().min(1);
+const nullableText = z
+  .string()
+  .trim()
+  .min(1)
+  .nullable()
+  .optional()
+  .transform((value) => value ?? null);
+
+export const upsertCanonicalTrackInputSchema = z.object({
+  id: nonEmptyText.optional(),
+  userId: nonEmptyText,
+  isrc: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/, 'ISRC 格式不合法（应为 12 位字母数字）')
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
+  title: nonEmptyText,
+  artist: nonEmptyText,
+  album: nullableText,
+  releaseYear: z.number().int().min(1900).max(2100).nullable().optional().transform((value) => value ?? null),
+  variantKind: variantKindSchema.default('original'),
+  now: z.number().int().nonnegative().optional()
+});
+
+export const linkPlatformItemInputSchema = z.object({
+  id: nonEmptyText.optional(),
+  userId: nonEmptyText,
+  canonicalTrackId: nonEmptyText,
+  platform: platformIdSchema,
+  role: platformItemRoleSchema,
+  platformTrackId: nonEmptyText,
+  rawTitle: nonEmptyText,
+  rawArtist: nonEmptyText,
+  rawAlbum: nullableText,
+  rawUrl: nullableText,
+  variantKind: variantKindSchema.default('original'),
+  syncStatus: syncStatusSchema.default('pending'),
+  matchReason: nullableText,
+  now: z.number().int().nonnegative().optional()
+});
+
+export const rebindTargetItemInputSchema = z.object({
+  userId: nonEmptyText,
+  canonicalTrackId: nonEmptyText,
+  platform: platformIdSchema,
+  newPlatformTrackId: nonEmptyText,
+  rawTitle: nonEmptyText,
+  rawArtist: nonEmptyText,
+  rawAlbum: nullableText,
+  rawUrl: nullableText,
+  matchReason: nullableText,
+  syncStatus: syncStatusSchema.default('synced'),
+  now: z.number().int().nonnegative().optional()
+});
+
+export const recordSyncEventInputSchema = z.object({
+  id: nonEmptyText.optional(),
+  userId: nonEmptyText,
+  canonicalTrackId: nonEmptyText.nullable().optional().transform((value) => value ?? null),
+  sourcePlatform: platformIdSchema,
+  targetPlatform: platformIdSchema.nullable().optional().transform((value) => value ?? null),
+  resolutionStage: resolutionStageSchema,
+  status: syncStatusSchema,
+  reason: nullableText,
+  modelProvider: nullableText,
+  modelId: nullableText,
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  latencyMs: z.number().int().nonnegative().default(0),
+  createdAt: z.number().int().nonnegative().optional()
+});
+
+export const saveAccountInputSchema = z.object({
+  id: nonEmptyText.optional(),
+  userId: nonEmptyText,
+  platform: platformIdSchema,
+  status: accountStatusSchema,
+  plaintextCredentials: z.string().min(1),
+  cursor: nullableText,
+  lastVerifiedAt: z.number().int().nonnegative().nullable().optional().transform((value) => value ?? null),
+  now: z.number().int().nonnegative().optional()
+});
+
+export const trackQuerySchema = z.object({
+  userId: nonEmptyText,
+  keyword: z.string().trim().optional(),
+  status: syncStatusSchema.optional(),
+  variantOnly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).default(0)
+});
+
+export const listSyncEventsInputSchema = z.object({
+  userId: nonEmptyText,
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).default(0)
+});

@@ -1,0 +1,49 @@
+/**
+ * 领域与 Seam 层结构化错误定义。
+ */
+
+export class DomainError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = new.target.name;
+    this.code = code;
+  }
+}
+
+export class ValidationError extends DomainError {
+  constructor(message: string, options?: ErrorOptions) {
+    super('VALIDATION_ERROR', message, options);
+  }
+}
+
+export class NotFoundError extends DomainError {
+  constructor(message: string, options?: ErrorOptions) {
+    super('NOT_FOUND', message, options);
+  }
+}
+
+export class RateLimitedError extends DomainError {
+  readonly retryAfterMs: number;
+
+  constructor(retryAfterMs: number, message = '平台请求触发限流，请稍后重试') {
+    super('RATE_LIMITED', message);
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export class AuthExpiredError extends DomainError {
+  readonly platform: string;
+
+  constructor(platform: string, message = '平台授权已过期，请重新连接') {
+    super('AUTH_EXPIRED', message);
+    this.platform = platform;
+  }
+}
+
+export class SecretCipherError extends DomainError {
+  constructor(message: string, options?: ErrorOptions) {
+    super('SECRET_CIPHER_ERROR', message, options);
+  }
+}

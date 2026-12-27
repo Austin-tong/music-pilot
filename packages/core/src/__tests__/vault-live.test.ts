@@ -1,0 +1,123 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { describe, expect, it } from 'vitest';
+import {
+  AesGcmSecretCipher,
+  openSqliteConnection,
+  runSqliteMigrations,
+  SqliteVaultStore
+} from '../index.js';
+
+describe('SqliteVaultStore Live 磁盘持久化与重启回读', () => {
+  it('启用 WAL 与外键约束，写入后关闭并重新打开数据完整无损', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'music-pilot-live-'));
+    const dbPath = join(tempDir, 'vault-live.sqlite');
+    const key = randomBytes(32);
+
+    try {
+      // 1. 执行真实磁盘迁移
+      const conn = openSqliteConnection(dbPath);
+      const journalMode = conn.pragma('journal_mode', { simple: true });
+      const foreignKeys = conn.pragma('foreign_keys', { simple: true });
+      const appliedFirst = runSqliteMigrations(conn);
+      const appliedSecond = runSqliteMigrations(conn);
+      conn.close();
+
+      expect(existsSync(dbPath)).toBe(true);
+      expect(String(journalMode).toLowerCase()).toBe('wal');
+      expect(foreignKeys).toBe(1);
+      expect(appliedFirst).toContain('0000_init.sql');
+      expect(appliedSecond).toEqual([]);
+
+      // 2. 写入完整业务数据并关闭实例
+      const store1 = new SqliteVaultStore({
+        dbPath,
+        cipher: new AesGcmSecretCipher(key)
+      });
+      const track = store1.upsertCanonicalTrack({
+        userId: 'local-owner',
+        isrc: 'CNZ102300099',
+        title: '夜曲',
+        artist: '周杰伦',
+        album: '十一月的萧邦',
+        releaseYear: 2005
+      });
+      store1.linkPlatformItem({
+        userId: 'local-owner',
+        canonicalTrackId: track.id,
+        platform: 'qishui',
+        role: 'source',
+        platformTrackId: 'qs-live-99',
+        rawTitle: '夜曲',
+        rawArtist: '周杰伦',
+        syncStatus: 'synced'
+      });
+      store1.linkPlatformItem({
+        userId: 'local-owner',
+        canonicalTrackId: track.id,
+        platform: 'apple_music',
+        role: 'target',
+        platformTrackId: 'am-live-99',
+        rawTitle: '夜曲',
+        rawArtist: '周杰伦',
+        syncStatus: 'synced'
+      });
+      store1.saveAccount({
+        userId: 'local-owner',
+        platform: 'apple_music',
+        status: 'connected',
+        plaintextCredentials: 'music-user-token-live-xyz',
+        cursor: 'v1'
+      });
+      store1.recordSyncEvent({
+        userId: 'local-owner',
+        canonicalTrackId: track.id,
+        sourcePlatform: 'qishui',
+        targetPlatform: 'apple_music',
+        resolutionStage: 'deterministic',
+        status: 'synced',
+        reason: 'live roundtrip'
+      });
+      store1.close();
+
+      // 3. 重新打开校验完整回读与密文安全
+      const store2 = new SqliteVaultStore({
+        dbPath,
+        cipher: new AesGcmSecretCipher(key)
+      });
+      const detail = store2.getTrackDetail('local-owner', track.id);
+      expect(detail?.canonical.title).toBe('夜曲');
+      expect(detail?.canonical.isrc).toBe('CNZ102300099');
+      expect(detail?.sourceItems).toHaveLength(1);
+      expect(detail?.targetItems).toHaveLength(1);
+      expect(detail?.recentEvents).toHaveLength(1);
+      expect(store2.getAccount('local-owner', 'apple_music')?.credentials).toBe(
+        'music-user-token-live-xyz'
+      );
+      store2.close();
+
+      // 4. 确认底层表结构确实包含全部 5 张核心表
+      const inspectDb = new Database(dbPath, { readonly: true });
+      try {
+        const tables = inspectDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+          )
+          .all() as Array<{ name: string }>;
+        const names = tables.map((t) => t.name);
+        expect(names).toContain('canonical_tracks');
+        expect(names).toContain('platform_items');
+        expect(names).toContain('sync_events');
+        expect(names).toContain('platform_accounts');
+        expect(names).toContain('entitlements');
+      } finally {
+        inspectDb.close();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
