@@ -1,0 +1,78 @@
+import { z } from 'zod';
+import {
+  platformIdSchema,
+  syncStatusSchema,
+  variantKindSchema
+} from '../../core/src/index.js';
+
+const nonEmptyText = z.string().trim().min(1);
+
+const strictIsrcSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/, 'ISRC 格式不合法（应为 12 位字母数字）');
+
+export const sourceTrackCandidateSchema = z.object({
+  platform: platformIdSchema,
+  platformTrackId: nonEmptyText,
+  title: nonEmptyText,
+  artist: nonEmptyText,
+  album: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  isrc: strictIsrcSchema.nullable().optional().transform((v) => v ?? null),
+  durationMs: z.number().int().nonnegative().nullable().optional().transform((v) => v ?? null),
+  url: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  hintVariantKind: variantKindSchema.optional()
+});
+
+export const ingestRequestSchema = z.object({
+  targetPlatform: platformIdSchema,
+  items: z.array(sourceTrackCandidateSchema).min(1).max(200),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});
+
+export const tracksQueryParamsSchema = z.object({
+  keyword: z.string().trim().optional(),
+  status: syncStatusSchema.optional(),
+  variantOnly: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true')),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0)
+});
+
+export const paginationQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0)
+});
+
+export const trackIdParamsSchema = z.object({
+  id: nonEmptyText
+});
+
+export const rebindRequestSchema = z.object({
+  targetPlatform: platformIdSchema,
+  targetCatalogId: nonEmptyText,
+  rawTitle: z.string().trim().min(1).optional(),
+  rawArtist: z.string().trim().min(1).optional(),
+  rawAlbum: z.string().trim().min(1).nullable().optional(),
+  rawUrl: z.string().trim().min(1).nullable().optional(),
+  matchReason: z.string().trim().min(1).nullable().optional()
+});
+
+export const retryRequestSchema = z.object({
+  targetPlatform: platformIdSchema,
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});
+
+export const syncRunRequestSchema = z.object({
+  sourcePlatform: platformIdSchema.optional(),
+  targetPlatform: platformIdSchema.optional(),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});

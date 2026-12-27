@@ -51,7 +51,7 @@ flowchart TB
   API --> Pipe
   Pipe --> Store["Seam 1: VaultStore（PR-1 已实现 SqliteVaultStore）"]
   Pipe --> Match["Seam 2: TrackResolver（PR-2）"]
-  Match --> LLM["Seam 3: LlmGateway（基于 @mariozechner/pi-ai）"]
+  Match --> LLM["Seam 3: LlmGateway（基于 @earendil-works/pi-ai）"]
   Pipe --> Src["Seam 4: SourceAdapter（PR-3）"]
   Pipe --> Tgt["Seam 5: TargetAdapter（PR-4）"]
   Store --> Cipher["Seam 6: SecretCipher（PR-1 已实现 AesGcmSecretCipher）"]
@@ -62,7 +62,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | 1 | `VaultStore` | 权威曲目、平台条目、同步事件、加密账户的持久化与查询 | 接口 + `SqliteVaultStore`（Drizzle + SQLite WAL） |
 | 2 | `TrackResolver` | 三级控本解析漏斗（`cache` → `deterministic` → `agent`） | 接口契约就绪 |
-| 3 | `LlmGateway` | Provider 无关模型调用封装，对齐 `@mariozechner/pi-ai` | 接口契约就绪 |
+| 3 | `LlmGateway` | Provider 无关模型调用封装，对齐 `@earendil-works/pi-ai` | 接口契约就绪 |
 | 4 | `SourceAdapter` | 国内源平台只读采集与结构化限流错误 | 接口契约就绪 |
 | 5 | `TargetAdapter` | 海外目标平台检索、幂等入库与过期错误 | 接口契约就绪 |
 | 6 | `SecretCipher` | 凭据加解密与密文版本控制 | 接口 + `AesGcmSecretCipher`（`AES-256-GCM`、`v1:` 前缀） |

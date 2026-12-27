@@ -16,6 +16,11 @@
     "declaration": true,
     "sourceMap": true
   },
-  "include": ["packages/core/src/**/*.ts"],
-  "exclude": ["node_modules", "dist", "packages/core/src/__tests__/**/*.ts"]
+  "include": ["packages/core/src/**/*.ts", "packages/server/src/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "packages/core/src/__tests__/**/*.ts",
+    "packages/server/src/__tests__/**/*.ts"
+  ]
 }

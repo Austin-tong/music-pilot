@@ -1,0 +1,377 @@
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import type { ZodError } from 'zod';
+import {
+  AuthExpiredError,
+  ConflictError,
+  DomainError,
+  EntitlementDeniedError,
+  NotFoundError,
+  RateLimitedError,
+  ValidationError,
+  type PlatformAccount,
+  type PlatformId,
+  type SourceAdapter,
+  type SyncPipeline,
+  type VaultStore
+} from '../../core/src/index.js';
+import {
+  ingestRequestSchema,
+  paginationQuerySchema,
+  rebindRequestSchema,
+  retryRequestSchema,
+  syncRunRequestSchema,
+  trackIdParamsSchema,
+  tracksQueryParamsSchema
+} from './schemas.js';
+
+export interface ServerDependencies {
+  vaultStore: VaultStore;
+  syncPipeline: SyncPipeline;
+  sourceAdapters?: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>;
+  defaultUserId?: string;
+  logger?: boolean;
+}
+
+export interface PublicConnectionView {
+  id: string;
+  platform: PlatformId;
+  status: PlatformAccount['status'];
+  cursor: string | null;
+  lastVerifiedAt: number | null;
+  hasCredentials: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function parseOrThrow<T>(
+  result: { success: true; data: T } | { success: false; error: ZodError }
+): T {
+  if (!result.success) {
+    const detail = result.error.issues
+      .map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`)
+      .join('; ');
+    throw new ValidationError(`参数校验失败: ${detail}`);
+  }
+  return result.data;
+}
+
+function resolveUserId(request: FastifyRequest, fallback: string): string {
+  const header = request.headers['x-user-id'];
+  if (typeof header === 'string' && header.trim().length > 0) {
+    return header.trim();
+  }
+  return fallback;
+}
+
+function toPublicConnection(account: PlatformAccount): PublicConnectionView {
+  return {
+    id: account.id,
+    platform: account.platform,
+    status: account.status,
+    cursor: account.cursor,
+    lastVerifiedAt: account.lastVerifiedAt,
+    hasCredentials: account.encryptedCredentials.length > 0,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt
+  };
+}
+
+function toAdapterMap(
+  adapters?: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>
+): Map<PlatformId, SourceAdapter> {
+  if (!adapters) {
+    return new Map();
+  }
+  if (adapters instanceof Map) {
+    return new Map(adapters);
+  }
+  const map = new Map<PlatformId, SourceAdapter>();
+  for (const adapter of Object.values(adapters)) {
+    map.set(adapter.id, adapter);
+  }
+  return map;
+}
+
+const MAX_SYNC_PAGES_PER_RUN = 20;
+
+function isFastifyBadRequestError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as { code?: unknown; statusCode?: unknown };
+  return (
+    err.code === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
+    err.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
+    err.code === 'FST_ERR_CTP_INVALID_CONTENT_LENGTH' ||
+    err.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE' ||
+    err.statusCode === 400
+  );
+}
+
+function sendError(reply: FastifyReply, statusCode: number, code: string, message: string) {
+  return reply.code(statusCode).send({
+    error: { code, message }
+  });
+}
+
+/**
+ * 构建 Fastify HTTP API 实例。
+ * 所有业务路由仅通过 VaultStore / SyncPipeline / SourceAdapter 交互，严禁直连数据库。
+ */
+export function createServer(deps: ServerDependencies): FastifyInstance {
+  const defaultUserId = deps.defaultUserId ?? 'local-user';
+  const sourceAdapters = toAdapterMap(deps.sourceAdapters);
+  const app = Fastify({ logger: deps.logger ?? false });
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof ValidationError) {
+      return sendError(reply, 400, error.code, error.message);
+    }
+    if (error instanceof EntitlementDeniedError) {
+      return sendError(reply, 403, error.code, error.message);
+    }
+    if (error instanceof NotFoundError) {
+      return sendError(reply, 404, error.code, error.message);
+    }
+    if (error instanceof ConflictError) {
+      return sendError(reply, 409, error.code, error.message);
+    }
+    if (error instanceof AuthExpiredError) {
+      return sendError(reply, 401, error.code, '目标平台授权已过期，请重新连接');
+    }
+    if (error instanceof RateLimitedError) {
+      return sendError(reply, 429, error.code, '平台请求触发限流，请稍后重试');
+    }
+    if (error instanceof DomainError) {
+      const status = error.code === 'ENTITLEMENT_DENIED' ? 403 : 400;
+      return sendError(reply, status, error.code, error.message);
+    }
+    if (isFastifyBadRequestError(error)) {
+      return sendError(reply, 400, 'VALIDATION_ERROR', '请求体格式不合法，请检查 JSON 内容');
+    }
+
+    // 严禁将未知/上游原始错误消息（可能包含 token/凭据）直接返回给 HTTP 客户端
+    return sendError(reply, 500, 'INTERNAL_ERROR', '服务内部错误，请稍后重试');
+  });
+
+  app.setNotFoundHandler((_request, reply) => {
+    return sendError(reply, 404, 'NOT_FOUND', '请求的接口不存在');
+  });
+
+  // 健康探活（验证存储连通性）
+  app.get('/health', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    deps.vaultStore.listAccounts(userId);
+    return reply.send({
+      status: 'ok',
+      database: 'connected',
+      timestamp: Date.now()
+    });
+  });
+
+  // 标准采集入库与同步
+  app.post('/v1/vault/ingest', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(ingestRequestSchema.safeParse(request.body));
+    const result = await deps.syncPipeline.ingestAndSync(userId, body.items, {
+      targetPlatform: body.targetPlatform,
+      dryRun: body.dryRun,
+      allowAgentFallback: body.allowAgentFallback,
+      maxAgentTurns: body.maxAgentTurns
+    });
+    return reply.send(result);
+  });
+
+  // 统一音乐库分页检索
+  app.get('/v1/vault/tracks', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const query = parseOrThrow(tracksQueryParamsSchema.safeParse(request.query));
+    const result = deps.vaultStore.queryTracks({
+      userId,
+      keyword: query.keyword,
+      status: query.status,
+      variantOnly: query.variantOnly,
+      limit: query.limit,
+      offset: query.offset
+    });
+    return reply.send(result);
+  });
+
+  // 单曲权威详情（含来源变体、目标映射与近期同步事件）
+  app.get('/v1/vault/tracks/:id', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(trackIdParamsSchema.safeParse(request.params));
+    const detail = deps.vaultStore.getTrackDetail(userId, params.id);
+    if (!detail) {
+      throw new NotFoundError(`权威曲目不存在: ${params.id}`);
+    }
+    return reply.send(detail);
+  });
+
+  // 事后手动换绑并投递
+  app.post('/v1/vault/tracks/:id/rebind', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(trackIdParamsSchema.safeParse(request.params));
+    const body = parseOrThrow(rebindRequestSchema.safeParse(request.body));
+    const outcome = await deps.syncPipeline.rebindAndDeliver(
+      userId,
+      params.id,
+      body.targetPlatform,
+      body.targetCatalogId,
+      {
+        rawTitle: body.rawTitle,
+        rawArtist: body.rawArtist,
+        rawAlbum: body.rawAlbum,
+        rawUrl: body.rawUrl,
+        matchReason: body.matchReason
+      }
+    );
+    return reply.send(outcome);
+  });
+
+  // 重试 unavailable / failed 曲目
+  app.post('/v1/vault/tracks/:id/retry', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(trackIdParamsSchema.safeParse(request.params));
+    const body = parseOrThrow(retryRequestSchema.safeParse(request.body));
+    const outcome = await deps.syncPipeline.retryUnavailable(
+      userId,
+      params.id,
+      body.targetPlatform,
+      {
+        allowAgentFallback: body.allowAgentFallback,
+        maxAgentTurns: body.maxAgentTurns
+      }
+    );
+    return reply.send(outcome);
+  });
+
+  // 同步动态流水
+  app.get('/v1/activity', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const query = parseOrThrow(paginationQuerySchema.safeParse(request.query));
+    const events = deps.vaultStore.listSyncEvents({
+      userId,
+      limit: query.limit,
+      offset: query.offset
+    });
+    return reply.send(events);
+  });
+
+  // 平台连接状态（绝不泄露加密或明文凭据）
+  app.get('/v1/connections', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const accounts = deps.vaultStore.listAccounts(userId).map(toPublicConnection);
+    return reply.send({ items: accounts });
+  });
+
+  // 手动立即同步触发
+  app.post('/v1/sync/run', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(syncRunRequestSchema.safeParse(request.body ?? {}));
+
+    const candidateSources = body.sourcePlatform
+      ? (() => {
+          const adapter = sourceAdapters.get(body.sourcePlatform);
+          return adapter ? [adapter] : [];
+        })()
+      : Array.from(sourceAdapters.values());
+
+    if (candidateSources.length === 0) {
+      return reply.send({
+        status: 'no_sources_registered',
+        message: '当前未注册可用的源平台适配器，请通过 /v1/vault/ingest 上报或待接入源适配器',
+        batches: []
+      });
+    }
+
+    const targetPlatform =
+      body.targetPlatform ?? deps.syncPipeline.listTargetPlatforms()[0] ?? 'apple_music';
+
+    // 在拉取任何源平台数据前先校验目标账户处于 connected 状态，确保 0 源拉取、0 目标调用、0 事件
+    const targetAccount = deps.vaultStore.getAccount(userId, targetPlatform);
+    if (!targetAccount) {
+      throw new NotFoundError(`目标平台账号未连接: ${targetPlatform}`);
+    }
+    if (targetAccount.status === 'expired') {
+      throw new AuthExpiredError(targetPlatform, '目标平台授权已过期，请重新连接');
+    }
+    if (targetAccount.status !== 'connected') {
+      throw new DomainError(
+        'ACCOUNT_NOT_CONNECTED',
+        `目标平台账号当前状态为 ${targetAccount.status}，请先完成连接验证`
+      );
+    }
+
+    const batches = [];
+    let anyHasMore = false;
+    let aborted = false;
+    let lastNextCursor: string | null = null;
+    for (const sourceAdapter of candidateSources) {
+      const account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+      if (!account || account.status !== 'connected') {
+        continue;
+      }
+
+      let cursor = account.cursor;
+      for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
+        const page = await sourceAdapter.fetchLikesSince(account, cursor);
+        const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
+          targetPlatform,
+          dryRun: body.dryRun,
+          allowAgentFallback: body.allowAgentFallback,
+          maxAgentTurns: body.maxAgentTurns
+        });
+        batches.push(batchResult);
+
+        // 发生 AuthExpiredError 熔断时严禁推进游标，并立即终止所有后续源拉取
+        if (batchResult.abortedByAuthExpired) {
+          anyHasMore = true;
+          aborted = true;
+          lastNextCursor = cursor;
+          break;
+        }
+
+        if (!body.dryRun && page.nextCursor !== null) {
+          deps.vaultStore.saveAccount({
+            id: account.id,
+            userId: account.userId,
+            platform: account.platform,
+            status: account.status,
+            plaintextCredentials: account.credentials,
+            cursor: page.nextCursor,
+            lastVerifiedAt: account.lastVerifiedAt
+          });
+        }
+
+        cursor = page.nextCursor;
+        lastNextCursor = page.nextCursor;
+
+        if (!page.hasMore || page.nextCursor === null) {
+          break;
+        }
+        if (pageIndex === MAX_SYNC_PAGES_PER_RUN - 1) {
+          anyHasMore = true;
+        }
+      }
+
+      if (aborted) {
+        break;
+      }
+    }
+
+    return reply.send({
+      status: aborted
+        ? 'aborted'
+        : batches.length > 0
+          ? 'completed'
+          : 'no_connected_sources',
+      aborted,
+      hasMore: anyHasMore,
+      nextCursor: lastNextCursor,
+      batches
+    });
+  });
+
+  return app;
+}

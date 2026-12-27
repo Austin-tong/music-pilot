@@ -547,6 +547,45 @@ export class SqliteVaultStore implements VaultStore {
     };
   }
 
+  findByTargetId(
+    userId: string,
+    platform: PlatformId,
+    platformTrackId: string
+  ): { canonical: CanonicalTrack; item: PlatformItem } | null {
+    const item = this.db
+      .select()
+      .from(platformItems)
+      .where(
+        and(
+          eq(platformItems.userId, userId),
+          eq(platformItems.platform, platform),
+          eq(platformItems.role, 'target'),
+          eq(platformItems.platformTrackId, platformTrackId)
+        )
+      )
+      .get();
+    if (!item) {
+      return null;
+    }
+    const canonical = this.db
+      .select()
+      .from(canonicalTracks)
+      .where(
+        and(
+          eq(canonicalTracks.id, item.canonicalTrackId),
+          eq(canonicalTracks.userId, userId)
+        )
+      )
+      .get();
+    if (!canonical) {
+      return null;
+    }
+    return {
+      canonical: toCanonicalTrack(canonical),
+      item: toPlatformItem(item)
+    };
+  }
+
   findByIsrc(userId: string, isrc: string): CanonicalTrack | null {
     const normalized = isrc.trim().toUpperCase();
     const row = this.db

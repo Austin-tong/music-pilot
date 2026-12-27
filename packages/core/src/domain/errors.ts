@@ -48,6 +48,12 @@ export class AuthExpiredError extends DomainError {
   }
 }
 
+export class EntitlementDeniedError extends DomainError {
+  constructor(message = '当前账户权益不允许执行此同步操作') {
+    super('ENTITLEMENT_DENIED', message);
+  }
+}
+
 export class SecretCipherError extends DomainError {
   constructor(message: string, options?: ErrorOptions) {
     super('SECRET_CIPHER_ERROR', message, options);
