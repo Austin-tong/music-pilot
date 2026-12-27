@@ -521,6 +521,76 @@ describe('SqliteVaultStore (VaultStore Seam)', () => {
     ).toThrow(ConflictError);
   });
 
+  it('upsertCanonicalTrack 显式传他用户 id 且同时命中己方 ISRC 时仍抛 ConflictError', () => {
+    const trackA = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      isrc: 'USBBB2300001',
+      title: 'User A Original',
+      artist: 'Artist A'
+    });
+    const trackB = store.upsertCanonicalTrack({
+      userId: 'user-b',
+      isrc: 'USBBB2300001',
+      title: 'User B Original',
+      artist: 'Artist B'
+    });
+
+    expect(() =>
+      store.upsertCanonicalTrack({
+        id: trackB.id,
+        userId: 'user-a',
+        isrc: 'USBBB2300001',
+        title: 'Overwrite Attempt',
+        artist: 'Attacker'
+      })
+    ).toThrow(ConflictError);
+
+    expect(store.getTrackDetail('user-a', trackA.id)?.canonical.title).toBe(
+      'User A Original'
+    );
+    expect(store.getTrackDetail('user-b', trackB.id)?.canonical.title).toBe(
+      'User B Original'
+    );
+  });
+
+  it('queryTracks 在单事务 WAL 快照内返回一致的 total 与 aggregateStatus', () => {
+    const t = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Snapshot Song',
+      artist: 'Artist'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: t.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 'qs-snap-1',
+      rawTitle: 'Snapshot Song',
+      rawArtist: 'Artist',
+      syncStatus: 'pending'
+    });
+
+    const before = store.queryTracks({ userId: 'user-a', status: 'pending' });
+    expect(before.total).toBe(1);
+    expect(before.items[0]?.aggregateStatus).toBe('pending');
+
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: t.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-snap-1',
+      rawTitle: 'Snapshot Song',
+      rawArtist: 'Artist',
+      syncStatus: 'synced'
+    });
+
+    const afterSynced = store.queryTracks({ userId: 'user-a', status: 'synced' });
+    expect(afterSynced.total).toBe(1);
+    expect(afterSynced.items[0]?.aggregateStatus).toBe('synced');
+    expect(store.queryTracks({ userId: 'user-a', status: 'pending' }).total).toBe(0);
+  });
+
   it('queryTracks 状态筛选与 aggregateStatus 严格互斥一致（含 pending 与 mixed source）', () => {
     const tSynced = store.upsertCanonicalTrack({
       userId: 'user-a',

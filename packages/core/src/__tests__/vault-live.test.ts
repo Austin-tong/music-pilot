@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import {
@@ -200,6 +202,68 @@ describe('SqliteVaultStore Live 磁盘持久化与重启回读', () => {
           s.close();
         }
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('4 个 worker 线程屏障冷开全新磁盘库并迁移零报错', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'music-pilot-cold-wal-'));
+    const dbPath = join(tempDir, 'vault-cold.sqlite');
+    const barrierBuf = new SharedArrayBuffer(4);
+    const workerCount = 4;
+    const migrateModuleUrl = pathToFileURL(
+      resolve('dist/packages/core/src/storage/sqlite/migrate.js')
+    ).href;
+
+    const workerScript = `
+      import { workerData, parentPort } from 'node:worker_threads';
+      import { openSqliteConnection, runSqliteMigrations } from ${JSON.stringify(migrateModuleUrl)};
+      const arr = new Int32Array(workerData.barrierBuf);
+      const arrived = Atomics.add(arr, 0, 1) + 1;
+      if (arrived < workerData.workerCount) {
+        Atomics.wait(arr, 0, arrived, 5000);
+      } else {
+        Atomics.notify(arr, 0, workerData.workerCount);
+      }
+      const conn = openSqliteConnection(workerData.dbPath);
+      const applied = runSqliteMigrations(conn);
+      const mode = conn.pragma('journal_mode', { simple: true });
+      conn.close();
+      parentPort.postMessage({ ok: true, applied, mode });
+    `;
+
+    try {
+      const results = await Promise.all(
+        Array.from(
+          { length: workerCount },
+          () =>
+            new Promise<{ ok: boolean; applied: string[]; mode: string }>(
+              (resolve, reject) => {
+                const worker = new Worker(workerScript, {
+                  eval: true,
+                  workerData: { dbPath, barrierBuf, workerCount }
+                });
+                worker.once('message', (msg) =>
+                  resolve(msg as { ok: boolean; applied: string[]; mode: string })
+                );
+                worker.once('error', reject);
+                worker.once('exit', (code) => {
+                  if (code !== 0) {
+                    reject(new Error(`worker exited with code ${code}`));
+                  }
+                });
+              }
+            )
+        )
+      );
+
+      expect(results).toHaveLength(workerCount);
+      expect(results.every((r) => r.ok && String(r.mode).toLowerCase() === 'wal')).toBe(
+        true
+      );
+      const appliedCounts = results.filter((r) => r.applied.includes('0000_init.sql'));
+      expect(appliedCounts).toHaveLength(1);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

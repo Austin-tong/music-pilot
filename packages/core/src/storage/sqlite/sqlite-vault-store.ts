@@ -250,6 +250,19 @@ export class SqliteVaultStore implements VaultStore {
     const now = parsed.now ?? Date.now();
 
     const tx = this.sqlite.transaction(() => {
+      // 若显式传入 id，最先校验是否被其他用户占用，避免命中 ISRC 分支跳过冲突检查
+      const existingById = parsed.id
+        ? this.db
+            .select()
+            .from(canonicalTracks)
+            .where(eq(canonicalTracks.id, parsed.id))
+            .get()
+        : undefined;
+
+      if (existingById && existingById.userId !== parsed.userId) {
+        throw new ConflictError(`曲目主键已被占用: ${parsed.id}`);
+      }
+
       if (parsed.isrc) {
         const existingByIsrc = this.db
           .select()
@@ -298,51 +311,40 @@ export class SqliteVaultStore implements VaultStore {
         }
       }
 
-      if (parsed.id) {
-        const existingById = this.db
+      if (existingById) {
+        this.db
+          .update(canonicalTracks)
+          .set({
+            isrc: parsed.isrc ?? existingById.isrc,
+            title: parsed.title,
+            artist: parsed.artist,
+            album: parsed.album ?? existingById.album,
+            releaseYear: parsed.releaseYear ?? existingById.releaseYear,
+            variantKind: parsed.variantKind ?? existingById.variantKind,
+            updatedAt: now
+          })
+          .where(
+            and(
+              eq(canonicalTracks.id, existingById.id),
+              eq(canonicalTracks.userId, parsed.userId)
+            )
+          )
+          .run();
+
+        const refreshed = this.db
           .select()
           .from(canonicalTracks)
-          .where(eq(canonicalTracks.id, parsed.id))
+          .where(
+            and(
+              eq(canonicalTracks.id, existingById.id),
+              eq(canonicalTracks.userId, parsed.userId)
+            )
+          )
           .get();
-
-        if (existingById) {
-          if (existingById.userId !== parsed.userId) {
-            throw new ConflictError(`曲目主键已被占用: ${parsed.id}`);
-          }
-          this.db
-            .update(canonicalTracks)
-            .set({
-              isrc: parsed.isrc ?? existingById.isrc,
-              title: parsed.title,
-              artist: parsed.artist,
-              album: parsed.album ?? existingById.album,
-              releaseYear: parsed.releaseYear ?? existingById.releaseYear,
-              variantKind: parsed.variantKind ?? existingById.variantKind,
-              updatedAt: now
-            })
-            .where(
-              and(
-                eq(canonicalTracks.id, existingById.id),
-                eq(canonicalTracks.userId, parsed.userId)
-              )
-            )
-            .run();
-
-          const refreshed = this.db
-            .select()
-            .from(canonicalTracks)
-            .where(
-              and(
-                eq(canonicalTracks.id, existingById.id),
-                eq(canonicalTracks.userId, parsed.userId)
-              )
-            )
-            .get();
-          if (!refreshed) {
-            throw new NotFoundError(`权威曲目更新后未找到: ${existingById.id}`);
-          }
-          return toCanonicalTrack(refreshed);
+        if (!refreshed) {
+          throw new NotFoundError(`权威曲目更新后未找到: ${existingById.id}`);
         }
+        return toCanonicalTrack(refreshed);
       }
 
       const id = parsed.id ?? randomUUID();
@@ -598,13 +600,47 @@ export class SqliteVaultStore implements VaultStore {
 
     const whereClause = and(...conditions);
 
-    const countRow = this.db
-      .select({ count: sql<number>`COUNT(*)` })
-      .from(canonicalTracks)
-      .where(whereClause)
-      .get();
-    const total = Number(countRow?.count ?? 0);
+    // 同一 DEFERRED 只读事务共享 WAL 快照，确保 total、rows 与关联 platform_items 严格一致
+    const readSnapshot = this.sqlite.transaction(() => {
+      const countRow = this.db
+        .select({ count: sql<number>`COUNT(*)` })
+        .from(canonicalTracks)
+        .where(whereClause)
+        .get();
+      const total = Number(countRow?.count ?? 0);
 
+      if (total === 0) {
+        return { total: 0, rows: [] as Array<typeof canonicalTracks.$inferSelect>, relatedItems: [] as Array<typeof platformItems.$inferSelect> };
+      }
+
+      const rows = this.db
+        .select()
+        .from(canonicalTracks)
+        .where(whereClause)
+        .orderBy(desc(canonicalTracks.updatedAt), canonicalTracks.id)
+        .limit(parsed.limit)
+        .offset(parsed.offset)
+        .all();
+
+      const trackIds = rows.map((row) => row.id);
+      const relatedItems =
+        trackIds.length > 0
+          ? this.db
+              .select()
+              .from(platformItems)
+              .where(
+                and(
+                  eq(platformItems.userId, parsed.userId),
+                  inArray(platformItems.canonicalTrackId, trackIds)
+                )
+              )
+              .all()
+          : [];
+
+      return { total, rows, relatedItems };
+    });
+
+    const { total, rows, relatedItems } = readSnapshot.deferred();
     if (total === 0) {
       return {
         items: [],
@@ -613,30 +649,6 @@ export class SqliteVaultStore implements VaultStore {
         offset: parsed.offset
       };
     }
-
-    const rows = this.db
-      .select()
-      .from(canonicalTracks)
-      .where(whereClause)
-      .orderBy(desc(canonicalTracks.updatedAt), canonicalTracks.id)
-      .limit(parsed.limit)
-      .offset(parsed.offset)
-      .all();
-
-    const trackIds = rows.map((row) => row.id);
-    const relatedItems =
-      trackIds.length > 0
-        ? this.db
-            .select()
-            .from(platformItems)
-            .where(
-              and(
-                eq(platformItems.userId, parsed.userId),
-                inArray(platformItems.canonicalTrackId, trackIds)
-              )
-            )
-            .all()
-        : [];
 
     const itemsByTrack = new Map<string, PlatformItem[]>();
     for (const row of relatedItems) {

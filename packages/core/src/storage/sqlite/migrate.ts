@@ -26,6 +26,33 @@ export function resolveMigrationsDir(): string {
   throw new Error(`未找到 SQLite 迁移目录，已尝试: ${candidates.join(', ')}`);
 }
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function enableWalWithRetry(sqlite: Database.Database): void {
+  const maxAttempts = 20;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      sqlite.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String(error.code)
+          : '';
+      const isBusy =
+        code === 'SQLITE_BUSY' ||
+        code === 'SQLITE_LOCKED' ||
+        (error instanceof Error && /database is locked/i.test(error.message));
+      if (!isBusy || attempt === maxAttempts) {
+        throw error;
+      }
+      sleepSyncMs(10 + Math.min(attempt * 5, 50));
+    }
+  }
+}
+
 /**
  * 打开 SQLite 连接并启用 WAL 模式与外键约束。
  */
@@ -35,7 +62,7 @@ export function openSqliteConnection(dbPath: string): Database.Database {
   }
   const sqlite = new Database(dbPath);
   sqlite.pragma('busy_timeout = 5000');
-  sqlite.pragma('journal_mode = WAL');
+  enableWalWithRetry(sqlite);
   sqlite.pragma('foreign_keys = ON');
   return sqlite;
 }
