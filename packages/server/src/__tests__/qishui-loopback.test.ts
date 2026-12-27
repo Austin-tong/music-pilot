@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -352,6 +352,129 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       await new Promise<void>((resolve) => {
         mockServer.close(() => resolve());
       });
+    }
+  });
+
+  it('回归 #1 & #9：未注册目标适配器返回 503；慢确认并发防重入；main.ts 完整接线', async () => {
+    const mainSource = readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
+    expect(mainSource).toContain('QishuiSourceAdapter');
+    expect(mainSource).toContain('SyncScheduler');
+    expect(mainSource).toContain('syncScheduler.stop()');
+    expect(mainSource).toContain('syncScheduler.start()');
+
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    // 故意不注册任何 targetAdapter
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    let releasePoll!: () => void;
+    let markEnteredPoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+    const enteredPoll = new Promise<void>((resolve) => {
+      markEnteredPoll = resolve;
+    });
+    let pollCalls = 0;
+
+    const qrFetch = vi.fn((input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname === '/passport/web/get_qrcode/') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ message: 'success', data: { error_code: 0, token: 'tok-slow' } }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.pathname === '/passport/web/check_qrconnect/') {
+        pollCalls += 1;
+        markEnteredPoll();
+        return pollGate.then(
+          () =>
+            new Response(
+              JSON.stringify({
+                message: 'success',
+                data: { error_code: 0, status: 'confirmed' }
+              }),
+              {
+                status: 200,
+                headers: { 'set-cookie': 'sessionid=slow_session_1; Path=/' }
+              }
+            )
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ status_code: 0, mixed_collections: [], has_more: false }),
+          { status: 200 }
+        )
+      );
+    }) as unknown as typeof fetch;
+
+    const qishuiQrClient = new QishuiQrLoginClient({
+      baseUrl: 'https://api.qishui.com',
+      fetchImpl: qrFetch,
+      minPollIntervalMs: 0
+    });
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qrFetch });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiQrClient,
+      qishuiSourceAdapter
+    });
+
+    try {
+      const startRes = await app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+      const { sessionId } = startRes.json<{ sessionId: string }>();
+
+      // 并发发起 2 次慢轮询，只允许触发 1 次上游确认
+      const p1 = app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+      await enteredPoll;
+      const p2 = await app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+      expect(p2.statusCode).toBe(200);
+      expect(p2.json<{ status: string; cooling: boolean }>().cooling).toBe(true);
+
+      releasePoll();
+      const r1 = await p1;
+      expect(r1.statusCode).toBe(200);
+      expect(pollCalls).toBe(1);
+
+      // 无目标适配器时 import-history 应返回 503 TARGET_ADAPTER_UNAVAILABLE
+      vaultStore.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          sessionId: 's1',
+          cookie: 'sessionid=s1',
+          platformUserId: '1',
+          device: { deviceId: '1', installId: '2', aid: '386088' }
+        })
+      });
+      const importRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 1, pageSize: 10 }
+      });
+      expect(importRes.statusCode).toBe(503);
+      expect(importRes.json<{ error: { code: string } }>().error.code).toBe(
+        'TARGET_ADAPTER_UNAVAILABLE'
+      );
+    } finally {
+      await app.close();
+      vaultStore.close();
     }
   });
 });

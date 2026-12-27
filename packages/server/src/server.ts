@@ -141,6 +141,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     deps.qishuiSourceAdapter ??
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
   const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
+  const qrPollInFlight = new Map<string, Promise<unknown>>();
   const app = Fastify({ logger: deps.logger ?? false });
 
   app.setErrorHandler((error, _request, reply) => {
@@ -304,7 +305,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
-  // 轮询汽水扫码状态；成功后加密落库并仅建立基线（绝不回传 sessionid / cookie）
+  // 轮询汽水扫码状态；同 sessionId 防并发重入；成功后加密落库并仅建立基线（绝不回传 sessionid / cookie）
   app.get('/v1/connections/qishui/qr/:sessionId', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
@@ -313,72 +314,91 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       throw new NotFoundError('扫码会话不存在或已失效');
     }
 
-    const poll = await qishuiQrClient.pollQrLogin(entry.session);
-    if (poll.status === 'waiting') {
+    if (qrPollInFlight.has(params.sessionId)) {
       return reply.send({
         status: 'waiting',
-        message: poll.message,
-        retryAfterMs: poll.retryAfterMs ?? null,
-        cooling: poll.cooling ?? false
-      });
-    }
-    if (poll.status === 'scanned') {
-      return reply.send({
-        status: 'scanned',
-        message: poll.message
-      });
-    }
-    if (poll.status === 'expired' || poll.status === 'failed') {
-      qrSessions.delete(params.sessionId);
-      return reply.send({
-        status: poll.status,
-        message: poll.message
+        message: '扫码状态确认中，请勿重复轮询',
+        retryAfterMs: 1_000,
+        cooling: true
       });
     }
 
-    // 确认登录成功：加密保存凭据，并立即执行 baseline-only 建立基线游标
-    qrSessions.delete(params.sessionId);
-    const now = Date.now();
-    const plaintextCredentials = serializeQishuiCredentials(poll.credentials);
-    let account = deps.vaultStore.saveAccount({
-      userId,
-      platform: 'qishui',
-      status: 'connected',
-      plaintextCredentials,
-      cursor: null,
-      lastVerifiedAt: now,
-      now
-    });
-
-    let baselineEstablished = false;
-    try {
-      const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
-      if (decrypted) {
-        const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
-        account = deps.vaultStore.saveAccount({
-          id: account.id,
-          userId,
-          platform: 'qishui',
-          status: 'connected',
-          plaintextCredentials,
-          cursor: baseline.nextCursor,
-          lastVerifiedAt: now,
-          now
-        });
-        baselineEstablished = true;
+    const work = (async () => {
+      const poll = await qishuiQrClient.pollQrLogin(entry.session);
+      if (poll.status === 'waiting') {
+        return {
+          status: 'waiting',
+          message: poll.message,
+          retryAfterMs: poll.retryAfterMs ?? null,
+          cooling: poll.cooling ?? false
+        };
       }
-    } catch {
-      // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      if (poll.status === 'scanned') {
+        return {
+          status: 'scanned',
+          message: poll.message
+        };
+      }
+      if (poll.status === 'cancelled' || poll.status === 'expired' || poll.status === 'failed') {
+        qrSessions.delete(params.sessionId);
+        return {
+          status: poll.status,
+          message: poll.message
+        };
+      }
+
+      // 确认登录成功：加密保存凭据，并立即执行 baseline-only 建立基线游标
+      qrSessions.delete(params.sessionId);
+      const now = Date.now();
+      const plaintextCredentials = serializeQishuiCredentials(poll.credentials);
+      let account = deps.vaultStore.saveAccount({
+        userId,
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials,
+        cursor: null,
+        lastVerifiedAt: now,
+        now
+      });
+
+      let baselineEstablished = false;
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
+        if (decrypted) {
+          const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
+          account = deps.vaultStore.saveAccount({
+            id: account.id,
+            userId,
+            platform: 'qishui',
+            status: 'connected',
+            plaintextCredentials,
+            cursor: baseline.nextCursor,
+            lastVerifiedAt: now,
+            now
+          });
+          baselineEstablished = true;
+        }
+      } catch {
+        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      }
+
+      deps.syncScheduler?.resumeSource('qishui');
+
+      return {
+        status: 'confirmed',
+        message: poll.message,
+        baselineEstablished,
+        account: toPublicConnection(account)
+      };
+    })();
+
+    qrPollInFlight.set(params.sessionId, work);
+    try {
+      const responsePayload = await work;
+      return reply.send(responsePayload);
+    } finally {
+      qrPollInFlight.delete(params.sessionId);
     }
-
-    deps.syncScheduler?.resumeSource('qishui');
-
-    return reply.send({
-      status: 'confirmed',
-      message: poll.message,
-      baselineEstablished,
-      account: toPublicConnection(account)
-    });
   });
 
   // 显式分批导入汽水历史「我喜欢」
@@ -397,15 +417,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', '汽水音乐账号当前未处于已连接状态');
     }
 
+    const registeredTargets = deps.syncPipeline.listTargetPlatforms();
+    const targetPlatform = body.targetPlatform ?? registeredTargets[0];
+    if (!targetPlatform || !registeredTargets.includes(targetPlatform)) {
+      return sendError(
+        reply,
+        503,
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册可用的目标平台适配器，请先完成目标平台接入'
+      );
+    }
+
     const batch = await qishuiSourceAdapter.fetchHistoryBatch(
       account,
       body.page,
       body.pageSize,
       body.cursor
     );
-
-    const targetPlatform =
-      body.targetPlatform ?? deps.syncPipeline.listTargetPlatforms()[0] ?? 'apple_music';
 
     const syncResult =
       batch.items.length > 0

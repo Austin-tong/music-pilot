@@ -10,6 +10,7 @@ import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
   generateDeviceIdentity,
+  parseBaselineCursor,
   serializeBaselineCursor,
   serializeQishuiCredentials
 } from '../index.js';
@@ -400,5 +401,173 @@ describe('QishuiSourceAdapter', () => {
     expect(page2.items).toHaveLength(1);
     expect(page2.items[0]?.platformTrackId).toBe('h-2');
     expect(page2.hasMore).toBe(false);
+  });
+
+  it('回归 #2：跨页新增 51 首不漏歌；触发 maxDeltaPages 上限时返回 hasMore=true 且保留原游标', async () => {
+    const allTracks = Array.from({ length: 55 }, (_, i) => ({
+      id: `new-${String(55 - i)}`,
+      name: `Track ${String(55 - i)}`,
+      artists: [{ name: 'A' }],
+      duration: 180
+    }));
+    // 第 52..55 为既有锚点
+    const baselineCursor = serializeBaselineCursor('new-4', null, 1_000, ['new-4', 'new-3', 'new-2', 'new-1']);
+
+    const makePagedFetch = () =>
+      vi.fn((input: string | URL | Request) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+        const start = Number(url.searchParams.get('cursor') ?? '0') || 0;
+        const count = Number(url.searchParams.get('count') ?? '50');
+        const slice = allTracks.slice(start, start + count);
+        const nextIdx = start + slice.length;
+        const hasMore = nextIdx < allTracks.length;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status_code: 0,
+              has_more: hasMore,
+              next_cursor: hasMore ? String(nextIdx) : null,
+              mixed_collections: slice.map((playable) => ({ playable }))
+            }),
+            { status: 200 }
+          )
+        );
+      }) as unknown as typeof fetch;
+
+    const fullAdapter = new QishuiSourceAdapter({ fetchImpl: makePagedFetch(), pageSize: 50, maxDeltaPages: 5 });
+    const delta = await fullAdapter.fetchLikesSince(makeAccount(validCreds, baselineCursor), baselineCursor);
+    expect(delta.items).toHaveLength(51);
+    expect(delta.hasMore).toBe(false);
+    expect(delta.nextCursor).not.toBe(baselineCursor);
+
+    // 限制 maxDeltaPages=1：尚未触及锚点，应准确返回 hasMore=true 并保留原游标
+    const cappedAdapter = new QishuiSourceAdapter({ fetchImpl: makePagedFetch(), pageSize: 50, maxDeltaPages: 1 });
+    const partial = await cappedAdapter.fetchLikesSince(makeAccount(validCreds, baselineCursor), baselineCursor);
+    expect(partial.items).toHaveLength(50);
+    expect(partial.hasMore).toBe(true);
+    expect(partial.nextCursor).toBe(baselineCursor);
+  });
+
+  it('回归 #3：取消最新第 1 首点赞后，滚动锚点窗口命中第 2..20 首，返回 0 首新增不误导历史', async () => {
+    const originalList = Array.from({ length: 30 }, (_, i) => ({
+      id: `track-${String(30 - i)}`,
+      name: `歌 ${String(30 - i)}`,
+      artists: [{ name: 'Artist' }],
+      duration: 200
+    }));
+    // 用户取消点赞了最新第 1 首 track-30
+    const afterUnlike = originalList.slice(1);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status_code: 0,
+            has_more: false,
+            mixed_collections: originalList.map((playable) => ({ playable }))
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status_code: 0,
+            has_more: false,
+            mixed_collections: afterUnlike.map((playable) => ({ playable }))
+          }),
+          { status: 200 }
+        )
+      ) as unknown as typeof fetch;
+
+    const adapter = new QishuiSourceAdapter({ fetchImpl: fetchMock });
+    const baseline = await adapter.fetchLikesSince(makeAccount(validCreds, null), null);
+    expect(baseline.items).toEqual([]);
+
+    const delta = await adapter.fetchLikesSince(makeAccount(validCreds, baseline.nextCursor), baseline.nextCursor);
+    expect(delta.items).toHaveLength(0);
+    expect(delta.hasMore).toBe(false);
+  });
+
+  it('回归 #4 & #8：畸形响应（200 {} / 空体 / 敏感 status_code）抛脱敏 UPSTREAM_ERROR 且不建空基线', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }))
+      .mockResolvedValueOnce(new Response('not-json-body-secret-token', { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status_code: `ERR_${SECRET_SESSION_ID}`, mixed_collections: [] }),
+          { status: 200 }
+        )
+      ) as unknown as typeof fetch;
+
+    const adapter = new QishuiSourceAdapter({ fetchImpl: fetchMock });
+
+    for (let i = 0; i < 3; i += 1) {
+      let err: unknown = null;
+      try {
+        await adapter.fetchLikesSince(makeAccount(validCreds, null), null);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      const msg = err instanceof Error ? err.message : '';
+      expect((err as { code?: string }).code).toBe('UPSTREAM_ERROR');
+      expect(msg).not.toContain(SECRET_SESSION_ID);
+      expect(msg).not.toContain('not-json-body-secret-token');
+    }
+  });
+
+  it('回归 #10：扫码识别 cancelled / canceled / rejected 为 cancelled 终态', async () => {
+    for (const status of ['cancelled', 'canceled', 'rejected']) {
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ message: 'success', data: { error_code: 0, token: `tok-${status}` } }),
+            { status: 200 }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ message: 'success', data: { error_code: 0, status } }),
+            { status: 200 }
+          )
+        ) as unknown as typeof fetch;
+
+      const client = new QishuiQrLoginClient({ fetchImpl, minPollIntervalMs: 0 });
+      const session = await client.startQrLogin();
+      const poll = await client.pollQrLogin(session);
+      expect(poll.status).toBe('cancelled');
+    }
+  });
+
+  it('回归 #11：历史分页空列表且游标未前进时直接终止分页', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status_code: 0,
+          has_more: true,
+          next_cursor: 'stuck-cursor',
+          mixed_collections: []
+        }),
+        { status: 200 }
+      )
+    ) as unknown as typeof fetch;
+
+    const adapter = new QishuiSourceAdapter({ fetchImpl: fetchMock });
+    const batch = await adapter.fetchHistoryBatch(makeAccount(validCreds), 1, 50, 'stuck-cursor');
+    expect(batch.items).toEqual([]);
+    expect(batch.hasMore).toBe(false);
+    expect(batch.nextCursor).toBeNull();
+  });
+
+  it('回归 #12：纯数字文本旧锚点 "12" 正确兼容识别为单 ID 锚点', () => {
+    const parsed = parseBaselineCursor('12');
+    expect(parsed).not.toBeNull();
+    expect(parsed?.mode).toBe('baseline');
+    expect(parsed?.anchorTrackId).toBe('12');
+    expect(parsed?.anchorTrackIds).toEqual(['12']);
   });
 });

@@ -21,6 +21,7 @@ const ALLOWED_REDIRECT_HOSTS = new Set([
 ]);
 
 const MAX_REDIRECT_HOPS = 6;
+const CANCELLED_STATUSES = new Set(['cancelled', 'canceled', 'rejected', 'refused', 'cancel']);
 
 export interface QrLoginSession {
   sessionId: string;
@@ -51,6 +52,10 @@ export type QrPollResult =
       status: 'confirmed';
       message: string;
       credentials: QishuiCredentials;
+    }
+  | {
+      status: 'cancelled';
+      message: string;
     }
   | {
       status: 'expired';
@@ -102,7 +107,9 @@ function isAllowedHost(hostname: string, allowed: Set<string>, baseHost: string)
  * 汽水音乐扫码登录客户端（纯只读登录态获取，支持注入 fetch 离线测试）。
  * 核心纪律：
  * - 遵守 6 秒最小轮询间隔与 error_code=7 冷却窗口；
+ * - 同一会话防并发重入，避免重复确认；
  * - 手动跟随跳转链并采集每跳 Set-Cookie，即使终点返回 404 也不丢失 sessionid；
+ * - 识别 cancelled / canceled / rejected 终态；
  * - 任何返回消息与错误绝不包含 sessionid 或 Cookie。
  */
 export class QishuiQrLoginClient {
@@ -114,6 +121,7 @@ export class QishuiQrLoginClient {
   private readonly minPollIntervalMs: number;
   private readonly rateLimitCooldownMs: number;
   private readonly now: () => number;
+  private readonly inFlightPolls = new Map<string, Promise<QrPollResult>>();
 
   constructor(options: QishuiQrLoginOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -154,16 +162,18 @@ export class QishuiQrLoginClient {
       throw new Error(`汽水二维码创建失败（HTTP ${String(response.status)}）`);
     }
 
-    const payload = (await response.json()) as QrStartPayload;
+    let payload: QrStartPayload;
+    try {
+      payload = (await response.json()) as QrStartPayload;
+    } catch {
+      throw new Error('汽水二维码创建响应格式异常');
+    }
+
     const data = payload.data ?? {};
     const token = typeof data.token === 'string' ? data.token.trim() : '';
     const errorCode = Number(data.error_code ?? 0);
     if (payload.message !== 'success' || errorCode !== 0 || token.length === 0) {
-      const codeLabel =
-        typeof data.error_code === 'number' || typeof data.error_code === 'string'
-          ? String(data.error_code)
-          : 'unknown';
-      throw new Error(`汽水二维码创建被拒绝（error_code=${codeLabel}）`);
+      throw new Error('汽水二维码创建被拒绝');
     }
 
     const createdAt = this.now();
@@ -199,6 +209,15 @@ export class QishuiQrLoginClient {
   }
 
   async pollQrLogin(session: QrLoginSession): Promise<QrPollResult> {
+    if (this.inFlightPolls.has(session.sessionId)) {
+      return {
+        status: 'waiting',
+        message: '扫码状态确认中，请勿重复轮询',
+        retryAfterMs: Math.max(1_000, this.minPollIntervalMs),
+        cooling: true
+      };
+    }
+
     const currentTime = this.now();
 
     if (currentTime >= session.expiresAt) {
@@ -226,7 +245,14 @@ export class QishuiQrLoginClient {
     }
 
     session.lastPolledAt = currentTime;
+    const pollPromise = this.executePoll(session, currentTime).finally(() => {
+      this.inFlightPolls.delete(session.sessionId);
+    });
+    this.inFlightPolls.set(session.sessionId, pollPromise);
+    return pollPromise;
+  }
 
+  private async executePoll(session: QrLoginSession, currentTime: number): Promise<QrPollResult> {
     const url = new URL('/passport/web/check_qrconnect/', this.baseUrl);
     url.searchParams.set('aid', session.device.aid);
     url.searchParams.set('device_id', session.device.deviceId);
@@ -274,16 +300,29 @@ export class QishuiQrLoginClient {
       };
     }
 
-    const payload = (await response.json()) as QrCheckPayload;
+    let payload: QrCheckPayload;
+    try {
+      payload = (await response.json()) as QrCheckPayload;
+    } catch {
+      return {
+        status: 'failed',
+        message: '汽水扫码轮询响应格式异常'
+      };
+    }
+
     const data = payload.data ?? {};
     const errorCode = Number(data.error_code ?? 0);
     const rawStatus =
       typeof data.status === 'string' || typeof data.status === 'number'
-        ? String(data.status).toLowerCase()
+        ? String(data.status).trim().toLowerCase()
         : '';
 
     if (errorCode === 2 || rawStatus === 'expired' || rawStatus === 'expire' || rawStatus === 'timeout') {
       return { status: 'expired', message: '二维码已过期，请重新生成' };
+    }
+
+    if (CANCELLED_STATUSES.has(rawStatus)) {
+      return { status: 'cancelled', message: '已在汽水音乐 App 取消或拒绝本次登录' };
     }
 
     if (errorCode === 7) {

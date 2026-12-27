@@ -2,7 +2,7 @@ import { AuthExpiredError, RateLimitedError } from '../domain/errors.js';
 import type { PlatformId } from '../domain/types.js';
 import type { BatchSyncResult, SyncPipeline } from '../pipeline/sync-pipeline.js';
 import type { SourceAdapter } from '../seams/source-adapter.js';
-import type { VaultStore } from '../seams/vault-store.js';
+import type { DecryptedPlatformAccount, VaultStore } from '../seams/vault-store.js';
 
 export const DEFAULT_SCHEDULER_INTERVAL_MS = 2 * 60_000;
 export const DEFAULT_MAX_BACKOFF_MS = 30 * 60_000;
@@ -56,6 +56,12 @@ export interface SyncSchedulerOptions {
   onTick?: (result: SchedulerTickResult) => void;
 }
 
+interface AccountSnapshot {
+  id: string;
+  updatedAt: number;
+  credentials: string;
+}
+
 function toAdapterMap(
   adapters: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>
 ): Map<PlatformId, SourceAdapter> {
@@ -69,12 +75,29 @@ function toAdapterMap(
   return map;
 }
 
+function isSameAccountVersion(
+  snapshot: AccountSnapshot,
+  current: DecryptedPlatformAccount | null
+): boolean {
+  if (!current) {
+    return false;
+  }
+  return (
+    current.id === snapshot.id &&
+    current.updatedAt === snapshot.updatedAt &&
+    current.credentials === snapshot.credentials
+  );
+}
+
 /**
  * 温和增量退避调度器：
  * - 默认每 2 分钟对已连接的源平台执行增量拉取并送入 SyncPipeline.ingestAndSync；
  * - 遇 RateLimitedError 自动指数退避（尊重 retryAfterMs 与上限）；
  * - 遇 AuthExpiredError 标记账号为 expired 并暂停该源调度直至重新连接；
+ * - 写回游标/过期状态前校验账户版本快照，绝不覆盖并发重连的新凭据；
  * - 同源防重入（上一轮未结束绝不叠跑下一轮）；
+ * - 只要 running && !paused，任何提前返回/异常/退避后均重新安排定时器；
+ * - 定时器回调全程 try/catch，保证 0 次 unhandledRejection；
  * - 优雅 start()/stop() 清理定时器与在途状态，不泄露 handle。
  */
 export class SyncScheduler {
@@ -167,10 +190,12 @@ export class SyncScheduler {
       return;
     }
     this.running = true;
+    const nowMs = this.now();
     for (const platform of this.sourceAdapters.keys()) {
       const state = this.states.get(platform);
       if (state && !state.paused) {
-        this.scheduleNext(platform, this.intervalMs);
+        const delay = state.nextRunAt > nowMs ? state.nextRunAt - nowMs : this.intervalMs;
+        this.scheduleNext(platform, delay);
       }
     }
   }
@@ -223,15 +248,52 @@ export class SyncScheduler {
       });
     }
 
-    const account = this.vaultStore.getAccount(this.userId, platform);
+    state.running = true;
+    const runPromise = this.runGuardedTick(adapter, state).finally(() => {
+      state.running = false;
+      this.inFlightPromises.delete(platform);
+      // 只要调度器处于 running 且未被 AuthExpiredError 显式暂停，一律重新安排定时器
+      if (this.running && !state.paused) {
+        const nowMs = this.now();
+        const delay = state.nextRunAt > nowMs ? state.nextRunAt - nowMs : this.intervalMs;
+        this.scheduleNext(platform, delay);
+      }
+    });
+
+    this.inFlightPromises.set(platform, runPromise);
+    return runPromise;
+  }
+
+  private async runGuardedTick(
+    adapter: SourceAdapter,
+    state: SourceSchedulerState
+  ): Promise<SchedulerTickResult> {
+    const platform = adapter.id;
+    let account: DecryptedPlatformAccount | null;
+    try {
+      account = this.vaultStore.getAccount(this.userId, platform);
+    } catch {
+      state.lastErrorCode = 'STORE_READ_FAILED';
+      state.nextRunAt = this.now() + this.intervalMs;
+      return this.emitTick({
+        platform,
+        status: 'failed',
+        fetchedCount: 0,
+        batches: [],
+        cursorUpdated: false,
+        nextRunAt: state.nextRunAt
+      });
+    }
+
     if (!account || account.status !== 'connected') {
+      state.nextRunAt = this.now() + this.intervalMs;
       return this.emitTick({
         platform,
         status: 'skipped_not_connected',
         fetchedCount: 0,
         batches: [],
         cursorUpdated: false,
-        nextRunAt: null
+        nextRunAt: state.nextRunAt
       });
     }
 
@@ -258,48 +320,32 @@ export class SyncScheduler {
       });
     }
 
-    state.running = true;
     state.lastRunAt = nowMs;
+    const snapshot: AccountSnapshot = {
+      id: account.id,
+      updatedAt: account.updatedAt,
+      credentials: account.credentials
+    };
 
-    const runPromise = this.executeSourceTick(adapter, state, account.cursor).finally(() => {
-      state.running = false;
-      this.inFlightPromises.delete(platform);
-      if (this.running && !state.paused) {
-        const delay = Math.max(0, state.nextRunAt - this.now());
-        this.scheduleNext(platform, delay);
-      }
-    });
-
-    this.inFlightPromises.set(platform, runPromise);
-    return runPromise;
+    return this.executeSourceTick(adapter, state, account, snapshot);
   }
 
   private async executeSourceTick(
     adapter: SourceAdapter,
     state: SourceSchedulerState,
-    initialCursor: string | null
+    initialAccount: DecryptedPlatformAccount,
+    snapshot: AccountSnapshot
   ): Promise<SchedulerTickResult> {
     const platform = adapter.id;
     const batches: BatchSyncResult[] = [];
     let fetchedCount = 0;
     let cursorUpdated = false;
-    let cursor = initialCursor;
+    let cursor = initialAccount.cursor;
+    let activeSnapshot: AccountSnapshot = snapshot;
 
     try {
-      const account = this.vaultStore.getAccount(this.userId, platform);
-      if (!account || account.status !== 'connected') {
-        return this.emitTick({
-          platform,
-          status: 'skipped_not_connected',
-          fetchedCount: 0,
-          batches: [],
-          cursorUpdated: false,
-          nextRunAt: null
-        });
-      }
-
       for (let pageIndex = 0; pageIndex < this.maxPagesPerTick; pageIndex += 1) {
-        const page = await adapter.fetchLikesSince(account, cursor);
+        const page = await adapter.fetchLikesSince(initialAccount, cursor);
         fetchedCount += page.items.length;
 
         if (page.items.length > 0) {
@@ -326,15 +372,35 @@ export class SyncScheduler {
         }
 
         if (page.nextCursor !== null && page.nextCursor !== cursor) {
-          this.vaultStore.saveAccount({
-            id: account.id,
-            userId: account.userId,
-            platform: account.platform,
-            status: account.status,
-            plaintextCredentials: account.credentials,
+          // 写回前重读账户版本，防止旧 tick 覆盖并发重连的新凭据或新游标
+          const current = this.vaultStore.getAccount(this.userId, platform);
+          if (!isSameAccountVersion(activeSnapshot, current) || !current) {
+            state.lastErrorCode = 'ACCOUNT_CHANGED_CONCURRENTLY';
+            state.nextRunAt = this.now() + this.intervalMs;
+            return this.emitTick({
+              platform,
+              status: 'completed',
+              fetchedCount,
+              batches,
+              cursorUpdated,
+              nextRunAt: state.nextRunAt
+            });
+          }
+
+          const saved = this.vaultStore.saveAccount({
+            id: current.id,
+            userId: current.userId,
+            platform: current.platform,
+            status: current.status,
+            plaintextCredentials: current.credentials,
             cursor: page.nextCursor,
             lastVerifiedAt: this.now()
           });
+          activeSnapshot = {
+            id: saved.id,
+            updatedAt: saved.updatedAt,
+            credentials: current.credentials
+          };
           cursor = page.nextCursor;
           cursorUpdated = true;
         }
@@ -379,6 +445,39 @@ export class SyncScheduler {
       }
 
       if (error instanceof AuthExpiredError) {
+        // 写回 expired 与暂停前重读账户版本，若已并发重连则丢弃旧 tick 过期状态
+        let latestAccount: DecryptedPlatformAccount | null = null;
+        try {
+          latestAccount = this.vaultStore.getAccount(this.userId, platform);
+        } catch {
+          state.lastErrorCode = 'STORE_READ_FAILED';
+          state.nextRunAt = this.now() + this.intervalMs;
+          return this.emitTick({
+            platform,
+            status: 'failed',
+            fetchedCount,
+            batches,
+            cursorUpdated,
+            nextRunAt: state.nextRunAt
+          });
+        }
+
+        if (!isSameAccountVersion(activeSnapshot, latestAccount) || !latestAccount) {
+          state.paused = false;
+          state.pauseReason = null;
+          state.consecutiveRateLimits = 0;
+          state.lastErrorCode = 'STALE_AUTH_EXPIRED_IGNORED';
+          state.nextRunAt = this.now() + this.intervalMs;
+          return this.emitTick({
+            platform,
+            status: 'completed',
+            fetchedCount,
+            batches,
+            cursorUpdated,
+            nextRunAt: state.nextRunAt
+          });
+        }
+
         state.paused = true;
         state.pauseReason = 'auth_expired';
         state.lastErrorCode = error.code;
@@ -388,8 +487,8 @@ export class SyncScheduler {
           clearTimeout(timer);
           this.timers.delete(platform);
         }
-        const latestAccount = this.vaultStore.getAccount(this.userId, platform);
-        if (latestAccount) {
+
+        try {
           this.vaultStore.saveAccount({
             id: latestAccount.id,
             userId: latestAccount.userId,
@@ -399,7 +498,10 @@ export class SyncScheduler {
             cursor: latestAccount.cursor,
             lastVerifiedAt: latestAccount.lastVerifiedAt
           });
+        } catch {
+          state.lastErrorCode = 'STORE_WRITE_FAILED';
         }
+
         return this.emitTick({
           platform,
           status: 'auth_expired',
@@ -433,13 +535,26 @@ export class SyncScheduler {
       if (!this.running) {
         return;
       }
-      void this.tickSource(platform);
+      void this.tickSource(platform).catch(() => {
+        const state = this.states.get(platform);
+        if (state) {
+          state.lastErrorCode = 'SCHEDULER_INTERNAL_ERROR';
+          state.nextRunAt = this.now() + this.intervalMs;
+          if (this.running && !state.paused) {
+            this.scheduleNext(platform, this.intervalMs);
+          }
+        }
+      });
     }, Math.max(0, delayMs));
     this.timers.set(platform, timer);
   }
 
   private emitTick(result: SchedulerTickResult): SchedulerTickResult {
-    this.onTick?.(result);
+    try {
+      this.onTick?.(result);
+    } catch {
+      // 回调函数异常不得导致 unhandledRejection 或中断调度
+    }
     return result;
   }
 }

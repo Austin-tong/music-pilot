@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+/** 滚动锚点窗口大小：保存最近 Top 20 首曲目 ID，取消最新第 1 首仍可命中第 2..20 首不误导历史 */
+export const DEFAULT_ANCHOR_WINDOW_SIZE = 20;
+
 /**
  * 汽水音乐持久化凭据结构（加密存储于 platform_accounts.encrypted_credentials）。
  * 严禁将 sessionid / cookie 原文写入日志、错误消息或 HTTP 响应。
@@ -25,8 +28,10 @@ export type QishuiCredentials = z.infer<typeof qishuiCredentialsSchema>;
 
 export const qishuiBaselineCursorSchema = z.object({
   mode: z.literal('baseline'),
-  /** 基线建立时最新一条喜爱曲目的 ID，后续增量拉取遇到它即停止 */
+  /** 兼容单锚点字段：最新一条喜爱曲目 ID */
   anchorTrackId: z.string().nullable(),
+  /** 滚动锚点窗口：最近 Top N 首曲目 ID（取消最新第 1 首仍能命中窗口内后续曲目） */
+  anchorTrackIds: z.array(z.string().min(1)).optional(),
   /** 可选的服务端分页游标 */
   serverCursor: z.string().nullable().default(null),
   establishedAt: z.number().int().nonnegative()
@@ -84,7 +89,7 @@ export function extractSessionIdFromCookie(cookieHeader: string): string | null 
 
 /**
  * 将持久化 JSON 字符串解析为强类型汽水凭据。
- * 失败时仅返回脱敏错误提示，不泄露原文。
+ * 失败时仅返回 null，不泄露原文。
  */
 export function parseQishuiCredentials(raw: string): QishuiCredentials | null {
   try {
@@ -107,37 +112,89 @@ export function serializeQishuiCredentials(credentials: QishuiCredentials): stri
 }
 
 /**
- * 解析游标：支持基线 JSON 游标、或兼容旧纯字符串游标（视为锚点 ID）。
+ * 解析游标：
+ * - 仅当 JSON.parse 结果为非 null 普通对象且符合游标 Schema 时才按 JSON 游标处理；
+ * - 纯数字字符串（如 "12"）或旧纯字符串锚点兼容视为单 ID 锚点。
  */
 export function parseBaselineCursor(cursor: string | null): QishuiBaselineCursor | null {
   if (!cursor || cursor.trim().length === 0) {
     return null;
   }
+  const trimmed = cursor.trim();
   try {
-    const parsedJson: unknown = JSON.parse(cursor);
-    const result = qishuiBaselineCursorSchema.safeParse(parsedJson);
-    if (result.success) {
-      return result.data;
+    const parsedJson: unknown = JSON.parse(trimmed);
+    if (parsedJson !== null && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+      const result = qishuiBaselineCursorSchema.safeParse(parsedJson);
+      if (result.success) {
+        return result.data;
+      }
+      return null;
     }
-    return null;
   } catch {
-    return {
-      mode: 'baseline',
-      anchorTrackId: cursor.trim(),
-      serverCursor: null,
-      establishedAt: 0
-    };
+    // 非 JSON 字符串按旧纯文本锚点兼容处理
   }
+
+  return {
+    mode: 'baseline',
+    anchorTrackId: trimmed,
+    anchorTrackIds: [trimmed],
+    serverCursor: null,
+    establishedAt: 0
+  };
 }
 
+/**
+ * 提取游标中的锚点集合（同时兼容 anchorTrackIds 窗口与单个 anchorTrackId）。
+ */
+export function getBaselineAnchorSet(baseline: QishuiBaselineCursor): Set<string> {
+  const set = new Set<string>();
+  if (baseline.anchorTrackIds) {
+    for (const id of baseline.anchorTrackIds) {
+      if (id.trim().length > 0) {
+        set.add(id.trim());
+      }
+    }
+  }
+  if (baseline.anchorTrackId && baseline.anchorTrackId.trim().length > 0) {
+    set.add(baseline.anchorTrackId.trim());
+  }
+  return set;
+}
+
+/**
+ * 序列化滚动锚点窗口游标。
+ */
 export function serializeBaselineCursor(
   anchorTrackId: string | null,
   serverCursor: string | null = null,
-  now: number = Date.now()
+  now: number = Date.now(),
+  anchorTrackIds?: string[]
 ): string {
+  const normalizedIds: string[] = [];
+  const seen = new Set<string>();
+  if (anchorTrackIds) {
+    for (const id of anchorTrackIds) {
+      const trimmed = id.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        normalizedIds.push(trimmed);
+        if (normalizedIds.length >= DEFAULT_ANCHOR_WINDOW_SIZE) {
+          break;
+        }
+      }
+    }
+  }
+  if (anchorTrackId && anchorTrackId.trim().length > 0 && !seen.has(anchorTrackId.trim())) {
+    normalizedIds.unshift(anchorTrackId.trim());
+    if (normalizedIds.length > DEFAULT_ANCHOR_WINDOW_SIZE) {
+      normalizedIds.length = DEFAULT_ANCHOR_WINDOW_SIZE;
+    }
+  }
+
   const payload: QishuiBaselineCursor = {
     mode: 'baseline',
-    anchorTrackId,
+    anchorTrackId: normalizedIds[0] ?? anchorTrackId ?? null,
+    anchorTrackIds: normalizedIds.length > 0 ? normalizedIds : undefined,
     serverCursor,
     establishedAt: now
   };

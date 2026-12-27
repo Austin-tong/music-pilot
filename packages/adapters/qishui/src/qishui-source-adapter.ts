@@ -1,5 +1,6 @@
 import {
   AuthExpiredError,
+  DomainError,
   RateLimitedError,
   type AuthCheckResult,
   type DecryptedPlatformAccount,
@@ -8,6 +9,8 @@ import {
   type SourceTrackCandidate
 } from '../../../core/src/index.js';
 import {
+  DEFAULT_ANCHOR_WINDOW_SIZE,
+  getBaselineAnchorSet,
   parseBaselineCursor,
   parseQishuiCredentials,
   parseRetryAfterMs,
@@ -20,6 +23,8 @@ export interface QishuiSourceAdapterOptions {
   fetchImpl?: typeof fetch;
   baseUrl?: string;
   pageSize?: number;
+  /** 增量拉取单次最大翻页数，避免异常数据无限翻页 */
+  maxDeltaPages?: number;
   defaultRetryAfterMs?: number;
   now?: () => number;
 }
@@ -69,6 +74,7 @@ interface QishuiCollectionPayload {
 }
 
 const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_MAX_DELTA_PAGES = 10;
 const AUTH_EXPIRED_STATUS_CODES = new Set(['1001', '1002', '1003', '401', '403']);
 const RATE_LIMIT_STATUS_CODES = new Set(['7', '429', '10008']);
 
@@ -146,7 +152,10 @@ function parseTrackItem(raw: QishuiRawTrack): SourceTrackCandidate | null {
   const album = parseAlbumName(raw.album ?? raw.al);
   const isrc = parseIsrc(raw.isrc);
   const durationMs = parseDurationMs(raw);
-  const url = asText(raw.share_url) || asText(raw.url) || `https://music.douyin.com/qishui/share/track?track_id=${id}`;
+  const url =
+    asText(raw.share_url) ||
+    asText(raw.url) ||
+    `https://music.douyin.com/qishui/share/track?track_id=${id}`;
 
   return {
     platform: 'qishui',
@@ -163,9 +172,11 @@ function parseTrackItem(raw: QishuiRawTrack): SourceTrackCandidate | null {
 /**
  * Seam 4：汽水音乐严格只读 SourceAdapter 实现。
  * - 不实现任何写入/收藏接口；
- * - 首次无游标时执行 baseline-only 模式，仅记录最新喜爱曲目锚点而不涌入历史曲目；
+ * - 首次无游标时执行 baseline-only 模式，仅记录滚动锚点窗口而不涌入历史曲目；
+ * - 增量拉取支持跨页翻页直至命中锚点或末尾（若触及单轮上限准确返回 hasMore: true）；
+ * - 畸形/空体/缺失列表字段响应抛出脱敏 UPSTREAM_ERROR，绝不建立空基线；
  * - HTTP 429 或平台限流码抛出结构化 RateLimitedError；
- * - 凭据过期或缺失抛出脱敏 AuthExpiredError（绝不泄露 sessionid / Cookie）。
+ * - 凭据过期或缺失抛出脱敏 AuthExpiredError（绝不泄露上游原文或 sessionid/Cookie）。
  */
 export class QishuiSourceAdapter implements SourceAdapter {
   readonly id = 'qishui' as const;
@@ -173,6 +184,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
   private readonly pageSize: number;
+  private readonly maxDeltaPages: number;
   private readonly defaultRetryAfterMs: number;
   private readonly now: () => number;
 
@@ -180,6 +192,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.baseUrl = (options.baseUrl ?? DEFAULT_QISHUI_BASE_URL).replace(/\/+$/, '');
     this.pageSize = Math.min(Math.max(1, options.pageSize ?? DEFAULT_PAGE_SIZE), 100);
+    this.maxDeltaPages = Math.max(1, options.maxDeltaPages ?? DEFAULT_MAX_DELTA_PAGES);
     this.defaultRetryAfterMs = options.defaultRetryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
     this.now = options.now ?? (() => Date.now());
   }
@@ -240,39 +253,97 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const platformUserId = credentials.platformUserId ?? (await this.fetchMe(credentials)).userId;
 
     const baseline = parseBaselineCursor(cursor);
-    const page = await this.fetchLikesPage(credentials, platformUserId, '', this.pageSize);
-    const topTrackId = page.items[0]?.platformTrackId ?? null;
 
-    // 首次无游标：仅建立基线（baseline-only），不涌入历史老歌
+    // 首次无游标：仅建立滚动锚点基线（baseline-only），不涌入历史老歌
     if (!baseline) {
+      const firstPage = await this.fetchLikesPage(credentials, platformUserId, '', this.pageSize);
+      const anchorIds = firstPage.items
+        .slice(0, DEFAULT_ANCHOR_WINDOW_SIZE)
+        .map((item) => item.platformTrackId);
+      const topTrackId = anchorIds[0] ?? null;
       return {
         items: [],
-        nextCursor: serializeBaselineCursor(topTrackId, page.serverCursor, this.now()),
+        nextCursor: serializeBaselineCursor(topTrackId, firstPage.serverCursor, this.now(), anchorIds),
         hasMore: false
       };
     }
 
-    // 已有基线锚点：按最新倒序截取锚点之前的新增曲目
+    const anchorSet = getBaselineAnchorSet(baseline);
     const newItems: SourceTrackCandidate[] = [];
-    for (const item of page.items) {
-      if (baseline.anchorTrackId && item.platformTrackId === baseline.anchorTrackId) {
+    const seenIds = new Set<string>();
+    const topAnchorIds: string[] = [];
+
+    let serverCursor = '';
+    let hitAnchor = false;
+    let reachedEnd = false;
+    let lastServerCursor: string | null = null;
+    const visitedCursors = new Set<string>();
+
+    for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
+      const page = await this.fetchLikesPage(credentials, platformUserId, serverCursor, this.pageSize);
+      lastServerCursor = page.serverCursor;
+
+      for (const item of page.items) {
+        if (topAnchorIds.length < DEFAULT_ANCHOR_WINDOW_SIZE) {
+          topAnchorIds.push(item.platformTrackId);
+        }
+        if (anchorSet.has(item.platformTrackId)) {
+          hitAnchor = true;
+          break;
+        }
+        if (!seenIds.has(item.platformTrackId)) {
+          seenIds.add(item.platformTrackId);
+          newItems.push(item);
+        }
+      }
+
+      if (hitAnchor) {
+        reachedEnd = true;
         break;
       }
-      newItems.push(item);
+
+      // 空页或游标未前进直接视为到达末尾，避免死循环
+      if (
+        !page.hasMore ||
+        !page.serverCursor ||
+        page.serverCursor === serverCursor ||
+        visitedCursors.has(page.serverCursor)
+      ) {
+        reachedEnd = true;
+        break;
+      }
+
+      if (page.items.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+
+      visitedCursors.add(page.serverCursor);
+      serverCursor = page.serverCursor;
     }
 
-    // 无新增曲目时保持原游标或仅在首次空库出现首曲时更新
+    // 无新增曲目时保持原游标不变，避免不必要的写入
     if (newItems.length === 0) {
       return {
         items: [],
         nextCursor: cursor,
-        hasMore: false
+        hasMore: !reachedEnd
       };
     }
 
+    // 若触及单轮最大页数仍未命中旧锚点，准确标记 hasMore: true 且保留原游标避免丢失未扫描区间
+    if (!reachedEnd) {
+      return {
+        items: newItems,
+        nextCursor: cursor,
+        hasMore: true
+      };
+    }
+
+    const newTopId = topAnchorIds[0] ?? null;
     return {
       items: newItems,
-      nextCursor: serializeBaselineCursor(topTrackId, page.serverCursor, this.now()),
+      nextCursor: serializeBaselineCursor(newTopId, lastServerCursor, this.now(), topAnchorIds),
       hasMore: false
     };
   }
@@ -309,27 +380,40 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     if (explicitCursor !== undefined && explicitCursor !== null) {
       const batch = await this.fetchLikesPage(credentials, platformUserId, explicitCursor, boundedSize);
+      const stalled =
+        batch.items.length === 0 ||
+        batch.serverCursor === null ||
+        batch.serverCursor === explicitCursor;
       return {
         items: batch.items,
-        nextCursor: batch.serverCursor,
-        hasMore: batch.hasMore,
+        nextCursor: stalled ? null : batch.serverCursor,
+        hasMore: stalled ? false : batch.hasMore,
         total: batch.total
       };
     }
 
     const safePage = Math.max(1, Math.floor(page));
     let currentCursor = '';
+    const visitedCursors = new Set<string>();
+
     for (let currentPage = 1; currentPage <= safePage; currentPage += 1) {
       const batch = await this.fetchLikesPage(credentials, platformUserId, currentCursor, boundedSize);
+      const stalled =
+        batch.items.length === 0 ||
+        !batch.serverCursor ||
+        batch.serverCursor === currentCursor ||
+        visitedCursors.has(batch.serverCursor);
+
       if (currentPage === safePage) {
         return {
           items: batch.items,
-          nextCursor: batch.serverCursor,
-          hasMore: batch.hasMore,
+          nextCursor: stalled ? null : batch.serverCursor,
+          hasMore: stalled ? false : batch.hasMore,
           total: batch.total
         };
       }
-      if (!batch.hasMore || !batch.serverCursor) {
+
+      if (!batch.hasMore || stalled || !batch.serverCursor) {
         return {
           items: [],
           nextCursor: null,
@@ -337,6 +421,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
           total: batch.total
         };
       }
+      visitedCursors.add(batch.serverCursor);
       currentCursor = batch.serverCursor;
     }
 
@@ -374,7 +459,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     });
 
     this.assertHttpStatus(response);
-    const payload = (await response.json()) as QishuiMePayload;
+    const payload = await this.readJsonObject<QishuiMePayload>(response, '汽水账号响应格式异常');
     this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
 
     const info = payload.my_info;
@@ -415,13 +500,18 @@ export class QishuiSourceAdapter implements SourceAdapter {
     });
 
     this.assertHttpStatus(response);
-    const payload = (await response.json()) as QishuiCollectionPayload;
+    const payload = await this.readJsonObject<QishuiCollectionPayload>(
+      response,
+      '汽水喜爱列表响应格式异常'
+    );
     this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
 
-    const rawItems = Array.isArray(payload.mixed_collections)
-      ? (payload.mixed_collections as QishuiMixedCollectionItem[])
-      : [];
+    // 畸形响应校验：必须显式包含 mixed_collections 数组（空列表应为 []），否则绝不建空基线
+    if (!Array.isArray(payload.mixed_collections)) {
+      throw new DomainError('UPSTREAM_ERROR', '汽水喜爱列表响应缺少有效条目列表');
+    }
 
+    const rawItems = payload.mixed_collections as QishuiMixedCollectionItem[];
     const items: SourceTrackCandidate[] = [];
     for (const entry of rawItems) {
       if (entry && typeof entry === 'object' && entry.playable && typeof entry.playable === 'object') {
@@ -434,7 +524,8 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const rawNext = asText(payload.next_cursor ?? payload.cursor);
     const nextCursor = rawNext.length > 0 ? rawNext : null;
-    const hasMore = payload.has_more === true && nextCursor !== null;
+    const hasMore =
+      payload.has_more === true && nextCursor !== null && nextCursor !== serverCursor;
     const rawTotal = payload.total_num ?? payload.total;
     const total =
       typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
@@ -447,6 +538,19 @@ export class QishuiSourceAdapter implements SourceAdapter {
       hasMore,
       total
     };
+  }
+
+  private async readJsonObject<T>(response: Response, safeMessage: string): Promise<T> {
+    let raw: unknown;
+    try {
+      raw = await response.json();
+    } catch {
+      throw new DomainError('UPSTREAM_ERROR', safeMessage);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DomainError('UPSTREAM_ERROR', safeMessage);
+    }
+    return raw as T;
   }
 
   private assertHttpStatus(response: Response): void {
@@ -463,7 +567,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     }
 
     if (!response.ok) {
-      throw new Error(`汽水只读请求失败（HTTP ${String(response.status)}）`);
+      throw new DomainError('UPSTREAM_ERROR', `汽水只读请求失败（HTTP ${String(response.status)}）`);
     }
   }
 
@@ -485,6 +589,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     if (AUTH_EXPIRED_STATUS_CODES.has(normalized)) {
       throw new AuthExpiredError('qishui', '汽水授权已过期，请重新扫码连接');
     }
-    throw new Error(`汽水接口返回异常状态码（status_code=${normalized}）`);
+    // 绝不透传上游原始 status_code 字符串（可能包含 token 或敏感信息）
+    throw new DomainError('UPSTREAM_ERROR', '汽水接口返回异常状态');
   }
 }

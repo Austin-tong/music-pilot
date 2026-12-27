@@ -239,4 +239,138 @@ describe('SyncScheduler', () => {
     await scheduler.stop();
     vaultStore.close();
   });
+
+  it('回归 #5：旧 tick 遇 AuthExpiredError 时若账户已并发重连，不覆盖新凭据也不暂停调度', async () => {
+    const { vaultStore, syncPipeline } = setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const sourceAdapter: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'QS', expiresAt: null })),
+      fetchLikesSince: vi.fn(async () => {
+        await gate;
+        throw new AuthExpiredError('qishui', 'old session expired');
+      }),
+      fetchAllLikesPaged: vi.fn(() =>
+        Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+      )
+    };
+
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: sourceAdapter },
+      targetPlatform: 'apple_music'
+    });
+
+    const tickPromise = scheduler.tickSource('qishui');
+
+    // 并发重连写入新凭据与新时间戳
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ sessionId: 'fresh-new-session' }),
+      cursor: 'fresh-cursor',
+      now: Date.now() + 100
+    });
+
+    release();
+    const res = await tickPromise;
+    expect(res.status).toBe('completed');
+    const latest = vaultStore.getAccount('local-user', 'qishui');
+    expect(latest?.status).toBe('connected');
+    expect(latest?.credentials).toContain('fresh-new-session');
+    expect(latest?.cursor).toBe('fresh-cursor');
+    expect(scheduler.getState('qishui')?.paused).toBe(false);
+
+    await scheduler.stop();
+    vaultStore.close();
+  });
+
+  it('回归 #6：未连接启动延迟连上或退避后，仍持续安排定时器不永久停摆', async () => {
+    const { vaultStore, syncPipeline } = setup();
+    // 先置为未连接
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'disconnected',
+      plaintextCredentials: JSON.stringify({ sessionId: 'none' })
+    });
+
+    const sourceAdapter: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'QS', expiresAt: null })),
+      fetchLikesSince: vi.fn(() =>
+        Promise.resolve({ items: [], nextCursor: 'c-late', hasMore: false })
+      ),
+      fetchAllLikesPaged: vi.fn(() =>
+        Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+      )
+    };
+
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: sourceAdapter },
+      targetPlatform: 'apple_music',
+      intervalMs: 60_000
+    });
+
+    scheduler.start();
+    const skipped = await scheduler.tickSource('qishui');
+    expect(skipped.status).toBe('skipped_not_connected');
+    // 仍处于 running，定时器必须继续存在而非永久停摆
+    expect(scheduler.isRunning()).toBe(true);
+    expect(scheduler.getActiveTimerCount()).toBe(1);
+
+    await scheduler.stop();
+    expect(scheduler.getActiveTimerCount()).toBe(0);
+    vaultStore.close();
+  });
+
+  it('回归 #7：存储 getAccount 抛错时 0 次 unhandledRejection 且继续安排下次重试', async () => {
+    const { vaultStore, syncPipeline } = setup();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const spy = vi.spyOn(vaultStore, 'getAccount').mockImplementation(() => {
+      throw new Error('simulated sqlite busy');
+    });
+
+    const sourceAdapter: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'QS', expiresAt: null })),
+      fetchLikesSince: vi.fn(() => Promise.resolve({ items: [], nextCursor: null, hasMore: false })),
+      fetchAllLikesPaged: vi.fn(() => Promise.resolve({ items: [], nextCursor: null, hasMore: false }))
+    };
+
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: sourceAdapter },
+      targetPlatform: 'apple_music',
+      intervalMs: 60_000
+    });
+
+    try {
+      scheduler.start();
+      const res = await scheduler.tickSource('qishui');
+      expect(res.status).toBe('failed');
+      expect(scheduler.getActiveTimerCount()).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      process.off('unhandledRejection', onUnhandled);
+      await scheduler.stop();
+      vaultStore.close();
+    }
+  });
 });
