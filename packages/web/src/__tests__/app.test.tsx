@@ -548,6 +548,42 @@ describe('Music Pilot v2 Web Console (L2)', () => {
     expect(pageOffsets).toContain(20);
   });
 
+  it('回归：总数从 40 缩减至 0 且位于第 2 页时自动回退到 offset=0', async () => {
+    const requestedOffsets: number[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const parsed = new URL(url, 'http://127.0.0.1:8730');
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        const status = parsed.searchParams.get('status') ?? '';
+        requestedOffsets.push(offset);
+
+        if (status === 'pending') {
+          return Promise.resolve(jsonResponse({ items: [], total: 0, limit: 20, offset }));
+        }
+        return Promise.resolve(
+          jsonResponse({ items: [SAMPLE_TRACK_SYNCED], total: 40, limit: 20, offset })
+        );
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('告白气球');
+    await user.click(screen.getByTestId('vault-next-page'));
+    await waitFor(() => {
+      expect(screen.getByText(/第 2 \/ 2 页/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByTestId('vault-filter-pending'));
+    await waitFor(() => {
+      expect(screen.getByText(/第 1 \/ 1 页 · 共 0 条/)).toBeInTheDocument();
+    });
+    expect(requestedOffsets.at(-1)).toBe(0);
+  });
+
   it('回归 #5/#12：动态页并发重试防重复提交且浏览器后退自动关闭详情抽屉', async () => {
     let retryCallsForTrackA = 0;
     const retryADeferred: { resolve?: (value: Response) => void } = {};

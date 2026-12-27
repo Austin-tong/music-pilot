@@ -62,9 +62,10 @@ export function VaultPage({ refreshToken, onSelectTrack }: VaultPageProps) {
       if (seq !== requestSeqRef.current || controller.signal.aborted) {
         return;
       }
-      // 筛选或数据变化导致当前页码越界时自动回退到合法末页
-      if (result.total > 0 && offset >= result.total) {
-        const lastValidOffset = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+      // 筛选或数据变化导致当前页码越界（含结果归零）时自动回退到合法页码
+      if (offset > 0 && (result.total === 0 || offset >= result.total)) {
+        const lastValidOffset =
+          result.total === 0 ? 0 : Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE;
         setOffset(lastValidOffset);
         return;
       }
