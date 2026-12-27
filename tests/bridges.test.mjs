@@ -326,3 +326,52 @@ test('SIGINT while the second bridge is still starting cleans up both children',
   assert.equal(existsSync(netease.pidFile), false)
   assert.equal(existsSync(qq.pidFile), false)
 })
+
+test('stop still terminates a managed bridge recorded under a different TZ', { timeout: 15000 }, async () => {
+  const fx = await fixture('cross-tz')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager({ ...fx, env: { ...fx.env, TZ: 'UTC' } }, 'start').done
+  assert.equal(started.code, 0, started.output)
+  const neteasePid = await probe(netease)
+  const qqPid = await probe(qq)
+  assert.ok(neteasePid && qqPid)
+  const stopped = await manager({ ...fx, env: { ...fx.env, TZ: 'Asia/Shanghai' } }, 'stop').done
+  assert.equal(stopped.code, 0, stopped.output)
+  assert.match(stopped.output, /netease 托管桥已停止/)
+  assert.match(stopped.output, /qq 托管桥已停止/)
+  assert.doesNotMatch(stopped.output, /未发送信号/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+})
+
+test('doctor reports non-loopback bridge addresses as non-loopback rather than loopback-allowed', { timeout: 15000 }, async () => {
+  const fx = await fixture('doctor-trust')
+  const [netease] = fx.services
+  const env = {
+    ...fx.env,
+    MUSICPILOT_TRUST_BRIDGE: 'enforce',
+    MUSICPILOT_NETEASE_BASE: netease.base,
+    MUSICPILOT_QQ_BASE: 'https://external.invalid',
+  }
+  assert.doesNotThrow(() => withTrustMode('enforce', () => assertBridgeTrusted('qq', 'https://external.invalid')))
+  const proc = launch(process.execPath, [join(repo, 'src/cli.ts'), 'doctor', '--json'], env, fx.dir)
+  const result = await proc.done
+  assert.equal(result.code, 0, result.output)
+  const jsonStart = result.output.indexOf('{')
+  assert.ok(jsonStart >= 0, `doctor --json produced no JSON: ${result.output}`)
+  const parsed = JSON.parse(result.output.slice(jsonStart))
+  const neteaseRow = parsed.platforms.find(item => item.platform === 'netease')
+  const qqRow = parsed.platforms.find(item => item.platform === 'qq')
+  assert.ok(neteaseRow && qqRow)
+  assert.equal(neteaseRow.local, true)
+  assert.equal(qqRow.local, false)
+  assert.doesNotMatch(qqRow.trust, /本机回环放行/)
+  assert.match(qqRow.trust, /非回环/)
+  if (!supportsBridgeOwnerCheck()) {
+    assert.match(neteaseRow.trust, /本机回环放行.*enforce/)
+  }
+})

@@ -278,6 +278,15 @@ export function supportsBridgeOwnerCheck(): boolean {
   return process.platform === 'linux'
 }
 
+export function isLoopbackBase(base: string): boolean {
+  try {
+    const { hostname } = new URL(base)
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 const nonLinuxTrustNoted = new Set<string>()
 
 /** 发任何带凭证的请求之前调用：把不可信的本地桥挡在凭证之外。 */
@@ -290,7 +299,7 @@ export function assertBridgeTrusted(platform: Platform, base: string): void {
   } catch {
     throw new Failure(`桥地址不合法：${base}`)
   }
-  if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost' && url.hostname !== '[::1]') return
+  if (!isLoopbackBase(base)) return
   if (!supportsBridgeOwnerCheck()) {
     const key = `${platform}:${base}`
     if (!nonLinuxTrustNoted.has(key)) {

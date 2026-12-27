@@ -176,7 +176,7 @@ function psProcessInfo(pid) {
   try {
     const out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'uid=,stat=,lstart=,args='], {
       encoding: 'utf8',
-      env: { ...process.env, LC_ALL: 'C' },
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
     if (!out) return undefined
