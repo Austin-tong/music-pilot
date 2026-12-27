@@ -16,3 +16,4 @@ export {
 export * from './llm/index.js';
 export * from './resolver/index.js';
 export * from './pipeline/index.js';
+export * from './scheduler/index.js';

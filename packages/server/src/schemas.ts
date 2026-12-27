@@ -76,3 +76,17 @@ export const syncRunRequestSchema = z.object({
   allowAgentFallback: z.boolean().optional(),
   maxAgentTurns: z.number().int().min(1).max(10).optional()
 });
+
+export const qrSessionIdParamsSchema = z.object({
+  sessionId: nonEmptyText
+});
+
+export const qishuiImportHistorySchema = z.object({
+  page: z.number().int().min(1).max(500).default(1),
+  pageSize: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().trim().min(1).nullable().optional(),
+  targetPlatform: platformIdSchema.optional(),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});

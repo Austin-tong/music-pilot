@@ -1,0 +1,238 @@
+import { z } from 'zod';
+
+/**
+ * 汽水音乐持久化凭据结构（加密存储于 platform_accounts.encrypted_credentials）。
+ * 严禁将 sessionid / cookie 原文写入日志、错误消息或 HTTP 响应。
+ */
+export const qishuiDeviceIdentitySchema = z.object({
+  deviceId: z.string().trim().min(1),
+  installId: z.string().trim().min(1),
+  aid: z.string().trim().min(1).default('386088')
+});
+
+export type QishuiDeviceIdentity = z.infer<typeof qishuiDeviceIdentitySchema>;
+
+export const qishuiCredentialsSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  cookie: z.string().trim().min(1),
+  platformUserId: z.string().trim().min(1).optional(),
+  nickname: z.string().trim().optional(),
+  device: qishuiDeviceIdentitySchema,
+  expiresAt: z.number().int().positive().nullable().optional()
+});
+
+export type QishuiCredentials = z.infer<typeof qishuiCredentialsSchema>;
+
+export const qishuiBaselineCursorSchema = z.object({
+  mode: z.literal('baseline'),
+  /** 基线建立时最新一条喜爱曲目的 ID，后续增量拉取遇到它即停止 */
+  anchorTrackId: z.string().nullable(),
+  /** 可选的服务端分页游标 */
+  serverCursor: z.string().nullable().default(null),
+  establishedAt: z.number().int().nonnegative()
+});
+
+export type QishuiBaselineCursor = z.infer<typeof qishuiBaselineCursorSchema>;
+
+/**
+ * 生成安全的设备身份标识（仅包含随机数字串，不含任何敏感信息）。
+ */
+export function generateDeviceIdentity(
+  randomDigits: (len: number) => string = defaultRandomDigits
+): QishuiDeviceIdentity {
+  return {
+    deviceId: randomDigits(19),
+    installId: randomDigits(19),
+    aid: '386088'
+  };
+}
+
+function defaultRandomDigits(length: number): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let result = '';
+  for (let i = 0; i < length; i += 1) {
+    const byte = bytes[i] ?? 0;
+    const digit = i === 0 ? (byte % 9) + 1 : byte % 10;
+    result += String(digit);
+  }
+  return result;
+}
+
+/**
+ * 从 Cookie 头中提取 sessionid（不区分常见键名大小写）。
+ */
+export function extractSessionIdFromCookie(cookieHeader: string): string | null {
+  const parts = cookieHeader.split(';');
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+    const name = part.slice(0, eqIndex).trim();
+    const value = part.slice(eqIndex + 1).trim();
+    if (
+      (name === 'sessionid' || name === 'sessionid_ss' || name === 'sid_tt') &&
+      value.length > 0
+    ) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * 将持久化 JSON 字符串解析为强类型汽水凭据。
+ * 失败时仅返回脱敏错误提示，不泄露原文。
+ */
+export function parseQishuiCredentials(raw: string): QishuiCredentials | null {
+  try {
+    const parsedJson: unknown = JSON.parse(raw);
+    const result = qishuiCredentialsSchema.safeParse(parsedJson);
+    if (result.success) {
+      return result.data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 序列化汽水凭据，供 VaultStore 加密落盘。
+ */
+export function serializeQishuiCredentials(credentials: QishuiCredentials): string {
+  return JSON.stringify(qishuiCredentialsSchema.parse(credentials));
+}
+
+/**
+ * 解析游标：支持基线 JSON 游标、或兼容旧纯字符串游标（视为锚点 ID）。
+ */
+export function parseBaselineCursor(cursor: string | null): QishuiBaselineCursor | null {
+  if (!cursor || cursor.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsedJson: unknown = JSON.parse(cursor);
+    const result = qishuiBaselineCursorSchema.safeParse(parsedJson);
+    if (result.success) {
+      return result.data;
+    }
+    return null;
+  } catch {
+    return {
+      mode: 'baseline',
+      anchorTrackId: cursor.trim(),
+      serverCursor: null,
+      establishedAt: 0
+    };
+  }
+}
+
+export function serializeBaselineCursor(
+  anchorTrackId: string | null,
+  serverCursor: string | null = null,
+  now: number = Date.now()
+): string {
+  const payload: QishuiBaselineCursor = {
+    mode: 'baseline',
+    anchorTrackId,
+    serverCursor,
+    establishedAt: now
+  };
+  return JSON.stringify(payload);
+}
+
+/**
+ * 汽水上游常见 Set-Cookie 罐子解析：
+ * 只保留对目标域名有效的 Cookie 键值，支持 3xx/404 响应头捕获 sessionid。
+ */
+export function applySetCookieHeaders(
+  jar: Map<string, string>,
+  setCookies: string[],
+  hopUrl: URL,
+  baseHost: string
+): void {
+  const isSameHost = hopUrl.hostname === baseHost;
+  for (const header of setCookies) {
+    const segments = header.split(';').map((s) => s.trim());
+    const pair = segments[0];
+    if (!pair) {
+      continue;
+    }
+    const eqIndex = pair.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+    const name = pair.slice(0, eqIndex).trim();
+    const value = pair.slice(eqIndex + 1).trim();
+    if (!name) {
+      continue;
+    }
+
+    let domainAttr: string | null = null;
+    for (let i = 1; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (!seg) {
+        continue;
+      }
+      const lower = seg.toLowerCase();
+      if (lower.startsWith('domain=')) {
+        domainAttr = lower.slice('domain='.length).trim().replace(/^\./, '');
+      }
+    }
+
+    const allowed = isSameHost
+      ? domainAttr === null ||
+        domainAttr === baseHost ||
+        domainAttr === 'qishui.com'
+      : domainAttr === 'qishui.com' && hopUrl.hostname.endsWith('.qishui.com');
+
+    if (!allowed) {
+      continue;
+    }
+
+    if (value.length === 0) {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
+  }
+}
+
+export function formatCookieJar(jar: Map<string, string>): string {
+  const parts: string[] = [];
+  for (const [k, v] of jar.entries()) {
+    parts.push(`${k}=${v}`);
+  }
+  return parts.join('; ');
+}
+
+export function parseRetryAfterMs(headerValue: string | null, defaultMs: number): number {
+  if (!headerValue) {
+    return defaultMs;
+  }
+  const trimmed = headerValue.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.max(1_000, Math.round(seconds * 1_000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(1_000, dateMs - Date.now());
+  }
+  return defaultMs;
+}
+
+/**
+ * 兼容 Node fetch Headers.getSetCookie() 与简单 mock headers 对象。
+ */
+export function readSetCookieHeaders(headers: Headers): string[] {
+  const maybeGetSetCookie = headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof maybeGetSetCookie.getSetCookie === 'function') {
+    return maybeGetSetCookie.getSetCookie();
+  }
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
