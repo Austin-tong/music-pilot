@@ -8,7 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { after, test } from 'node:test'
 import { bridgeConfig } from '../scripts/bridges.mjs'
-import { bridgeOwner } from '../src/platforms/platforms.ts'
+import { assertBridgeTrusted, bridgeOwner, supportsBridgeOwnerCheck } from '../src/platforms/platforms.ts'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const root = mkdtempSync(join(tmpdir(), 'musicpilot-bridges-test-'))
@@ -45,8 +45,8 @@ async function fixture(name) {
     MUSICPILOT_BRIDGES_DIR: join(dir, 'bridges'), MUSICPILOT_STATE: join(dir, 'state'),
     MUSICPILOT_NETEASE_PORT: String(ports[0]), MUSICPILOT_QQ_PORT: String(ports[1]),
     MUSICPILOT_BRIDGE_TIMEOUT_MS: '3500', npm_config_offline: 'true', NODE_OPTIONS: '',
-    MUSICPILOT_NETEASE_BASE: 'http://external.invalid/netease', MUSICPILOT_QQ_BASE: 'http://external.invalid/qq',
-    MUSICPILOT_TRUST_BRIDGE: 'warn' }
+    MUSICPILOT_NETEASE_BASE: 'http://external.invalid/netease', MUSICPILOT_QQ_BASE: 'http://external.invalid/qq' }
+  delete env.MUSICPILOT_TRUST_BRIDGE
   mkdirSync(dir, { recursive: true })
   cpSync(join(repo, 'scripts'), join(dir, 'scripts'), { recursive: true })
   cpSync(join(repo, 'patches'), join(dir, 'patches'), { recursive: true })
@@ -114,6 +114,15 @@ async function consoleReady(proc) {
   return until(() => proc.output.match(/console-env (\[[^\n]+\])/)?.[1], `console did not start: ${proc.output}`)
 }
 
+function withTrustMode(mode, fn) {
+  const prev = process.env.MUSICPILOT_TRUST_BRIDGE
+  process.env.MUSICPILOT_TRUST_BRIDGE = mode
+  try { return fn() } finally {
+    if (prev === undefined) delete process.env.MUSICPILOT_TRUST_BRIDGE
+    else process.env.MUSICPILOT_TRUST_BRIDGE = prev
+  }
+}
+
 after(async () => {
   for (const child of active) child.kill('SIGTERM')
   // Let normal SIGTERM cleanup finish before independent stop attempts.
@@ -144,6 +153,20 @@ test('npm start -- --no-bridges builds if necessary without managing bridges', {
   const [netease, qq] = fx.services
   assert.deepEqual(JSON.parse(result.output.match(/console-env (\[[^\n]+\])/)[1]), [netease.base, qq.base, 'enforce'])
   assert.equal(existsSync(fx.managed), false)
+})
+
+test('npm start preserves explicit MUSICPILOT_TRUST_BRIDGE override and assertBridgeTrusted allows loopback bridges', { timeout: 12000 }, async () => {
+  const fx = await fixture('trust-override')
+  const [netease, qq] = fx.services
+  const result = await launch('npm', ['start', '--', '--no-bridges'],
+    { ...fx.env, MUSICPILOT_TRUST_BRIDGE: 'off', TEST_CONSOLE_ONCE: '1' }, fx.dir).done
+  assert.equal(result.code, 0, result.output)
+  assert.deepEqual(JSON.parse(result.output.match(/console-env (\[[^\n]+\])/)[1]), [netease.base, qq.base, 'off'])
+  assert.throws(() => withTrustMode('enforce', () => assertBridgeTrusted('netease', 'not-a-url')), /桥地址不合法/)
+  if (!supportsBridgeOwnerCheck()) {
+    assert.doesNotThrow(() => withTrustMode('enforce', () => assertBridgeTrusted('netease', netease.base)))
+    assert.doesNotThrow(() => withTrustMode('warn', () => assertBridgeTrusted('qq', qq.base)))
+  }
 })
 
 test('SIGTERM to the npm run serve PID reaches the console without bridge management', { timeout: 12000 }, async () => {
@@ -179,7 +202,10 @@ test('reuse external bridge, start installed QQ, and stop only this run’s brid
   assert.deepEqual(JSON.parse(await consoleReady(proc)), [netease.base, qq.base, 'enforce'])
   const qqPid = await probe(qq)
   assert.equal(JSON.parse(readFileSync(qq.pidFile, 'utf8')).pid, qqPid)
-  assert.ok(bridgeOwner('qq', qq.port)?.startsWith(`${qqPid}-`), 'managed QQ must pass the credential trust check')
+  if (supportsBridgeOwnerCheck()) {
+    assert.ok(bridgeOwner('qq', qq.port)?.startsWith(`${qqPid}-`), 'managed QQ must pass the credential trust check')
+  }
+  assert.doesNotThrow(() => withTrustMode('enforce', () => assertBridgeTrusted('qq', qq.base)))
   assert.equal(existsSync(netease.pidFile), false)
   const again = await manager(fx, 'ensure').done
   assert.equal(again.code, 0, again.output)
@@ -202,7 +228,10 @@ test('standalone start persists; stop rejects a stale PID for an identical exter
   assert.equal(started.code, 0, started.output)
   const pid = await probe(netease)
   assert.ok(pid)
-  assert.ok(bridgeOwner('netease', netease.port)?.startsWith(`${pid}-`))
+  if (supportsBridgeOwnerCheck()) {
+    assert.ok(bridgeOwner('netease', netease.port)?.startsWith(`${pid}-`))
+  }
+  assert.doesNotThrow(() => withTrustMode('enforce', () => assertBridgeTrusted('netease', netease.base)))
   assert.match((await manager(fx, 'status').done).output, /qq .*托管运行中/)
   const old = JSON.parse(readFileSync(netease.pidFile, 'utf8'))
   assert.equal((await manager(fx, 'stop').done).code, 0)
@@ -210,14 +239,22 @@ test('standalone start persists; stop rejects a stale PID for an identical exter
   assert.equal(await probe(qq), undefined)
   const external = launch(process.execPath, [netease.entry], { ...fx.env, PORT: String(netease.port), HOST: '127.0.0.1' }, netease.cwd)
   assert.equal(await until(() => probe(netease), 'external bridge unavailable'), external.child.pid)
-  const stat = readFileSync(`/proc/${external.child.pid}/stat`, 'utf8')
-  // Even a record pointing at the live PID, boot, starttime, cwd and command
-  // of an unrelated process must not authorize a signal without our nonce.
-  put(netease.pidFile, JSON.stringify({ ...old, pid: external.child.pid, started: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] }))
-  const stopped = await manager(fx, 'stop').done
+  // Stale record whose PID was reused by an unrelated external process with a different start timestamp.
+  put(netease.pidFile, JSON.stringify({ ...old, pid: external.child.pid, started: 'stale-start-timestamp' }))
+  let stopped = await manager(fx, 'stop').done
   assert.equal(stopped.code, 0, stopped.output)
   assert.match(stopped.output, /未发送信号/)
   assert.equal(await probe(netease), external.child.pid)
+  if (supportsBridgeOwnerCheck()) {
+    const stat = readFileSync(`/proc/${external.child.pid}/stat`, 'utf8')
+    // On Linux, even a record matching the live PID, boot, starttime, cwd and command
+    // of an unrelated process must not authorize a signal without our nonce.
+    put(netease.pidFile, JSON.stringify({ ...old, pid: external.child.pid, started: stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] }))
+    stopped = await manager(fx, 'stop').done
+    assert.equal(stopped.code, 0, stopped.output)
+    assert.match(stopped.output, /未发送信号/)
+    assert.equal(await probe(netease), external.child.pid)
+  }
   external.child.kill('SIGTERM')
   await external.done
 })
@@ -235,9 +272,10 @@ test('a PID file copied to another port cannot stop the original managed bridge'
   let port
   do { port = await freePort() } while (port === netease.port || port === qq.port)
   const env = { ...fx.env, MUSICPILOT_NETEASE_PORT: String(port), MUSICPILOT_QQ_PORT: String(netease.port) }
-  const [other] = bridgeConfig(env).services
+  const [other, otherQq] = bridgeConfig(env).services
   assert.equal(other.cwd, netease.cwd)
-  for (const copied of [record, { ...record, port }]) {
+  const cases = supportsBridgeOwnerCheck() ? [record, { ...record, port }] : [record]
+  for (const copied of cases) {
     put(other.pidFile, JSON.stringify(copied))
     const stopped = await manager({ ...fx, env }, 'stop').done
     assert.equal(stopped.code, 0, stopped.output)
@@ -245,6 +283,12 @@ test('a PID file copied to another port cannot stop the original managed bridge'
     assert.equal(await probe(netease), record.pid)
     assert.equal(existsSync(netease.pidFile), true)
   }
+  put(otherQq.pidFile, JSON.stringify({ ...record, port: otherQq.port }))
+  const crossServiceStop = await manager({ ...fx, env }, 'stop').done
+  assert.equal(crossServiceStop.code, 0, crossServiceStop.output)
+  assert.match(crossServiceStop.output, /qq PID 记录已失效；未发送信号/)
+  assert.equal(await probe(netease), record.pid)
+  assert.equal(existsSync(netease.pidFile), true)
   assert.equal((await manager(fx, 'stop').done).code, 0)
   assert.equal(await probe(netease), undefined)
 })
@@ -279,6 +323,112 @@ test('SIGINT while the second bridge is still starting cleans up both children',
   assert.equal(result.code, 130, result.output)
   assert.doesNotMatch(result.output, /console-env/)
   assert.equal(await probe(netease), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+})
+
+test('stop still terminates a managed bridge recorded under a different TZ', { timeout: 15000 }, async () => {
+  const fx = await fixture('cross-tz')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager({ ...fx, env: { ...fx.env, TZ: 'UTC' } }, 'start').done
+  assert.equal(started.code, 0, started.output)
+  const neteasePid = await probe(netease)
+  const qqPid = await probe(qq)
+  assert.ok(neteasePid && qqPid)
+  const stopped = await manager({ ...fx, env: { ...fx.env, TZ: 'Asia/Shanghai' } }, 'stop').done
+  assert.equal(stopped.code, 0, stopped.output)
+  assert.match(stopped.output, /netease 托管桥已停止/)
+  assert.match(stopped.output, /qq 托管桥已停止/)
+  assert.doesNotMatch(stopped.output, /未发送信号/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+})
+
+test('doctor reports non-loopback bridge addresses as non-loopback rather than loopback-allowed', { timeout: 15000 }, async () => {
+  const fx = await fixture('doctor-trust')
+  const [netease] = fx.services
+  const env = {
+    ...fx.env,
+    MUSICPILOT_TRUST_BRIDGE: 'enforce',
+    MUSICPILOT_NETEASE_BASE: netease.base,
+    MUSICPILOT_QQ_BASE: 'https://external.invalid',
+  }
+  assert.doesNotThrow(() => withTrustMode('enforce', () => assertBridgeTrusted('qq', 'https://external.invalid')))
+  const proc = launch(process.execPath, [join(repo, 'src/cli.ts'), 'doctor', '--json'], env, fx.dir)
+  const result = await proc.done
+  assert.equal(result.code, 0, result.output)
+  const jsonStart = result.output.indexOf('{')
+  assert.ok(jsonStart >= 0, `doctor --json produced no JSON: ${result.output}`)
+  const parsed = JSON.parse(result.output.slice(jsonStart))
+  const neteaseRow = parsed.platforms.find(item => item.platform === 'netease')
+  const qqRow = parsed.platforms.find(item => item.platform === 'qq')
+  assert.ok(neteaseRow && qqRow)
+  assert.equal(neteaseRow.local, true)
+  assert.equal(qqRow.local, false)
+  assert.doesNotMatch(qqRow.trust, /本机回环放行/)
+  assert.match(qqRow.trust, /非回环/)
+  if (!supportsBridgeOwnerCheck()) {
+    assert.match(neteaseRow.trust, /本机回环放行.*enforce/)
+  }
+})
+
+test('stop using a different Node executable path still stops managed bridges', { timeout: 15000 }, async () => {
+  const fx = await fixture('different-node')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager(fx, 'start').done
+  assert.equal(started.code, 0, started.output)
+  assert.ok(await probe(netease))
+  assert.ok(await probe(qq))
+  const neteaseRecord = JSON.parse(readFileSync(netease.pidFile, 'utf8'))
+  assert.equal(neteaseRecord.execPath, process.execPath)
+  const altNode = join(fx.dir, 'alt-node')
+  cpSync(process.execPath, altNode)
+  const stopped = await launch(altNode, ['scripts/bridges.mjs', 'stop'], fx.env, fx.dir).done
+  assert.equal(stopped.code, 0, stopped.output)
+  assert.match(stopped.output, /netease 托管桥已停止/)
+  assert.match(stopped.output, /qq 托管桥已停止/)
+  assert.doesNotMatch(stopped.output, /未发送信号/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+  const status = await manager(fx, 'status').done
+  assert.equal(status.code, 0, status.output)
+  assert.match(status.output, /netease .*已安装，未运行/)
+  assert.match(status.output, /qq .*已安装，未运行/)
+})
+
+test('stop fails without deleting PID files when ps is unavailable, then succeeds after recovery', { timeout: 15000, skip: supportsBridgeOwnerCheck() }, async () => {
+  const fx = await fixture('missing-ps')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager(fx, 'start').done
+  assert.equal(started.code, 0, started.output)
+  const neteasePid = await probe(netease)
+  const qqPid = await probe(qq)
+  assert.ok(neteasePid && qqPid)
+  const emptyPathDir = join(fx.dir, 'empty-bin')
+  mkdirSync(emptyPathDir, { recursive: true })
+  const failedStop = await manager({ ...fx, env: { ...fx.env, PATH: emptyPathDir } }, 'stop').done
+  assert.notEqual(failedStop.code, 0, failedStop.output)
+  assert.match(failedStop.output, /ps/)
+  assert.equal(existsSync(netease.pidFile), true)
+  assert.equal(existsSync(qq.pidFile), true)
+  assert.equal(await probe(netease), neteasePid)
+  assert.equal(await probe(qq), qqPid)
+  const recoveredStop = await manager(fx, 'stop').done
+  assert.equal(recoveredStop.code, 0, recoveredStop.output)
+  assert.match(recoveredStop.output, /netease 托管桥已停止/)
+  assert.match(recoveredStop.output, /qq 托管桥已停止/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
   assert.equal(existsSync(netease.pidFile), false)
   assert.equal(existsSync(qq.pidFile), false)
 })

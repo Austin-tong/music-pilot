@@ -5,13 +5,13 @@ Music Pilot 把汽水音乐、网易云音乐和 QQ 音乐之间的「我喜欢�
 ## 使用前
 
 - 安装 **Node.js ≥ 22.18** 和 npm（CI 用 Node 24）。TypeScript 只用于构建和开发；编译后的程序没有 npm 运行时依赖。
-- 网易云、QQ 各自需要兼容桥：[api-enhanced](https://github.com/neteasecloudmusicapienhanced/api-enhanced) 与 [simple-music](https://github.com/yyyangshenghao/simple-music)。本仓库不包含桥代码。Linux 上可用下方的一键启动（进程归属和凭证保护用 `/proc`）；首次安装还需要 Git 和访问 npm、GitHub。
+- 网易云、QQ 各自需要兼容桥：[api-enhanced](https://github.com/neteasecloudmusicapienhanced/api-enhanced) 与 [simple-music](https://github.com/yyyangshenghao/simple-music)。本仓库不包含桥代码。macOS 与 Linux 上均可用下方的一键启动（Linux 用 `/proc` 做进程归属和凭证保护，macOS 等无 `/proc` 平台用 `ps` 校验托管进程身份并放行本机回环桥）；首次安装还需要 Git 和访问 npm、GitHub。
 - 汽水默认直连；没有签名服务时仍可读、预览并作为同步源。写入汽水的系统「我喜欢」默认要求 `QISHUI_SIGNER_URL` 指向可用签名服务，本项目不提供此服务。汽水二次验证（`error_code=2046`）未实现。
 - 各平台由你本人扫码授权，无须手工填入 Cookie 或 Token。第三方接口、登录风控与桥的兼容性可能变化；离线测试通过不代表真实平台一定可用。仅使用你信任的本地桥。
 
 ## 三种使用方式
 
-### 1. 一键启动本地网页控制台（Linux）
+### 1. 一键启动本地网页控制台（macOS / Linux）
 
 在仓库根目录执行：
 
@@ -25,8 +25,8 @@ npm install && npm run build && npm run setup:bridges && npm start
 
 - `npm run bridges:start`：独立启动桥，保留运行，供后续命令行、`watch` 或控制台复用。
 - `npm run bridges:status` / `npm run bridges:stop`：检查状态 / 只停止本目录、所配端口的托管进程。启动失败时查看 `managed-v1/run/<平台>-<端口>/bridge.log`。
-- `npm run serve`：只跑已编译的控制台，不探测、安装或启停桥。用它时可自行配置 `MUSICPILOT_*_BASE`。`npm start -- --no-bridges` 只跳过桥管理，仍会在缺产物时构建，并按下表注入回环地址和 `enforce`。CLI、`watch` 和 `doctor` 也不启停桥；若 QQ 桥监听 `3300`，单独运行这些命令时请设置 `MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`。
-- `npm start` 固定用 `MUSICPILOT_TRUST_BRIDGE=enforce`；探活成功只说明端口回应，不代表可信。发送凭证前仍须通过桥归属校验。
+- `npm run serve`：只跑已编译的控制台，不探测、安装或启停桥。用它时可自行配置 `MUSICPILOT_*_BASE`。`npm start -- --no-bridges` 只跳过桥管理，仍会在缺产物时构建，并按下表注入回环地址与默认 `MUSICPILOT_TRUST_BRIDGE=enforce`（可通过环境变量覆盖）。CLI、`watch` 和 `doctor` 也不启停桥；若 QQ 桥监听 `3300`，单独运行这些命令时请设置 `MUSICPILOT_QQ_BASE=http://127.0.0.1:3300`。
+- `npm start` 默认注入 `MUSICPILOT_TRUST_BRIDGE=enforce`（若已设置环境变量则保留原值）；Linux 上发送凭证前须通过 `/proc` 桥归属校验，macOS 等无 `/proc` 平台对本机回环桥默认放行。
 
 ### 2. 命令行单次同步
 
@@ -83,7 +83,7 @@ formal/               TLA+ 模型与 TLC 配置
 | `MUSICPILOT_BRIDGES_DIR` | `$XDG_DATA_HOME/music-pilot-bridges`，回退 `~/.local/share/music-pilot-bridges` |
 | `MUSICPILOT_NETEASE_PORT`、`MUSICPILOT_QQ_PORT` | 托管桥的回环端口，默认 `3000` / `3300`；启动、停止和状态查询须使用相同端口 |
 | `MUSICPILOT_BRIDGE_TIMEOUT_MS` | 每个托管桥就绪等待时间，默认 `60000` 毫秒 |
-| `MUSICPILOT_TRUST_BRIDGE` | `warn`；也可用 `enforce`（无法确认归属即拒绝发送凭证）或 `off` |
+| `MUSICPILOT_TRUST_BRIDGE` | `warn`；也可用 `enforce`（Linux 上无法通过 `/proc` 确认归属即拒绝发送凭证；macOS 等无 `/proc` 平台放行本机回环桥并输出一次提示）或 `off` |
 | `MUSICPILOT_SODA_BASE`、`MUSICPILOT_SODA_SEARCH_BASE` | 各为 `https://api.qishui.com`；分别指定汽水常规和搜索接口 |
 | `MUSICPILOT_SODA_UA`、`MUSICPILOT_SODA_SEARCH_UA` | 内置 UA，见 [`src/platforms/platforms.ts`](src/platforms/platforms.ts) |
 | `MUSICPILOT_SODA_DURATION_UNIT` | `auto`，也可明确用 `ms` 或 `s` |

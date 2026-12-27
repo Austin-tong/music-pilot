@@ -274,6 +274,21 @@ export function trustMode(): TrustMode {
   return value === '1' || value === 'enforce' ? 'enforce' : value === '0' || value === 'off' ? 'off' : 'warn'
 }
 
+export function supportsBridgeOwnerCheck(): boolean {
+  return process.platform === 'linux'
+}
+
+export function isLoopbackBase(base: string): boolean {
+  try {
+    const { hostname } = new URL(base)
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
+const nonLinuxTrustNoted = new Set<string>()
+
 /** 发任何带凭证的请求之前调用：把不可信的本地桥挡在凭证之外。 */
 export function assertBridgeTrusted(platform: Platform, base: string): void {
   const mode = trustMode()
@@ -284,7 +299,15 @@ export function assertBridgeTrusted(platform: Platform, base: string): void {
   } catch {
     throw new Failure(`桥地址不合法：${base}`)
   }
-  if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') return
+  if (!isLoopbackBase(base)) return
+  if (!supportsBridgeOwnerCheck()) {
+    const key = `${platform}:${base}`
+    if (!nonLinuxTrustNoted.has(key)) {
+      nonLinuxTrustNoted.add(key)
+      process.stderr.write(`[提示] 当前平台不支持 /proc 进程归属校验，已放行本机回环 ${platform} 桥（${base}）；如不希望提示可设置 MUSICPILOT_TRUST_BRIDGE=off\n`)
+    }
+    return
+  }
   const port = Number(url.port || '80')
   const owner = bridgeOwner(platform, port)
   if (owner) return

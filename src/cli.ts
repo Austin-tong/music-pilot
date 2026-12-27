@@ -7,7 +7,7 @@ import { DIRECTIONS, Failure, isPlatform, platformLabel, type Platform } from '.
 import { encode, toSvg, type Qr } from './platforms/qrcode.ts'
 import { QR_POLL_INTERVAL_MS, loadSession, pollQr, saveSession, startQr, type QrHandle } from './platforms/login.ts'
 import { adapterFor } from './platforms/adapters.ts'
-import { NETEASE_BASE, QQ_BASE, SODA_API, SODA_SEARCH_API, assertBridgeTrusted, sodaClient } from './platforms/platforms.ts'
+import { NETEASE_BASE, QQ_BASE, SODA_API, SODA_SEARCH_API, assertBridgeTrusted, isLoopbackBase, sodaClient, supportsBridgeOwnerCheck, trustMode } from './platforms/platforms.ts'
 import {
   clearSodaSelection,
   confirmSodaPlaylist,
@@ -467,13 +467,22 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   const rows: Array<Record<string, unknown>> = []
   for (const item of bases) {
     const session = loadSession(item.platform)
-    const local = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(item.base)
+    const local = isLoopbackBase(item.base)
     let trust = '不适用（直连）'
     if (item.needsBridge) {
-      const mode = (process.env.MUSICPILOT_TRUST_BRIDGE ?? 'warn').toLowerCase()
+      const mode = trustMode()
       try {
         assertBridgeTrusted(item.platform, item.base)
-        trust = mode === 'off' ? '已关闭（模式 off）' : mode === 'enforce' ? '通过（模式 enforce）' : '未拒绝（模式 warn，告警见 stderr）'
+        trust =
+          mode === 'off'
+            ? '已关闭（模式 off）'
+            : !local
+              ? `不适用（非回环地址，未做进程归属校验，模式 ${mode}）`
+              : !supportsBridgeOwnerCheck()
+                ? `本机回环放行（当前平台无 /proc 校验，模式 ${mode}）`
+                : mode === 'enforce'
+                  ? '通过（模式 enforce）'
+                  : '未拒绝（模式 warn，告警见 stderr）'
       } catch (error) {
         trust = `拒绝：${error instanceof Error ? error.message : String(error)}`
       }
