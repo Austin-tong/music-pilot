@@ -1,14 +1,21 @@
 {
   "compilerOptions": {
-    "strict": true,
-    "rootDir": "src",
-    "outDir": "dist",
-    "noEmitOnError": true,
     "target": "ES2023",
     "module": "NodeNext",
-    "rewriteRelativeImportExtensions": true,
-    "erasableSyntaxOnly": true,
-    "types": ["node"]
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "outDir": "./dist",
+    "rootDir": ".",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": true,
+    "sourceMap": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["packages/core/src/**/*.ts"],
+  "exclude": ["node_modules", "dist", "packages/core/src/__tests__/**/*.ts"]
 }
