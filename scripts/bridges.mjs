@@ -172,18 +172,34 @@ function processStat(pid) {
   return { state: fields[0], started: fields[19] }
 }
 
-function psProcessInfo(pid) {
+function processMissing(pid) {
   try {
-    const out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'uid=,stat=,lstart=,args='], {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error?.code === 'ESRCH'
+  }
+}
+
+function psProcessInfo(pid) {
+  let out
+  try {
+    out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'uid=,stat=,lstart=,args='], {
       encoding: 'utf8',
       env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
-    if (!out) return undefined
-    const match = out.match(/^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/)
-    if (!match) return undefined
-    return { uid: Number(match[1]), state: match[2], started: match[3].replace(/\s+/g, ' '), args: match[4].trim() }
-  } catch { return undefined }
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
+      throw new Error(`无法执行 ps 校验进程 ${pid}：${error.message}`, { cause: error })
+    }
+    if (processMissing(pid)) return undefined
+    throw new Error(`无法通过 ps 查询进程 ${pid}：${error?.message ?? String(error)}`, { cause: error })
+  }
+  if (!out) return undefined
+  const match = out.match(/^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/)
+  if (!match) throw new Error(`无法解析 ps 输出（PID ${pid}）：${out}`)
+  return { uid: Number(match[1]), state: match[2], started: match[3].replace(/\s+/g, ' '), args: match[4].trim() }
 }
 
 function processStartMeta(pid) {
@@ -197,15 +213,19 @@ function owned(service, record) {
   if (!record || record.port !== service.port ||
       (record.service !== undefined && record.service !== service.name) ||
       !Number.isSafeInteger(record.pid) || record.pid <= 1 || !/^[a-f0-9-]{36}$/.test(record.nonce)) return false
+  const execPath = typeof record.execPath === 'string' && record.execPath ? record.execPath : process.execPath
   if (isLinux) {
     const root = `/proc/${record.pid}`
     try {
       const stat = processStat(record.pid)
       const env = readFileSync(`${root}/environ`, 'utf8').split('\0')
+      const expectedRealExec = typeof record.realExecPath === 'string' && record.realExecPath
+        ? record.realExecPath
+        : realpathSync(execPath)
       return stat.state !== 'Z' && stat.started === record.started && record.boot === bootId() &&
-        statSync(root).uid === process.getuid?.() && readlinkSync(`${root}/exe`) === realpathSync(process.execPath) &&
+        statSync(root).uid === process.getuid?.() && readlinkSync(`${root}/exe`) === expectedRealExec &&
         readlinkSync(`${root}/cwd`) === realpathSync(service.cwd) &&
-        readFileSync(`${root}/cmdline`, 'utf8') === `${process.execPath}\0${service.entry}\0` &&
+        readFileSync(`${root}/cmdline`, 'utf8') === `${execPath}\0${service.entry}\0` &&
         env.includes(`${nonceKey}=${record.nonce}`) && env.includes(`PORT=${service.port}`) && env.includes(`HOST=${host}`)
     } catch { return false }
   }
@@ -213,8 +233,12 @@ function owned(service, record) {
   if (!info || info.state.includes('Z')) return false
   if (typeof process.getuid === 'function' && info.uid !== process.getuid()) return false
   if (typeof record.started !== 'string' || !record.started || info.started !== record.started) return false
-  const expected = [`${process.execPath} ${service.entry}`]
-  try { expected.push(`${realpathSync(process.execPath)} ${service.entry}`) } catch { /* ignore */ }
+  const expected = [`${execPath} ${service.entry}`]
+  if (typeof record.realExecPath === 'string' && record.realExecPath) {
+    expected.push(`${record.realExecPath} ${service.entry}`)
+  } else {
+    try { expected.push(`${realpathSync(execPath)} ${service.entry}`) } catch { /* ignore */ }
+  }
   return expected.includes(info.args)
 }
 
@@ -290,7 +314,17 @@ async function ensureService(service, signal) {
       launched = true
       const meta = processStartMeta(child.pid)
       if (!meta) throw new Error('桥进程启动后立即退出')
-      record = { pid: child.pid, port: service.port, service: service.name, nonce, ...meta }
+      let realExecPath
+      try { realExecPath = realpathSync(process.execPath) } catch { /* ignore */ }
+      record = {
+        pid: child.pid,
+        port: service.port,
+        service: service.name,
+        nonce,
+        execPath: process.execPath,
+        ...(realExecPath ? { realExecPath } : {}),
+        ...meta,
+      }
       writeRecord(service, record)
       const deadline = Date.now() + service.timeout
       do {

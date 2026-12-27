@@ -375,3 +375,60 @@ test('doctor reports non-loopback bridge addresses as non-loopback rather than l
     assert.match(neteaseRow.trust, /本机回环放行.*enforce/)
   }
 })
+
+test('stop using a different Node executable path still stops managed bridges', { timeout: 15000 }, async () => {
+  const fx = await fixture('different-node')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager(fx, 'start').done
+  assert.equal(started.code, 0, started.output)
+  assert.ok(await probe(netease))
+  assert.ok(await probe(qq))
+  const neteaseRecord = JSON.parse(readFileSync(netease.pidFile, 'utf8'))
+  assert.equal(neteaseRecord.execPath, process.execPath)
+  const altNode = join(fx.dir, 'alt-node')
+  cpSync(process.execPath, altNode)
+  const stopped = await launch(altNode, ['scripts/bridges.mjs', 'stop'], fx.env, fx.dir).done
+  assert.equal(stopped.code, 0, stopped.output)
+  assert.match(stopped.output, /netease 托管桥已停止/)
+  assert.match(stopped.output, /qq 托管桥已停止/)
+  assert.doesNotMatch(stopped.output, /未发送信号/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+  const status = await manager(fx, 'status').done
+  assert.equal(status.code, 0, status.output)
+  assert.match(status.output, /netease .*已安装，未运行/)
+  assert.match(status.output, /qq .*已安装，未运行/)
+})
+
+test('stop fails without deleting PID files when ps is unavailable, then succeeds after recovery', { timeout: 15000, skip: supportsBridgeOwnerCheck() }, async () => {
+  const fx = await fixture('missing-ps')
+  const [netease, qq] = fx.services
+  fakeInstall(netease)
+  fakeInstall(qq)
+  const started = await manager(fx, 'start').done
+  assert.equal(started.code, 0, started.output)
+  const neteasePid = await probe(netease)
+  const qqPid = await probe(qq)
+  assert.ok(neteasePid && qqPid)
+  const emptyPathDir = join(fx.dir, 'empty-bin')
+  mkdirSync(emptyPathDir, { recursive: true })
+  const failedStop = await manager({ ...fx, env: { ...fx.env, PATH: emptyPathDir } }, 'stop').done
+  assert.notEqual(failedStop.code, 0, failedStop.output)
+  assert.match(failedStop.output, /ps/)
+  assert.equal(existsSync(netease.pidFile), true)
+  assert.equal(existsSync(qq.pidFile), true)
+  assert.equal(await probe(netease), neteasePid)
+  assert.equal(await probe(qq), qqPid)
+  const recoveredStop = await manager(fx, 'stop').done
+  assert.equal(recoveredStop.code, 0, recoveredStop.output)
+  assert.match(recoveredStop.output, /netease 托管桥已停止/)
+  assert.match(recoveredStop.output, /qq 托管桥已停止/)
+  assert.equal(await probe(netease), undefined)
+  assert.equal(await probe(qq), undefined)
+  assert.equal(existsSync(netease.pidFile), false)
+  assert.equal(existsSync(qq.pidFile), false)
+})
