@@ -460,4 +460,150 @@ describe('SpotifyTargetAdapter 行为与安全边界', () => {
       expect((error as DomainError).code).toBe('UPSTREAM_TIMEOUT');
     }
   });
+
+  it('回归(P2): addToLibrary 返回 200 但响应体挂起时受超时约束抛 UPSTREAM_TIMEOUT', async () => {
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      (_input: string | URL | Request, init?: RequestInit) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([123]));
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+            });
+          }
+        });
+        return Promise.resolve(
+          new Response(body, {
+            status: 200,
+            headers: { 'Content-Length': '100' }
+          })
+        );
+      }
+    );
+
+    const adapter = new SpotifyTargetAdapter({ fetchImpl, timeoutMs: 40 });
+    try {
+      await adapter.addToLibrary(makeAccount(), 'stalled-track');
+      expect.unreachable('should throw UPSTREAM_TIMEOUT');
+    } catch (error) {
+      expect(error).toBeInstanceOf(DomainError);
+      expect((error as DomainError).code).toBe('UPSTREAM_TIMEOUT');
+    }
+  });
+
+  it('回归(P1): 错峰 60ms 返回的并发 401 复用已轮换凭据，/api/token 仅调用 1 次', async () => {
+    let tokenCalls = 0;
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url === 'https://accounts.spotify.test/api/token') {
+          tokenCalls += 1;
+          const body = new URLSearchParams(
+            typeof init?.body === 'string' ? init.body : ''
+          );
+          if (body.get('refresh_token') !== REFRESH_TOKEN) {
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: NEW_ACCESS_TOKEN,
+              refresh_token: NEW_REFRESH_TOKEN,
+              expires_in: 3600
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url === 'https://api.spotify.test/v1/me/tracks') {
+          const auth = new Headers(init?.headers).get('authorization');
+          const reqBody = JSON.parse(
+            typeof init?.body === 'string' ? init.body : '{}'
+          ) as { ids?: string[] };
+          if (auth === `Bearer ${ACCESS_TOKEN}`) {
+            if (reqBody.ids?.[0] === 'staggered-b') {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+            }
+            return new Response(null, { status: 401 });
+          }
+          if (auth === `Bearer ${NEW_ACCESS_TOKEN}`) {
+            return new Response(null, { status: 200 });
+          }
+          return new Response(null, { status: 401 });
+        }
+        return new Response(null, { status: 404 });
+      }
+    );
+
+    const adapter = new SpotifyTargetAdapter({ fetchImpl });
+    const sharedSnapshot = makeAccount();
+    const [resA, resB] = await Promise.all([
+      adapter.addToLibrary(sharedSnapshot, 'staggered-a'),
+      adapter.addToLibrary(sharedSnapshot, 'staggered-b')
+    ]);
+
+    expect(resA.added).toBe(true);
+    expect(resB.added).toBe(true);
+    expect(tokenCalls).toBe(1);
+  });
+
+  it('回归(P1): onCredentialsRefreshed 返回 false 时不得将旧刷新结果写入内存缓存', async () => {
+    let tokenCalls = 0;
+    const seenAuthHeaders: string[] = [];
+
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      (input: string | URL | Request, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url === 'https://accounts.spotify.test/api/token') {
+          tokenCalls += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: 'STALE-REFRESHED-TOKEN',
+                refresh_token: 'STALE-REFRESHED-R',
+                expires_in: 3600
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url === 'https://api.spotify.test/v1/me') {
+          const auth = new Headers(init?.headers).get('authorization') ?? '';
+          seenAuthHeaders.push(auth);
+          if (auth === 'Bearer before' || auth === 'Bearer STALE-REFRESHED-TOKEN') {
+            return Promise.resolve(new Response(null, { status: 401 }));
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: 'u1', display_name: 'Reconnected' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            })
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+    );
+
+    const adapter = new SpotifyTargetAdapter({
+      fetchImpl,
+      onCredentialsRefreshed: () => false
+    });
+
+    const beforeAccount = makeAccount({
+      accessToken: 'before',
+      refreshToken: 'orig'
+    });
+    const staleResult = await adapter.checkAuth(beforeAccount);
+    expect(staleResult.valid).toBe(false);
+    expect(tokenCalls).toBe(1);
+
+    // 同一 refreshToken 搭配新 accessToken 'after'，绝不得命中旧缓存
+    const afterAccount = makeAccount({
+      accessToken: 'after',
+      refreshToken: 'orig'
+    });
+    const freshResult = await adapter.checkAuth(afterAccount);
+    expect(freshResult.valid).toBe(true);
+    expect(seenAuthHeaders[seenAuthHeaders.length - 1]).toBe('Bearer after');
+  });
 });

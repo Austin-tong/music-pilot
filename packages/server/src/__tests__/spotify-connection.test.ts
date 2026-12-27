@@ -225,7 +225,7 @@ describe('Spotify OAuth2 连接路由与 L3 离线回环活测 + Perf', () => {
           latest.updatedAt !== account.updatedAt ||
           latest.credentials !== account.credentials
         ) {
-          return;
+          return false;
         }
         const now = Date.now();
         vault.saveAccount({
@@ -238,6 +238,7 @@ describe('Spotify OAuth2 连接路由与 L3 离线回环活测 + Perf', () => {
           lastVerifiedAt: now,
           now
         });
+        return true;
       }
     });
 
@@ -614,6 +615,177 @@ describe('Spotify OAuth2 连接路由与 L3 离线回环活测 + Perf', () => {
         setTimeout(resolve, 2_000);
       });
       rmSync(cliTempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('回归(P1): 同 refreshToken 并发重连后旧 verify 刷新不得污染新凭据或缓存', async () => {
+    const initialRes = await fetch(`${serverBaseUrl}/v1/connections/spotify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: CLIENT_ID,
+        accessToken: INITIAL_ACCESS_TOKEN,
+        refreshToken: INITIAL_REFRESH_TOKEN,
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: mockApiBaseUrl,
+        accountsBaseUrl: mockAccountsBaseUrl
+      })
+    });
+    expect(initialRes.status).toBe(200);
+
+    let releaseVerify!: () => void;
+    mockMeDelayGate = {
+      promise: new Promise<void>((resolve) => {
+        releaseVerify = resolve;
+      }),
+      resolve: () => releaseVerify()
+    };
+
+    const staleVerifyPromise = fetch(`${serverBaseUrl}/v1/connections/spotify/verify`, {
+      method: 'POST'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // 使用同一 refreshToken + 新 accessToken 重连
+    const reconnectRes = await fetch(`${serverBaseUrl}/v1/connections/spotify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: CLIENT_ID,
+        accessToken: NEW_ACCESS_TOKEN,
+        refreshToken: INITIAL_REFRESH_TOKEN,
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: mockApiBaseUrl,
+        accountsBaseUrl: mockAccountsBaseUrl
+      })
+    });
+    expect(reconnectRes.status).toBe(200);
+
+    // 放行旧 verify，并让旧 accessToken 返回 401 以触发旧刷新
+    mockMeDelayGate = null;
+    validAccessTokens.delete(INITIAL_ACCESS_TOKEN);
+    releaseVerify();
+
+    const staleVerifyRes = await staleVerifyPromise;
+    expect(staleVerifyRes.status).toBe(200);
+    const staleVerifyJson = (await staleVerifyRes.json()) as {
+      stale?: boolean;
+      valid: boolean;
+      connection: { status: string };
+    };
+    expect(staleVerifyJson.stale).toBe(true);
+    expect(staleVerifyJson.valid).toBe(true);
+    expect(staleVerifyJson.connection.status).toBe('connected');
+
+    // Vault 中仍保留 [NEW_ACCESS_TOKEN, INITIAL_REFRESH_TOKEN]
+    const current = vault.getAccount('local-user', 'spotify');
+    const parsed = JSON.parse(current!.credentials) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    expect([parsed.accessToken, parsed.refreshToken]).toEqual([
+      NEW_ACCESS_TOKEN,
+      INITIAL_REFRESH_TOKEN
+    ]);
+
+    // 后续 verify 必须继续使用 NEW_ACCESS_TOKEN 验证成功（而非命中旧缓存的 REFRESHED_ACCESS_TOKEN）
+    validAccessTokens.delete(REFRESHED_ACCESS_TOKEN);
+    const nextVerify = await fetch(`${serverBaseUrl}/v1/connections/spotify/verify`, {
+      method: 'POST'
+    });
+    expect(nextVerify.status).toBe(200);
+    const nextVerifyJson = (await nextVerify.json()) as { valid: boolean };
+    expect(nextVerifyJson.valid).toBe(true);
+  });
+
+  it('回归(P1): 首次直连名义未过期但 401 自动刷新成功后持久化轮换新凭据', async () => {
+    validAccessTokens.delete(INITIAL_ACCESS_TOKEN);
+
+    const connectRes = await fetch(`${serverBaseUrl}/v1/connections/spotify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: CLIENT_ID,
+        accessToken: INITIAL_ACCESS_TOKEN,
+        refreshToken: INITIAL_REFRESH_TOKEN,
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: mockApiBaseUrl,
+        accountsBaseUrl: mockAccountsBaseUrl
+      })
+    });
+    expect(connectRes.status).toBe(200);
+    expect(tokenRefreshCount).toBe(1);
+
+    const saved = vault.getAccount('local-user', 'spotify');
+    const parsed = JSON.parse(saved!.credentials) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    expect([parsed.accessToken, parsed.refreshToken]).toEqual([
+      REFRESHED_ACCESS_TOKEN,
+      REFRESHED_REFRESH_TOKEN
+    ]);
+  });
+
+  it('回归(P1): verify 自身刷新后二次 /v1/me 仍返回 401 时必须判为 invalid/expired', async () => {
+    // 专门创建一台把 REFRESHED_ACCESS_TOKEN 也判 401 的本地 mock API
+    const rejectRefreshedApi = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/v1/me') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { status: 401, message: 'Unauthorized' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      rejectRefreshedApi.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = rejectRefreshedApi.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('reject api address unavailable');
+    }
+    const rejectApiUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const seededCreds = JSON.stringify({
+        clientId: CLIENT_ID,
+        accessToken: INITIAL_ACCESS_TOKEN,
+        refreshToken: INITIAL_REFRESH_TOKEN,
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: rejectApiUrl,
+        accountsBaseUrl: mockAccountsBaseUrl
+      });
+      vault.saveAccount({
+        userId: 'verify-fail-user',
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: seededCreds,
+        cursor: null,
+        lastVerifiedAt: Date.now()
+      });
+
+      const verifyRes = await fetch(`${serverBaseUrl}/v1/connections/spotify/verify`, {
+        method: 'POST',
+        headers: { 'x-user-id': 'verify-fail-user' }
+      });
+      expect(verifyRes.status).toBe(200);
+      const verifyJson = (await verifyRes.json()) as {
+        valid: boolean;
+        stale?: boolean;
+        connection: { status: string };
+      };
+      expect(verifyJson.stale).toBeUndefined();
+      expect(verifyJson.valid).toBe(false);
+      expect(verifyJson.connection.status).toBe('expired');
+
+      const after = vault.getAccount('verify-fail-user', 'spotify');
+      expect(after?.status).toBe('expired');
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        rejectRefreshedApi.close((err) => (err ? reject(err) : resolve()));
+      });
     }
   });
 });

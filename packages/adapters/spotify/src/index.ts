@@ -34,6 +34,7 @@ export {
 } from './protocol.js';
 export {
   SpotifyTargetAdapter,
+  type SpotifyAuthCheckWithRefreshResult,
   type SpotifyCredentialsRefreshedCallback,
   type SpotifyTargetAdapterOptions
 } from './spotify-target-adapter.js';

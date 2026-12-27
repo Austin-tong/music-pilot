@@ -28,6 +28,7 @@ import {
 } from '../../adapters/qishui/src/index.js';
 import {
   DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
+  SpotifyTargetAdapter,
   buildSpotifyAuthUrl,
   createSpotifyPkcePair,
   exchangeSpotifyCode,
@@ -772,7 +773,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       updatedAt: now
     };
 
-    const checkResult = await spotifyAdapter.checkAuth(probeAccount);
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
     if (!checkResult.valid) {
       return sendError(
         reply,
@@ -781,18 +786,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         'Spotify 授权验证未通过，请重新发起授权'
       );
     }
-
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
     const verifiedAt = Date.now();
     const saved = deps.vaultStore.saveAccount({
       id: existing?.id,
       userId,
       platform: 'spotify',
       status: 'connected',
-      plaintextCredentials: serializedCredentials,
+      plaintextCredentials: credentialsToSave,
       cursor: existing?.cursor ?? null,
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
 
     return reply.send({
       connection: toPublicConnection(saved),
@@ -840,8 +853,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const now = Date.now();
     const existing = deps.vaultStore.getAccount(userId, 'spotify');
+    // 首次直连探活统一使用 'probe' 作为 id，确保探活期间若触发 401 自动刷新能把轮换后的新凭据交回本路由落盘
     const probeAccount: DecryptedPlatformAccount = {
-      id: existing?.id ?? 'probe',
+      id: 'probe',
       userId,
       platform: 'spotify',
       status: existing?.status ?? 'disconnected',
@@ -852,7 +866,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       updatedAt: now
     };
 
-    const checkResult = await spotifyAdapter.checkAuth(probeAccount);
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
     if (!checkResult.valid) {
       return sendError(
         reply,
@@ -861,18 +879,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         'Spotify 授权验证未通过，请检查凭据是否有效'
       );
     }
-
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
     const verifiedAt = Date.now();
     const saved = deps.vaultStore.saveAccount({
       id: existing?.id,
       userId,
       platform: 'spotify',
       status: 'connected',
-      plaintextCredentials: serializedCredentials,
+      plaintextCredentials: credentialsToSave,
       cursor: existing?.cursor ?? null,
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
 
     return reply.send({
       connection: toPublicConnection(saved),
@@ -881,7 +907,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
-  // 重测已保存的 Spotify 凭据健康状态（乐观版本防迟到 verify 回滚新凭据）
+  // 重测已保存的 Spotify 凭据健康状态（乐观版本防迟到 verify 回滚新凭据，同时区分自身刷新与外部重连）
   app.post('/v1/connections/spotify/verify', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const account = deps.vaultStore.getAccount(userId, 'spotify');
@@ -900,10 +926,20 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     let valid = false;
     let accountLabel: string | null = null;
+    let selfRefreshedCredentials: string | undefined;
     try {
-      const checkResult = await spotifyAdapter.checkAuth(account);
+      const checkResult =
+        spotifyAdapter instanceof SpotifyTargetAdapter
+          ? await spotifyAdapter.checkAuthWithRefresh(account)
+          : await spotifyAdapter.checkAuth(account);
       valid = checkResult.valid;
       accountLabel = checkResult.accountLabel;
+      if (
+        'updatedCredentials' in checkResult &&
+        typeof checkResult.updatedCredentials === 'string'
+      ) {
+        selfRefreshedCredentials = checkResult.updatedCredentials;
+      }
     } catch (error) {
       if (!(error instanceof AuthExpiredError)) {
         throw error;
@@ -922,12 +958,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       });
     }
 
-    // 若检查过程中并发重连或自动刷新已更新了凭据，保留新凭据与最新状态
-    if (
-      latest.id !== snapshotId ||
-      latest.updatedAt !== snapshotUpdatedAt ||
-      latest.credentials !== snapshotCredentials
-    ) {
+    const matchesOriginalSnapshot =
+      latest.id === snapshotId &&
+      latest.updatedAt === snapshotUpdatedAt &&
+      latest.credentials === snapshotCredentials;
+    const matchesSelfRefresh =
+      selfRefreshedCredentials !== undefined &&
+      latest.id === snapshotId &&
+      latest.credentials === selfRefreshedCredentials;
+
+    // 仅当既非原始快照、也非本次 verify 自身触发的刷新结果时，才视为并发重连并放弃写回
+    if (!matchesOriginalSnapshot && !matchesSelfRefresh) {
       return reply.send({
         valid: latest.status === 'connected',
         stale: true,

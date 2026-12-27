@@ -361,17 +361,20 @@ export async function addSpotifyTrackToLibrary(
       body: JSON.stringify({ ids: [trimmedId] })
     },
     resolved,
-    (response) => {
+    async (response) => {
       if (
         response.status === 200 ||
         response.status === 201 ||
         response.status === 204
       ) {
-        return Promise.resolve({
+        if (response.status !== 204) {
+          await response.text();
+        }
+        return {
           added: true,
           alreadyPresent: false,
           catalogTrackId: trimmedId
-        });
+        };
       }
 
       throw mapHttpError(response.status, response.headers.get('retry-after'));

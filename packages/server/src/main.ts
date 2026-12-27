@@ -36,7 +36,7 @@ function start(): void {
         latest.updatedAt !== account.updatedAt ||
         latest.credentials !== account.credentials
       ) {
-        return;
+        return false;
       }
       const now = Date.now();
       vaultStore.saveAccount({
@@ -49,6 +49,7 @@ function start(): void {
         lastVerifiedAt: now,
         now
       });
+      return true;
     }
   });
   const targetAdapters = {
