@@ -76,3 +76,25 @@ export const syncRunRequestSchema = z.object({
   allowAgentFallback: z.boolean().optional(),
   maxAgentTurns: z.number().int().min(1).max(10).optional()
 });
+
+const httpUrlSchema = z
+  .string()
+  .trim()
+  .url('必须是合法的 URL')
+  .refine(
+    (value) => value.startsWith('https://') || value.startsWith('http://'),
+    '仅支持 http 或 https 协议'
+  );
+
+export const appleMusicConnectRequestSchema = z.object({
+  developerToken: nonEmptyText,
+  mediaUserToken: nonEmptyText,
+  storefront: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z]{2}$/, 'storefront 必须是两位字母区域码（如 cn、us、hk、jp）')
+    .default('cn'),
+  origin: httpUrlSchema.optional(),
+  apiBaseUrl: httpUrlSchema.optional()
+});
