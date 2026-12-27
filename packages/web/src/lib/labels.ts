@@ -33,7 +33,7 @@ export const VARIANT_LABELS: Record<VariantKind, string> = {
 };
 
 export const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
-  synced: '已入库',
+  synced: '已同步',
   unavailable: '暂无正版',
   failed: '失败',
   pending: '待同步',
@@ -143,4 +143,16 @@ export function isExpiringSoon(lastVerifiedAt: number | null, status: AccountSta
   // 超过 7 天未验证给出温和提示
   const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
   return Date.now() - lastVerifiedAt > sevenDaysMs;
+}
+
+const PLATFORM_ENUM_REGEX = /\b(apple_music|qishui|netease|qq|spotify)\b/g;
+
+/**
+ * 将后端错误或提示文案中可能裸露的内部平台标识替换为可读中文名称。
+ */
+export function formatUserFacingMessage(message: string): string {
+  return message.replace(PLATFORM_ENUM_REGEX, (matched) => {
+    const id = matched as PlatformId;
+    return PLATFORM_LABELS[id] ?? matched;
+  });
 }

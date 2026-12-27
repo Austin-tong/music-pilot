@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, runSync } from './lib/api';
+import { formatUserFacingMessage } from './lib/labels';
 import { TopBar, type PageRoute } from './components/TopBar';
 import { ToastContainer, type ToastMessage, type ToastTone } from './components/Toast';
 import { TrackDetailDrawer } from './components/TrackDetailDrawer';
@@ -43,8 +44,9 @@ export function App() {
 
   const notify = useCallback(
     (tone: ToastTone, text: string) => {
+      const sanitizedText = formatUserFacingMessage(text);
       const id = toastIdRef.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+      setToasts((prev) => [...prev.slice(-3), { id, tone, text: sanitizedText }]);
       window.setTimeout(() => {
         dismissToast(id);
       }, 4500);
@@ -55,6 +57,7 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setActivePage(readRouteFromLocation());
+      setSelectedTrackId(null);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -62,6 +65,7 @@ export function App() {
 
   const handleNavigate = (page: PageRoute) => {
     setActivePage(page);
+    setSelectedTrackId(null);
     const nextPath = routeToPath(page);
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, '', nextPath);

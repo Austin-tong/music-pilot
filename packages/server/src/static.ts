@@ -21,13 +21,15 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 /**
- * 解析默认控制台构建产物目录（兼容源码运行与 dist 编译后运行）。
+ * 解析默认控制台构建产物目录（兼容仓库根、packages/server 子目录与 dist 编译产物启动）。
  */
 export function resolveDefaultWebDistDir(): string | null {
   const candidates = [
     path.resolve(process.cwd(), 'packages/web/dist'),
+    path.resolve(process.cwd(), '../web/dist'),
     path.resolve(import.meta.dirname, '../../web/dist'),
-    path.resolve(import.meta.dirname, '../../../packages/web/dist')
+    path.resolve(import.meta.dirname, '../../../packages/web/dist'),
+    path.resolve(import.meta.dirname, '../../../../packages/web/dist')
   ];
   for (const candidate of candidates) {
     if (existsSync(path.join(candidate, 'index.html'))) {

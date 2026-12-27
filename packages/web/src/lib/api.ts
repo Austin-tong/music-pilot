@@ -128,11 +128,15 @@ export interface SyncRunResponse {
 }
 
 export interface ActionOutcome {
+  platform?: PlatformId;
+  platformTrackId?: string;
+  canonicalTrackId?: string | null;
+  resolutionStage?: ResolutionStage;
   status?: SyncStatus;
-  canonicalTrackId?: string;
   targetPlatform?: PlatformId;
-  targetCatalogId?: string | null;
+  targetCatalogTrackId?: string | null;
   reason?: string | null;
+  skippedWrite?: boolean;
   message?: string;
 }
 
@@ -193,7 +197,10 @@ export interface FetchTracksParams {
   offset?: number;
 }
 
-export function fetchTracks(params: FetchTracksParams = {}): Promise<PagedResult<TrackSummary>> {
+export function fetchTracks(
+  params: FetchTracksParams = {},
+  signal?: AbortSignal
+): Promise<PagedResult<TrackSummary>> {
   const search = new URLSearchParams();
   if (params.keyword && params.keyword.trim().length > 0) {
     search.set('keyword', params.keyword.trim());
@@ -206,11 +213,15 @@ export function fetchTracks(params: FetchTracksParams = {}): Promise<PagedResult
   }
   search.set('limit', String(params.limit ?? 20));
   search.set('offset', String(params.offset ?? 0));
-  return requestJson<PagedResult<TrackSummary>>(`/v1/vault/tracks?${search.toString()}`);
+  return requestJson<PagedResult<TrackSummary>>(`/v1/vault/tracks?${search.toString()}`, {
+    signal
+  });
 }
 
-export function fetchTrackDetail(trackId: string): Promise<TrackDetail> {
-  return requestJson<TrackDetail>(`/v1/vault/tracks/${encodeURIComponent(trackId)}`);
+export function fetchTrackDetail(trackId: string, signal?: AbortSignal): Promise<TrackDetail> {
+  return requestJson<TrackDetail>(`/v1/vault/tracks/${encodeURIComponent(trackId)}`, {
+    signal
+  });
 }
 
 export interface RebindTrackPayload {

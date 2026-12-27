@@ -339,7 +339,7 @@ describe('Music Pilot v2 Web Console (L2)', () => {
       );
     });
 
-    // 手动换绑调用
+    // 换绑返回 failed 时绝不误报成功、保持表单打开
     await user.click(within(drawer).getByTestId('drawer-rebind-toggle'));
     await user.type(within(drawer).getByTestId('rebind-catalog-id-input'), '999888777');
     await user.click(within(drawer).getByTestId('rebind-submit-button'));
@@ -353,6 +353,279 @@ describe('Music Pilot v2 Web Console (L2)', () => {
         })
       );
     });
+  });
+
+  it('回归 #1/#3：抽屉快速切换 A->B 时丢弃过期响应，并重置目标平台默认值', async () => {
+    const trackADeferred: { resolve?: (value: Response) => void } = {};
+    const trackADetail: TrackDetail = {
+      ...SAMPLE_DETAIL,
+      canonical: { ...SAMPLE_TRACK_SYNCED.canonical, id: 'track-uuid-0001', title: '曲目A-旧' },
+      targetItems: [
+        {
+          ...SAMPLE_TRACK_SYNCED.targetItems[0]!,
+          platform: 'spotify'
+        }
+      ]
+    };
+    const trackBDetail: TrackDetail = {
+      canonical: SAMPLE_TRACK_CLIP.canonical,
+      sourceItems: SAMPLE_TRACK_CLIP.sourceItems,
+      targetItems: [],
+      recentEvents: []
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (url.startsWith('/v1/vault/tracks?')) {
+          return Promise.resolve(
+            jsonResponse({
+              items: [SAMPLE_TRACK_SYNCED, SAMPLE_TRACK_CLIP],
+              total: 2,
+              limit: 20,
+              offset: 0
+            })
+          );
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0001' && method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            trackADeferred.resolve = resolve;
+          });
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0002' && method === 'GET') {
+          return Promise.resolve(jsonResponse(trackBDetail));
+        }
+        if (url.endsWith('/retry') && method === 'POST') {
+          return Promise.resolve(jsonResponse({ status: 'synced' }));
+        }
+        return Promise.resolve(jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404));
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByTestId('vault-row-track-uuid-0001');
+    await user.click(screen.getByTestId('vault-row-track-uuid-0001'));
+    await user.click(screen.getByTestId('vault-row-track-uuid-0002'));
+
+    const drawer = await screen.findByTestId('track-detail-drawer');
+    expect((await within(drawer).findAllByText('晴天（短视频剪辑）')).length).toBeGreaterThan(0);
+
+    // 迟到的旧曲目 A 响应不得覆盖当前 B
+    trackADeferred.resolve?.(jsonResponse(trackADetail));
+    await waitFor(() => {
+      expect(within(drawer).queryByText('曲目A-旧')).not.toBeInTheDocument();
+      expect(within(drawer).getAllByText('晴天（短视频剪辑）').length).toBeGreaterThan(0);
+    });
+
+    // 无目标映射的 B 默认目标平台应为 apple_music
+    await user.click(within(drawer).getByTestId('drawer-rebind-toggle'));
+    expect(within(drawer).getByTestId('rebind-platform-select')).toHaveValue('apple_music');
+  });
+
+  it('回归 #2/#9/#10：换绑失败不误报成功，错误文案不裸露 apple_music，全站统一使用「已同步」', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (url.startsWith('/v1/vault/tracks?')) {
+          return Promise.resolve(
+            jsonResponse({
+              items: [SAMPLE_TRACK_SYNCED],
+              total: 1,
+              limit: 20,
+              offset: 0
+            })
+          );
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0001' && method === 'GET') {
+          return Promise.resolve(jsonResponse(SAMPLE_DETAIL));
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0001/rebind' && method === 'POST') {
+          return Promise.resolve(
+            jsonResponse({
+              status: 'failed',
+              targetCatalogTrackId: null,
+              reason: '目标平台 apple_music 写入失败，请稍后重试'
+            })
+          );
+        }
+        return Promise.resolve(jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404));
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('告白气球')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('已入库');
+    expect(screen.getByTestId('status-badge-synced')).toHaveTextContent('已同步');
+
+    await user.click(screen.getByTestId('vault-row-track-uuid-0001'));
+    const drawer = await screen.findByTestId('track-detail-drawer');
+    await user.click(within(drawer).getByTestId('drawer-rebind-toggle'));
+    await user.type(within(drawer).getByTestId('rebind-catalog-id-input'), '111222333');
+    await user.click(within(drawer).getByTestId('rebind-submit-button'));
+
+    const toast = await screen.findByTestId('toast-container');
+    expect(toast).toHaveTextContent('目标平台 Apple Music 写入失败，请稍后重试');
+    expect(toast.textContent).not.toContain('apple_music');
+    expect(toast.textContent).not.toContain('已将');
+    expect(within(drawer).getByTestId('drawer-rebind-form')).toBeInTheDocument();
+  });
+
+  it('回归 #4/#6/#11：Vault 筛选防竞态、越界页码自动回退且挂载 180ms 后不重置翻页', async () => {
+    const slowOldFilterDeferred: { resolve?: (value: Response) => void } = {};
+    const pageOffsets: number[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const parsed = new URL(url, 'http://127.0.0.1:8730');
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        const status = parsed.searchParams.get('status') ?? '';
+        pageOffsets.push(offset);
+
+        if (status === 'failed') {
+          return new Promise<Response>((resolve) => {
+            slowOldFilterDeferred.resolve = resolve;
+          });
+        }
+        if (status === 'unavailable') {
+          return Promise.resolve(
+            jsonResponse({
+              items: offset === 0 ? [SAMPLE_TRACK_CLIP] : [],
+              total: 1,
+              limit: 20,
+              offset
+            })
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            items: [SAMPLE_TRACK_SYNCED],
+            total: 40,
+            limit: 20,
+            offset
+          })
+        );
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('告白气球');
+    // 等待超过 180ms 后翻到第 2 页，不应被防抖重置回 offset=0
+    await new Promise((r) => setTimeout(r, 220));
+    await user.click(screen.getByTestId('vault-next-page'));
+    await waitFor(() => {
+      expect(screen.getByText(/第 2 \/ 2 页/)).toBeInTheDocument();
+    });
+
+    // 触发慢旧筛选 failed，紧接着切到 unavailable（结果少于第 2 页时自动回退第 1 页）
+    await user.click(screen.getByTestId('vault-filter-failed'));
+    await user.click(screen.getByTestId('vault-filter-unavailable'));
+
+    expect(await screen.findByText('晴天（短视频剪辑）')).toBeInTheDocument();
+    slowOldFilterDeferred.resolve?.(
+      jsonResponse({
+        items: [{ ...SAMPLE_TRACK_SYNCED, canonical: { ...SAMPLE_TRACK_SYNCED.canonical, id: 'old-id', title: '过期筛选结果' } }],
+        total: 1,
+        limit: 20,
+        offset: 0
+      })
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('过期筛选结果')).not.toBeInTheDocument();
+      expect(screen.getByText('晴天（短视频剪辑）')).toBeInTheDocument();
+    });
+    expect(pageOffsets).toContain(20);
+  });
+
+  it('回归 #5/#12：动态页并发重试防重复提交且浏览器后退自动关闭详情抽屉', async () => {
+    let retryCallsForTrackA = 0;
+    const retryADeferred: { resolve?: (value: Response) => void } = {};
+    const activityWithDupTrack: SyncEvent[] = [
+      {
+        ...SAMPLE_ACTIVITY[1]!,
+        id: 'evt-a1',
+        canonicalTrackId: 'track-uuid-0002',
+        status: 'failed'
+      },
+      {
+        ...SAMPLE_ACTIVITY[1]!,
+        id: 'evt-a2',
+        canonicalTrackId: 'track-uuid-0002',
+        status: 'unavailable'
+      },
+      {
+        ...SAMPLE_ACTIVITY[0]!,
+        id: 'evt-b1',
+        canonicalTrackId: 'track-uuid-0001',
+        status: 'failed'
+      }
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (url.startsWith('/v1/vault/tracks?')) {
+          return Promise.resolve(
+            jsonResponse({ items: [SAMPLE_TRACK_SYNCED], total: 1, limit: 20, offset: 0 })
+          );
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0001' && method === 'GET') {
+          return Promise.resolve(jsonResponse(SAMPLE_DETAIL));
+        }
+        if (url.startsWith('/v1/activity?')) {
+          return Promise.resolve(
+            jsonResponse({ items: activityWithDupTrack, total: 3, limit: 20, offset: 0 })
+          );
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0002/retry' && method === 'POST') {
+          retryCallsForTrackA += 1;
+          return new Promise<Response>((resolve) => {
+            retryADeferred.resolve = resolve;
+          });
+        }
+        if (url === '/v1/vault/tracks/track-uuid-0001/retry' && method === 'POST') {
+          return new Promise<Response>(() => {
+            // 保持挂起模拟并发
+          });
+        }
+        return Promise.resolve(jsonResponse({ error: { code: 'NOT_FOUND', message: 'not found' } }, 404));
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 先打开抽屉，再模拟浏览器后退到 /activity，抽屉应自动关闭
+    await user.click(await screen.findByTestId('vault-row-track-uuid-0001'));
+    expect(await screen.findByTestId('track-detail-drawer')).toBeInTheDocument();
+    window.history.pushState(null, '', '/activity');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('track-detail-drawer')).not.toBeInTheDocument();
+    });
+
+    // 动态页并发点击 A -> B，A 的另一条重试按钮也应保持禁用，不能再次发送 POST
+    const btnA1 = await screen.findByTestId('activity-retry-evt-a1');
+    const btnA2 = screen.getByTestId('activity-retry-evt-a2');
+    const btnB1 = screen.getByTestId('activity-retry-evt-b1');
+    await user.click(btnA1);
+    await user.click(btnB1);
+    expect(btnA2).toBeDisabled();
+    expect(retryCallsForTrackA).toBe(1);
+    retryADeferred.resolve?.(jsonResponse({ status: 'synced' }));
   });
 
   it('支持导航至平台连接页，不泄露凭据并优雅提示尚未合入的扫码接口', async () => {

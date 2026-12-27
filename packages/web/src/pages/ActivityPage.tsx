@@ -13,6 +13,7 @@ import {
   formatDurationMs,
   formatModelName,
   formatTokens,
+  formatUserFacingMessage,
   PLATFORM_LABELS,
   resolveDisplayStage
 } from '../lib/labels';
@@ -38,7 +39,7 @@ export function ActivityPage({
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [retryingTrackIds, setRetryingTrackIds] = useState<Set<string>>(() => new Set());
 
   const loadActivity = useCallback(async () => {
     setLoading(true);
@@ -48,7 +49,9 @@ export function ActivityPage({
       setEvents(result.items);
       setTotal(result.total);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '加载同步动态失败');
+      setError(
+        formatUserFacingMessage(err instanceof ApiError ? err.message : '加载同步动态失败')
+      );
     } finally {
       setLoading(false);
     }
@@ -59,12 +62,17 @@ export function ActivityPage({
   }, [loadActivity, refreshToken]);
 
   const handleRetryEvent = async (event: SyncEvent) => {
-    if (!event.canonicalTrackId) {
+    const trackId = event.canonicalTrackId;
+    if (!trackId || retryingTrackIds.has(trackId)) {
       return;
     }
-    setRetryingId(event.id);
+    setRetryingTrackIds((prev) => {
+      const next = new Set(prev);
+      next.add(trackId);
+      return next;
+    });
     try {
-      await retryTrack(event.canonicalTrackId, {
+      await retryTrack(trackId, {
         targetPlatform: event.targetPlatform ?? 'apple_music',
         allowAgentFallback: true
       });
@@ -72,9 +80,16 @@ export function ActivityPage({
       await loadActivity();
       onMutated();
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : '单条重试失败');
+      onNotify(
+        'error',
+        formatUserFacingMessage(err instanceof ApiError ? err.message : '单条重试失败')
+      );
     } finally {
-      setRetryingId(null);
+      setRetryingTrackIds((prev) => {
+        const next = new Set(prev);
+        next.delete(trackId);
+        return next;
+      });
     }
   };
 
@@ -183,7 +198,7 @@ export function ActivityPage({
                           <SyncStatusBadge status={event.status} />
                         </td>
                         <td className="hidden max-w-[260px] px-4 py-3 text-xs leading-5 text-slate-600 md:table-cell">
-                          {event.reason ?? '—'}
+                          {event.reason ? formatUserFacingMessage(event.reason) : '—'}
                         </td>
                         <td className="hidden px-4 py-3 text-[11px] text-slate-500 whitespace-nowrap tabular-nums lg:table-cell">
                           <div className="font-medium text-slate-700">{formatModelName(event)}</div>
@@ -196,12 +211,16 @@ export function ActivityPage({
                           {canRetry ? (
                             <button
                               type="button"
-                              disabled={retryingId === event.id}
+                              disabled={
+                                event.canonicalTrackId !== null &&
+                                retryingTrackIds.has(event.canonicalTrackId)
+                              }
                               onClick={() => void handleRetryEvent(event)}
                               data-testid={`activity-retry-${event.id}`}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                             >
-                              {retryingId === event.id ? (
+                              {event.canonicalTrackId !== null &&
+                              retryingTrackIds.has(event.canonicalTrackId) ? (
                                 <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                               ) : (
                                 <RefreshCw className="h-3 w-3" aria-hidden="true" />

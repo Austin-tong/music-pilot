@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Disc3, Loader2, Search, X } from 'lucide-react';
 import {
   ApiError,
@@ -7,7 +7,7 @@ import {
   type SyncStatus,
   type TrackSummary
 } from '../lib/api';
-import { SYNC_FILTER_LABELS } from '../lib/labels';
+import { formatUserFacingMessage, SYNC_FILTER_LABELS } from '../lib/labels';
 import { PlatformPill, SyncStatusBadge, VariantBadge } from '../components/Badges';
 
 interface VaultPageProps {
@@ -26,36 +26,75 @@ export function VaultPage({ refreshToken, onSelectTrack }: VaultPageProps) {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    // 仅当关键词实际变化时才防抖更新并重置页码，避免首次挂载 180ms 后覆盖用户翻页
+    if (keyword === debouncedKeyword) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       setDebouncedKeyword(keyword);
       setOffset(0);
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [keyword]);
+  }, [keyword, debouncedKeyword]);
 
   const loadTracks = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
     setError(null);
     try {
-      const result = await fetchTracks({
-        keyword: debouncedKeyword || undefined,
-        status: statusFilter === 'all' ? undefined : statusFilter,
-        limit: PAGE_SIZE,
-        offset
-      });
+      const result = await fetchTracks(
+        {
+          keyword: debouncedKeyword || undefined,
+          status: statusFilter === 'all' ? undefined : statusFilter,
+          limit: PAGE_SIZE,
+          offset
+        },
+        controller.signal
+      );
+      if (seq !== requestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      // 筛选或数据变化导致当前页码越界时自动回退到合法末页
+      if (result.total > 0 && offset >= result.total) {
+        const lastValidOffset = Math.floor((result.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+        setOffset(lastValidOffset);
+        return;
+      }
       setItems(result.items);
       setTotal(result.total);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '无法加载统一音乐库，请检查后端服务状态');
+      if (
+        seq !== requestSeqRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setError(
+        formatUserFacingMessage(
+          err instanceof ApiError ? err.message : '无法加载统一音乐库，请检查后端服务状态'
+        )
+      );
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [debouncedKeyword, statusFilter, offset]);
 
   useEffect(() => {
     void loadTracks();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadTracks, refreshToken]);
 
   const handleStatusChange = (next: SyncStatus | 'all') => {

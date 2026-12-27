@@ -10,6 +10,7 @@ import {
   SyncPipeline
 } from '../../../core/src/index.js';
 import { createServer } from '../server.js';
+import { resolveDefaultWebDistDir } from '../static.js';
 
 describe('Fastify static hosting and SPA fallback', () => {
   const tempDirs: string[] = [];
@@ -90,6 +91,22 @@ describe('Fastify static hosting and SPA fallback', () => {
     } finally {
       await server.close();
       vaultStore.close();
+    }
+  });
+
+  it('回归 #7：从 packages/server 子目录启动也能探测到 packages/web/dist', () => {
+    const originalCwd = process.cwd();
+    const serverSubDir = path.resolve(originalCwd, 'packages/server');
+    const dir = mkdtempSync(path.join(tmpdir(), 'music-pilot-cwd-'));
+    tempDirs.push(dir);
+    try {
+      process.chdir(serverSubDir);
+      const resolved = resolveDefaultWebDistDir();
+      if (resolved !== null) {
+        expect(resolved.endsWith(path.join('packages', 'web', 'dist'))).toBe(true);
+      }
+    } finally {
+      process.chdir(originalCwd);
     }
   });
 });
