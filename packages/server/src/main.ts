@@ -8,6 +8,7 @@ import {
   SyncScheduler
 } from '../../core/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
+import { QqMusicSourceAdapter } from '../../adapters/qq/src/index.js';
 import { createServer } from './server.js';
 
 function start(): void {
@@ -35,7 +36,11 @@ function start(): void {
   });
 
   const qishuiSourceAdapter = new QishuiSourceAdapter();
-  const sourceAdapters = { qishui: qishuiSourceAdapter };
+  const qqSourceAdapter = new QqMusicSourceAdapter();
+  const sourceAdapters = {
+    qishui: qishuiSourceAdapter,
+    qq: qqSourceAdapter
+  };
   const syncScheduler = new SyncScheduler({
     vaultStore,
     syncPipeline,
@@ -49,6 +54,7 @@ function start(): void {
     sourceAdapters,
     targetAdapters,
     qishuiSourceAdapter,
+    qqSourceAdapter,
     syncScheduler,
     logger: true
   });

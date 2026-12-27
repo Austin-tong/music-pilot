@@ -26,10 +26,22 @@ import {
   type QrLoginSession
 } from '../../adapters/qishui/src/index.js';
 import {
+  QqMusicSourceAdapter,
+  QqQrLoginClient,
+  buildQqCookieString,
+  extractQqCookieFields,
+  normalizeQqUin,
+  parseQqCredentials,
+  serializeQqCredentials,
+  type QqQrLoginSession
+} from '../../adapters/qq/src/index.js';
+import {
   appleMusicConnectRequestSchema,
   ingestRequestSchema,
   paginationQuerySchema,
   qishuiImportHistorySchema,
+  qqConnectRequestSchema,
+  qqImportHistorySchema,
   qrSessionIdParamsSchema,
   rebindRequestSchema,
   retryRequestSchema,
@@ -45,6 +57,8 @@ export interface ServerDependencies {
   targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
   qishuiQrClient?: QishuiQrLoginClient;
   qishuiSourceAdapter?: QishuiSourceAdapter;
+  qqQrClient?: QqQrLoginClient;
+  qqSourceAdapter?: QqMusicSourceAdapter;
   syncScheduler?: SyncScheduler;
   defaultUserId?: string;
   logger?: boolean;
@@ -153,6 +167,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
   const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
   const qrPollInFlight = new Map<string, Promise<unknown>>();
+  const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
+  const registeredQq = sourceAdapters.get('qq');
+  const qqSourceAdapter =
+    deps.qqSourceAdapter ??
+    (registeredQq instanceof QqMusicSourceAdapter ? registeredQq : new QqMusicSourceAdapter());
+  const qqQrSessions = new Map<string, { userId: string; session: QqQrLoginSession }>();
+  const qqQrPollInFlight = new Map<string, Promise<unknown>>();
   const app = Fastify({ logger: deps.logger ?? false });
 
   app.setErrorHandler((error, _request, reply) => {
@@ -474,6 +495,410 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       total: batch.total,
       batch: syncResult
     });
+  });
+
+  // QQ 音乐直连校验与加密落盘（换绑不同 uin 清空旧游标并立即重建新基线；防覆盖并发新凭据）
+  app.post('/v1/connections/qq', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qqConnectRequestSchema.safeParse(request.body));
+    const extracted = body.cookie ? extractQqCookieFields(body.cookie) : { uin: null, qmKeyst: null };
+    const rawUin = body.uin ?? extracted.uin;
+    const qmKeyst = body.qmKeyst ?? extracted.qmKeyst;
+    if (!rawUin || !qmKeyst) {
+      throw new ValidationError('QQ 音乐凭据缺少有效的 uin 或 qm_keyst');
+    }
+
+    const uin = normalizeQqUin(rawUin);
+    const cookie = buildQqCookieString({ uin, qmKeyst, cookie: body.cookie });
+    const serializedCredentials = serializeQqCredentials({
+      uin,
+      qmKeyst,
+      cookie,
+      platformUserId: uin,
+      nickname: body.nickname,
+      expiresAt: null
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'qq');
+    const snapshot = existing
+      ? { id: existing.id, updatedAt: existing.updatedAt, credentials: existing.credentials }
+      : null;
+
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'qq',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    const checkResult = await qqSourceAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'QQ 音乐授权验证未通过，请检查凭据是否有效'
+      );
+    }
+
+    // 校验完成后重新读取，防止覆盖并发写入的新凭据
+    const latest = deps.vaultStore.getAccount(userId, 'qq');
+    const sameSnapshot =
+      snapshot === null
+        ? latest === null
+        : latest !== null &&
+          latest.id === snapshot.id &&
+          latest.updatedAt === snapshot.updatedAt &&
+          latest.credentials === snapshot.credentials;
+
+    if (!sameSnapshot) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        '检测到并发更新的 QQ 音乐凭据，本次连接未覆盖最新凭据'
+      );
+    }
+
+    const prevCreds = latest ? parseQqCredentials(latest.credentials) : null;
+    const prevUserId = prevCreds ? normalizeQqUin(prevCreds.platformUserId ?? prevCreds.uin) : null;
+    const switchedUser = prevUserId !== null && prevUserId !== uin;
+    const keepCursor = latest && !switchedUser ? latest.cursor : null;
+
+    const verifiedAt = Date.now();
+    let saved = deps.vaultStore.saveAccount({
+      id: latest?.id,
+      userId,
+      platform: 'qq',
+      status: 'connected',
+      plaintextCredentials: serializedCredentials,
+      cursor: keepCursor,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+
+    let baselineEstablished = keepCursor !== null;
+    if (!keepCursor) {
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
+        if (decrypted) {
+          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
+          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
+          if (
+            afterBaseline &&
+            afterBaseline.id === saved.id &&
+            afterBaseline.updatedAt === saved.updatedAt &&
+            afterBaseline.credentials === serializedCredentials
+          ) {
+            saved = deps.vaultStore.saveAccount({
+              id: saved.id,
+              userId,
+              platform: 'qq',
+              status: 'connected',
+              plaintextCredentials: serializedCredentials,
+              cursor: baseline.nextCursor,
+              lastVerifiedAt: verifiedAt,
+              now: verifiedAt
+            });
+            baselineEstablished = true;
+          }
+        }
+      } catch {
+        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      }
+    }
+
+    deps.syncScheduler?.resumeSource('qq');
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      baselineEstablished,
+      userSwitched: switchedUser
+    });
+  });
+
+  // 重测已保存的 QQ 音乐凭据健康状态（防迟到 401 覆盖并发重连的新凭据）
+  app.post('/v1/connections/qq/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'qq');
+    if (!account) {
+      throw new NotFoundError('QQ 音乐账号未连接');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await qqSourceAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'qq');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        reason: 'QQ 音乐授权已过期，请重新连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      connection: toPublicConnection(updated)
+    });
+  });
+
+  // 显式分批导入 QQ 音乐历史「我喜欢」
+  app.post('/v1/connections/qq/import-history', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qqImportHistorySchema.safeParse(request.body ?? {}));
+
+    const account = deps.vaultStore.getAccount(userId, 'qq');
+    if (!account) {
+      throw new NotFoundError('QQ 音乐账号尚未连接');
+    }
+    if (account.status === 'expired') {
+      throw new AuthExpiredError('qq', 'QQ 音乐授权已过期，请重新连接');
+    }
+    if (account.status !== 'connected') {
+      throw new DomainError('ACCOUNT_NOT_CONNECTED', 'QQ 音乐账号当前未处于已连接状态');
+    }
+
+    const registeredTargets = deps.syncPipeline.listTargetPlatforms();
+    const targetPlatform = body.targetPlatform ?? registeredTargets[0];
+    if (!targetPlatform || !registeredTargets.includes(targetPlatform)) {
+      return sendError(
+        reply,
+        503,
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册可用的目标平台适配器，请先完成目标平台接入'
+      );
+    }
+
+    const limit = body.limit ?? body.pageSize;
+    const offset = body.offset ?? (body.page - 1) * limit;
+    const batch = await qqSourceAdapter.fetchAllLikes(account, { offset, limit });
+
+    const syncResult =
+      batch.items.length > 0
+        ? await deps.syncPipeline.ingestAndSync(userId, batch.items, {
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          })
+        : null;
+
+    return reply.send({
+      offset: batch.offset,
+      limit: batch.limit,
+      importedCount: batch.items.length,
+      nextCursor: batch.nextCursor,
+      hasMore: batch.hasMore,
+      total: batch.total,
+      batch: syncResult
+    });
+  });
+
+  // 启动 QQ 音乐 Web 扫码只读登录会话
+  app.post('/v1/connections/qq/qr/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const session = await qqQrClient.startQrLogin();
+    qqQrSessions.set(session.sessionId, { userId, session });
+
+    return reply.send({
+      sessionId: session.sessionId,
+      qrUrl: session.qrUrl,
+      qrImageDataUrl: session.qrImageDataUrl,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  // 轮询 QQ 音乐扫码状态（并发防重入；慢确认不得覆盖并发直连新凭据）
+  app.get('/v1/connections/qq/qr/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const entry = qqQrSessions.get(params.sessionId);
+    if (!entry || entry.userId !== userId) {
+      throw new NotFoundError('扫码会话不存在或已失效');
+    }
+
+    if (qqQrPollInFlight.has(params.sessionId)) {
+      return reply.send({
+        status: 'waiting',
+        message: '扫码状态确认中，请勿重复轮询',
+        retryAfterMs: 1_000,
+        cooling: true
+      });
+    }
+
+    const beforeAccount = deps.vaultStore.getAccount(userId, 'qq');
+    const beforeSnapshot = beforeAccount
+      ? {
+          id: beforeAccount.id,
+          updatedAt: beforeAccount.updatedAt,
+          credentials: beforeAccount.credentials
+        }
+      : null;
+
+    const work = (async () => {
+      const poll = await qqQrClient.pollQrLogin(entry.session);
+      if (poll.status === 'waiting') {
+        return {
+          status: 'waiting',
+          message: poll.message,
+          retryAfterMs: poll.retryAfterMs ?? null,
+          cooling: poll.cooling ?? false
+        };
+      }
+      if (poll.status === 'scanned') {
+        return {
+          status: 'scanned',
+          message: poll.message
+        };
+      }
+      if (poll.status === 'expired' || poll.status === 'failed') {
+        qqQrSessions.delete(params.sessionId);
+        return {
+          status: poll.status,
+          message: poll.message
+        };
+      }
+
+      qqQrSessions.delete(params.sessionId);
+
+      // 慢确认落盘前重读，不得覆盖并发直连写入的新凭据
+      const latest = deps.vaultStore.getAccount(userId, 'qq');
+      const unchanged =
+        beforeSnapshot === null
+          ? latest === null
+          : latest !== null &&
+            latest.id === beforeSnapshot.id &&
+            latest.updatedAt === beforeSnapshot.updatedAt &&
+            latest.credentials === beforeSnapshot.credentials;
+
+      if (!unchanged && latest) {
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: '检测到并发更新的新凭据，已保留最新连接',
+          baselineEstablished: false,
+          account: toPublicConnection(latest)
+        };
+      }
+
+      const now = Date.now();
+      const plaintextCredentials = serializeQqCredentials(poll.credentials);
+      let account = deps.vaultStore.saveAccount({
+        id: latest?.id,
+        userId,
+        platform: 'qq',
+        status: 'connected',
+        plaintextCredentials,
+        cursor: null,
+        lastVerifiedAt: now,
+        now
+      });
+
+      let baselineEstablished = false;
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
+        if (decrypted) {
+          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
+          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
+          if (
+            afterBaseline &&
+            afterBaseline.id === account.id &&
+            afterBaseline.updatedAt === account.updatedAt &&
+            afterBaseline.credentials === plaintextCredentials
+          ) {
+            account = deps.vaultStore.saveAccount({
+              id: account.id,
+              userId,
+              platform: 'qq',
+              status: 'connected',
+              plaintextCredentials,
+              cursor: baseline.nextCursor,
+              lastVerifiedAt: now,
+              now
+            });
+            baselineEstablished = true;
+          }
+        }
+      } catch {
+        // 基线拉取失败不影响已成功建立的加密连接
+      }
+
+      deps.syncScheduler?.resumeSource('qq');
+
+      return {
+        status: 'confirmed',
+        message: poll.message,
+        baselineEstablished,
+        account: toPublicConnection(account)
+      };
+    })();
+
+    qqQrPollInFlight.set(params.sessionId, work);
+    try {
+      const responsePayload = await work;
+      return reply.send(responsePayload);
+    } finally {
+      qqQrPollInFlight.delete(params.sessionId);
+    }
   });
 
   // Apple Music 凭据校验联通并加密落盘（响应绝不回显任何 Token）

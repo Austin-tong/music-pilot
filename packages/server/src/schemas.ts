@@ -112,3 +112,31 @@ export const appleMusicConnectRequestSchema = z.object({
   origin: httpUrlSchema.optional(),
   apiBaseUrl: httpUrlSchema.optional()
 });
+
+export const qqConnectRequestSchema = z
+  .object({
+    cookie: z.string().trim().min(1).optional(),
+    uin: z.string().trim().min(1).optional(),
+    qmKeyst: z.string().trim().min(1).optional(),
+    nickname: z.string().trim().min(1).optional()
+  })
+  .refine(
+    (data) =>
+      (typeof data.cookie === 'string' && data.cookie.length > 0) ||
+      (typeof data.uin === 'string' &&
+        data.uin.length > 0 &&
+        typeof data.qmKeyst === 'string' &&
+        data.qmKeyst.length > 0),
+    '必须提供 cookie，或同时提供 uin 与 qmKeyst'
+  );
+
+export const qqImportHistorySchema = z.object({
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  page: z.number().int().min(1).max(500).default(1),
+  pageSize: z.number().int().min(1).max(100).default(50),
+  targetPlatform: platformIdSchema.optional(),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});

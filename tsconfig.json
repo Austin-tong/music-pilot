@@ -20,6 +20,7 @@
     "packages/core/src/**/*.ts",
     "packages/server/src/**/*.ts",
     "packages/adapters/qishui/src/**/*.ts",
+    "packages/adapters/qq/src/**/*.ts",
     "packages/adapters/apple-music/src/**/*.ts"
   ],
   "exclude": [
@@ -28,6 +29,7 @@
     "packages/core/src/__tests__/**/*.ts",
     "packages/server/src/__tests__/**/*.ts",
     "packages/adapters/qishui/src/__tests__/**/*.ts",
+    "packages/adapters/qq/src/__tests__/**/*.ts",
     "packages/adapters/apple-music/src/__tests__/**/*.ts"
   ]
 }
