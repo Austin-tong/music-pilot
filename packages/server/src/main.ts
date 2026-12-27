@@ -1,3 +1,4 @@
+import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -24,10 +25,13 @@ function start(): void {
   const vaultStore = new SqliteVaultStore({ dbPath, cipher });
   const trackResolver = new DefaultTrackResolver({ vaultStore });
   const entitlementGate = new OpenSourceEntitlementGate();
+  const appleMusicAdapter = new AppleMusicWebAdapter();
+  const targetAdapters = { apple_music: appleMusicAdapter };
   const syncPipeline = new SyncPipeline({
     vaultStore,
     trackResolver,
-    entitlementGate
+    entitlementGate,
+    targetAdapters
   });
 
   const qishuiSourceAdapter = new QishuiSourceAdapter();
@@ -43,6 +47,7 @@ function start(): void {
     vaultStore,
     syncPipeline,
     sourceAdapters,
+    targetAdapters,
     qishuiSourceAdapter,
     syncScheduler,
     logger: true

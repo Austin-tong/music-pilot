@@ -355,9 +355,12 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     }
   });
 
-  it('回归 #1 & #9：未注册目标适配器返回 503；慢确认并发防重入；main.ts 完整接线', async () => {
+  it('回归 #1 & #9：未注册目标适配器返回 503；慢确认并发防重入；main.ts 完整接线双适配器', async () => {
     const mainSource = readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
     expect(mainSource).toContain('QishuiSourceAdapter');
+    expect(mainSource).toContain('AppleMusicWebAdapter');
+    expect(mainSource).toContain('targetAdapters');
+    expect(mainSource).toContain('sourceAdapters');
     expect(mainSource).toContain('SyncScheduler');
     expect(mainSource).toContain('syncScheduler.stop()');
     expect(mainSource).toContain('syncScheduler.start()');
