@@ -181,11 +181,16 @@ function parseSong(raw: unknown): SourceTrackCandidate | null {
 
 /**
  * 合并 /likelist 与「喜欢的音乐」歌单 ID：
- * - 将 /likelist 中位于「首个与歌单交集元素之前」的缺失项（歌单尚未收录的最新点赞）置于头部；
+ * - 无交集时依据锚点集合判别新旧：若歌单含旧锚点而 /likelist 不含，则 /likelist 在前；否则歌单在前；
+ * - 有交集时将 /likelist 中位于「首个与歌单交集元素之前」的缺失新项置于头部；
  * - 紧跟完整歌单（保持歌单真实顺序）；
  * - 其余 /likelist 中缺失于歌单的旧项置于尾部，绝不前置到头部导致提前撞到旧锚点。
  */
-function mergeLikedTrackIds(likelistIds: string[], playlistIds: string[]): string[] {
+function mergeLikedTrackIds(
+  likelistIds: string[],
+  playlistIds: string[],
+  anchorIds?: Set<string>
+): string[] {
   if (playlistIds.length === 0) {
     return likelistIds;
   }
@@ -193,6 +198,26 @@ function mergeLikedTrackIds(likelistIds: string[], playlistIds: string[]): strin
   const firstOverlapIndex = likelistIds.findIndex((id) => playlistSet.has(id));
   const merged: string[] = [];
   const seen = new Set<string>();
+
+  if (firstOverlapIndex === -1) {
+    const playlistHasAnchor = anchorIds ? playlistIds.some((id) => anchorIds.has(id)) : false;
+    const likelistHasAnchor = anchorIds ? likelistIds.some((id) => anchorIds.has(id)) : false;
+    const first = playlistHasAnchor && !likelistHasAnchor ? likelistIds : playlistIds;
+    const second = first === likelistIds ? playlistIds : likelistIds;
+    for (const id of first) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+    }
+    for (const id of second) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+    }
+    return merged;
+  }
 
   if (firstOverlapIndex > 0) {
     for (let i = 0; i < firstOverlapIndex; i += 1) {
@@ -209,8 +234,7 @@ function mergeLikedTrackIds(likelistIds: string[], playlistIds: string[]): strin
       merged.push(id);
     }
   }
-  const tailStart = firstOverlapIndex >= 0 ? firstOverlapIndex + 1 : 0;
-  for (let i = tailStart; i < likelistIds.length; i += 1) {
+  for (let i = firstOverlapIndex + 1; i < likelistIds.length; i += 1) {
     const id = likelistIds[i];
     if (id && !seen.has(id)) {
       seen.add(id);
@@ -334,11 +358,12 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     cursor: string | null
   ): Promise<LikesPageResult> {
     const credentials = this.requireCredentials(account);
-    const mergedIds = await this.fetchMergedLikedIds(credentials);
     const baseline = parseBaselineCursor(cursor);
+    const anchorSet = baseline ? getBaselineAnchorSet(baseline) : undefined;
+    const mergedIds = await this.fetchMergedLikedIds(credentials, anchorSet);
 
     // 首次无游标：仅建立滚动锚点基线，绝不一次性倒灌历史曲目
-    if (!baseline) {
+    if (!baseline || !anchorSet) {
       const anchorIds = mergedIds.slice(0, DEFAULT_ANCHOR_WINDOW_SIZE);
       return {
         items: [],
@@ -347,7 +372,6 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       };
     }
 
-    const anchorSet = getBaselineAnchorSet(baseline);
     const allNewIds: string[] = [];
     const maxScan = this.pageSize * this.maxDeltaPages;
 
@@ -495,10 +519,13 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     return { uid, nickname, bridgeBaseUrl };
   }
 
-  private async fetchMergedLikedIds(credentials: NeteaseCredentials): Promise<string[]> {
+  private async fetchMergedLikedIds(
+    credentials: NeteaseCredentials,
+    anchorIds?: Set<string>
+  ): Promise<string[]> {
     const likelistIds = await this.fetchLikelistIds(credentials);
     const playlistIds = await this.fetchLikedPlaylistIds(credentials);
-    return mergeLikedTrackIds(likelistIds, playlistIds);
+    return mergeLikedTrackIds(likelistIds, playlistIds, anchorIds);
   }
 
   private async fetchLikelistIds(credentials: NeteaseCredentials): Promise<string[]> {
