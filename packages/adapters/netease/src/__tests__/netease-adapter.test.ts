@@ -728,4 +728,76 @@ describe('NeteaseSourceAdapter 只读采集与边界保护', () => {
     const result = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
     expect(result.items.map((i) => i.platformTrackId)).toEqual(['4', '3']);
   });
+
+  it('回归 #7b：歌单缺尾 [4,3,2] 而 /likelist 为 [4,3,2,1] 时尾部旧曲 1 不得前置，返回 [4,3]', async () => {
+    const initialCursor = serializeBaselineCursor('2', 1_700_000_000_000, ['2', '1']);
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: [4, 3, 2, 1] }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        return Promise.resolve(jsonResponse({ code: 200, songs: [{ id: 4 }, { id: 3 }, { id: 2 }] }));
+      }
+      if (url.pathname === '/song/detail') {
+        const reqIds = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            songs: reqIds.map((id) => ({ id: Number(id), name: `歌-${id}`, ar: [{ name: 'A' }], dt: 1000 }))
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    expect(result.items.map((i) => i.platformTrackId)).toEqual(['4', '3']);
+  });
+
+  it('回归 #7c：头尾同时缺失（likelist=[5,4,2,1], playlist=[4,3,2]）返回 [5,4,3]', async () => {
+    const initialCursor = serializeBaselineCursor('2', 1_700_000_000_000, ['2', '1']);
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: [5, 4, 2, 1] }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        return Promise.resolve(jsonResponse({ code: 200, songs: [{ id: 4 }, { id: 3 }, { id: 2 }] }));
+      }
+      if (url.pathname === '/song/detail') {
+        const reqIds = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            songs: reqIds.map((id) => ({ id: Number(id), name: `歌-${id}`, ar: [{ name: 'A' }], dt: 1000 }))
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
+    expect(result.items.map((i) => i.platformTrackId)).toEqual(['5', '4', '3']);
+  });
 });

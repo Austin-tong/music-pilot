@@ -181,25 +181,38 @@ function parseSong(raw: unknown): SourceTrackCandidate | null {
 
 /**
  * 合并 /likelist 与「喜欢的音乐」歌单 ID：
- * - 以歌单真实顺序（最新在前）作为主顺序，避免 /likelist 滞后时乱序；
- * - 若 /likelist 存在歌单尚未同步的新曲目，则置于前端去重保留，绝不漏歌。
+ * - 将 /likelist 中位于「首个与歌单交集元素之前」的缺失项（歌单尚未收录的最新点赞）置于头部；
+ * - 紧跟完整歌单（保持歌单真实顺序）；
+ * - 其余 /likelist 中缺失于歌单的旧项置于尾部，绝不前置到头部导致提前撞到旧锚点。
  */
 function mergeLikedTrackIds(likelistIds: string[], playlistIds: string[]): string[] {
   if (playlistIds.length === 0) {
     return likelistIds;
   }
   const playlistSet = new Set(playlistIds);
+  const firstOverlapIndex = likelistIds.findIndex((id) => playlistSet.has(id));
   const merged: string[] = [];
   const seen = new Set<string>();
 
-  for (const id of likelistIds) {
-    if (!playlistSet.has(id) && !seen.has(id)) {
-      seen.add(id);
-      merged.push(id);
+  if (firstOverlapIndex > 0) {
+    for (let i = 0; i < firstOverlapIndex; i += 1) {
+      const id = likelistIds[i];
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
     }
   }
   for (const id of playlistIds) {
     if (!seen.has(id)) {
+      seen.add(id);
+      merged.push(id);
+    }
+  }
+  const tailStart = firstOverlapIndex >= 0 ? firstOverlapIndex + 1 : 0;
+  for (let i = tailStart; i < likelistIds.length; i += 1) {
+    const id = likelistIds[i];
+    if (id && !seen.has(id)) {
       seen.add(id);
       merged.push(id);
     }
