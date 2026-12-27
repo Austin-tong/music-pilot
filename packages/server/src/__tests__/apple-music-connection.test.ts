@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -27,35 +28,67 @@ describe('Apple Music 凭证接入与 L3 离线回环活测 + Perf', () => {
   let mockAmpServer: HttpServer;
   let mockAmpBaseUrl: string;
   let mockTokenValid: boolean;
+  let mockStorefrontInvalidJson: boolean;
+  let mockStorefrontDelayGate: { promise: Promise<void>; resolve: () => void } | null;
   let libraryAddedIds: string[];
   let searchCallCount: number;
   let addCallCount: number;
 
   beforeEach(async () => {
     mockTokenValid = true;
+    mockStorefrontInvalidJson = false;
+    mockStorefrontDelayGate = null;
     libraryAddedIds = [];
     searchCallCount = 0;
     addCallCount = 0;
 
     mockAmpServer = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+      if (req.method === 'GET' && url.pathname === '/v1/me/storefront') {
+        const respond = () => {
+          const auth = req.headers['authorization'];
+          const userToken = req.headers['music-user-token'];
+          const authorized =
+            mockTokenValid &&
+            ((auth === `Bearer ${VALID_DEV_TOKEN}` && userToken === VALID_USER_TOKEN) ||
+              (auth === 'Bearer NEW-DEV-TOKEN' && userToken === 'NEW-USER-TOKEN'));
+
+          if (mockStorefrontInvalidJson) {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end('<html>not json</html>');
+            return;
+          }
+
+          if (!authorized) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ errors: [{ title: 'Unauthorized' }] }));
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: 'cn' }] }));
+        };
+
+        const gate = mockStorefrontDelayGate;
+        if (gate && req.headers['authorization'] === `Bearer ${VALID_DEV_TOKEN}`) {
+          void gate.promise.then(respond);
+          return;
+        }
+        respond();
+        return;
+      }
+
       const auth = req.headers['authorization'];
       const userToken = req.headers['music-user-token'];
       const authorized =
         mockTokenValid &&
-        auth === `Bearer ${VALID_DEV_TOKEN}` &&
-        userToken === VALID_USER_TOKEN;
+        ((auth === `Bearer ${VALID_DEV_TOKEN}` && userToken === VALID_USER_TOKEN) ||
+          (auth === 'Bearer NEW-DEV-TOKEN' && userToken === 'NEW-USER-TOKEN'));
 
       if (!authorized) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ errors: [{ title: 'Unauthorized' }] }));
-        return;
-      }
-
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-
-      if (req.method === 'GET' && url.pathname === '/v1/me/storefront') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'cn' }] }));
         return;
       }
 
@@ -285,5 +318,189 @@ describe('Apple Music 凭证接入与 L3 离线回环活测 + Perf', () => {
     };
     expect(verifyExpiredJson.valid).toBe(false);
     expect(verifyExpiredJson.connection.status).toBe('expired');
+  });
+
+  it('回归(P1): 无效 JSON 200 返回 502 且绝不覆盖已有有效连接', async () => {
+    const connectRes = await fetch(`${serverBaseUrl}/v1/connections/apple-music`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        developerToken: VALID_DEV_TOKEN,
+        mediaUserToken: VALID_USER_TOKEN,
+        storefront: 'cn',
+        apiBaseUrl: mockAmpBaseUrl
+      })
+    });
+    expect(connectRes.status).toBe(200);
+    const savedBefore = vault.getAccount('local-user', 'apple_music');
+    expect(savedBefore?.status).toBe('connected');
+
+    mockStorefrontInvalidJson = true;
+
+    const overwriteRes = await fetch(`${serverBaseUrl}/v1/connections/apple-music`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        developerToken: 'NEW-DEV-TOKEN',
+        mediaUserToken: 'NEW-USER-TOKEN',
+        storefront: 'cn',
+        apiBaseUrl: mockAmpBaseUrl
+      })
+    });
+    expect(overwriteRes.status).toBe(502);
+    const overwriteJson = (await overwriteRes.json()) as { error: { code: string } };
+    expect(overwriteJson.error.code).toBe('UPSTREAM_ERROR');
+
+    const savedAfter = vault.getAccount('local-user', 'apple_music');
+    expect(savedAfter?.status).toBe('connected');
+    expect(savedAfter?.credentials).toBe(savedBefore?.credentials);
+
+    const verifyRes = await fetch(`${serverBaseUrl}/v1/connections/apple-music/verify`, {
+      method: 'POST'
+    });
+    expect(verifyRes.status).toBe(502);
+    const afterVerify = vault.getAccount('local-user', 'apple_music');
+    expect(afterVerify?.status).toBe('connected');
+    expect(afterVerify?.credentials).toBe(savedBefore?.credentials);
+  });
+
+  it('回归(P1): 并发重连后迟到的 verify 结果不得回滚新凭据或错标为 expired', async () => {
+    // 1. 先连接旧凭据
+    const initialRes = await fetch(`${serverBaseUrl}/v1/connections/apple-music`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        developerToken: VALID_DEV_TOKEN,
+        mediaUserToken: VALID_USER_TOKEN,
+        storefront: 'cn',
+        apiBaseUrl: mockAmpBaseUrl
+      })
+    });
+    expect(initialRes.status).toBe(200);
+
+    // 2. 挂起旧凭据的 verify 请求
+    let releaseVerify!: () => void;
+    mockStorefrontDelayGate = {
+      promise: new Promise<void>((resolve) => {
+        releaseVerify = resolve;
+      }),
+      resolve: () => releaseVerify()
+    };
+
+    const staleVerifyPromise = fetch(`${serverBaseUrl}/v1/connections/apple-music/verify`, {
+      method: 'POST'
+    });
+
+    // 等旧 verify 进入上游等待
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // 3. 并发重连新凭据（立即返回 200）
+    const reconnectRes = await fetch(`${serverBaseUrl}/v1/connections/apple-music`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        developerToken: 'NEW-DEV-TOKEN',
+        mediaUserToken: 'NEW-USER-TOKEN',
+        storefront: 'cn',
+        apiBaseUrl: mockAmpBaseUrl
+      })
+    });
+    expect(reconnectRes.status).toBe(200);
+
+    // 4. 放行旧 verify，并让其上游返回 401（过期）
+    mockStorefrontDelayGate = null;
+    mockTokenValid = false;
+    releaseVerify();
+
+    const staleVerifyRes = await staleVerifyPromise;
+    expect(staleVerifyRes.status).toBe(200);
+    const staleVerifyJson = (await staleVerifyRes.json()) as {
+      stale?: boolean;
+      valid: boolean;
+      connection: { status: string };
+    };
+    expect(staleVerifyJson.stale).toBe(true);
+    expect(staleVerifyJson.valid).toBe(true);
+    expect(staleVerifyJson.connection.status).toBe('connected');
+
+    // 数据库中仍保留新凭据且状态为 connected
+    const current = vault.getAccount('local-user', 'apple_music');
+    expect(current?.status).toBe('connected');
+    expect(current?.credentials).toContain('NEW-DEV-TOKEN');
+    expect(current?.credentials).toContain('NEW-USER-TOKEN');
+    expect(current?.credentials).not.toContain(VALID_DEV_TOKEN);
+  });
+
+  it('回归(P1): 直接启动编译后 main.js 时 POST /v1/connections/apple-music 真实可用', async () => {
+    const cliTempDir = mkdtempSync(join(tmpdir(), 'music-pilot-main-am-'));
+    const cliDbPath = join(cliTempDir, 'vault.db');
+    const mainJsPath = join(process.cwd(), 'dist/packages/server/src/main.js');
+    const base64Key = Buffer.from(MASTER_KEY, 'hex').toString('base64');
+
+    const child = spawn(process.execPath, [mainJsPath], {
+      env: {
+        ...process.env,
+        HOST: '127.0.0.1',
+        PORT: '0',
+        MUSICPILOT_DB_PATH: cliDbPath,
+        MUSICPILOT_MASTER_KEY: base64Key
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    try {
+      const listeningUrl = await new Promise<string>((resolve, reject) => {
+        let buffer = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          reject(new Error(`main.js 启动超时; stdout=${buffer}; stderr=${stderr}`));
+        }, 10_000);
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          const match = /http:\/\/127\.0\.0\.1:(\d+)/.exec(buffer);
+          if (match?.[1]) {
+            clearTimeout(timer);
+            resolve(`http://127.0.0.1:${match[1]}`);
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`main.js 提前退出 code=${String(code)} stderr=${stderr}`));
+        });
+      });
+
+      const res = await fetch(`${listeningUrl}/v1/connections/apple-music`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          developerToken: VALID_DEV_TOKEN,
+          mediaUserToken: VALID_USER_TOKEN,
+          storefront: 'cn',
+          apiBaseUrl: mockAmpBaseUrl
+        })
+      });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain(VALID_DEV_TOKEN);
+      expect(text).not.toContain(VALID_USER_TOKEN);
+      const json = JSON.parse(text) as { connection: { status: string; hasCredentials: boolean } };
+      expect(json.connection.status).toBe('connected');
+      expect(json.connection.hasCredentials).toBe(true);
+    } finally {
+      child.kill('SIGTERM');
+      await new Promise<void>((resolve) => {
+        child.once('exit', () => resolve());
+        setTimeout(resolve, 2_000);
+      });
+      rmSync(cliTempDir, { recursive: true, force: true });
+    }
   });
 });

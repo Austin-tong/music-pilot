@@ -34,19 +34,6 @@ interface AppleMusicSongAttributes {
   contentRating?: unknown;
 }
 
-interface AppleMusicSongResource {
-  id?: unknown;
-  attributes?: AppleMusicSongAttributes;
-}
-
-interface AppleMusicSearchResponse {
-  results?: {
-    songs?: {
-      data?: AppleMusicSongResource[];
-    };
-  };
-}
-
 interface AppleMusicStorefrontResponse {
   data?: Array<{
     id?: unknown;
@@ -79,11 +66,15 @@ function parseRetryAfterMs(headerValue: string | null): number {
   return DEFAULT_RETRY_AFTER_MS;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function parseReleaseYear(releaseDate: unknown): number | null {
   if (typeof releaseDate !== 'string') {
     return null;
   }
-  const match = /^(\d{4})/.exec(releaseDate.trim());
+  const match = /^(\d{4})(?:$|-)/.exec(releaseDate.trim());
   if (!match || !match[1]) {
     return null;
   }
@@ -129,30 +120,51 @@ function mapHttpError(status: number, retryAfterHeader: string | null): DomainEr
 }
 
 /**
- * 统一执行带超时控制的 Apple Music HTTP 请求。
+ * 统一执行带超时控制的 Apple Music HTTP 请求，超时覆盖连接与完整响应体读取。
  * 任何异常均为脱敏固定文案，绝不包含 Token、请求头或上游原始响应体。
  */
-async function executeRequest(
+async function executeRequest<T>(
   url: string,
   init: { method: 'GET' | 'POST'; headers: Record<string, string> },
-  options: Required<Pick<AppleMusicProtocolOptions, 'fetchImpl' | 'timeoutMs'>>
-): Promise<Response> {
+  options: Required<Pick<AppleMusicProtocolOptions, 'fetchImpl' | 'timeoutMs'>>,
+  handler: (response: Response) => Promise<T>
+): Promise<T> {
   const controller = new AbortController();
+  let timedOut = false;
+  let rejectTimeout: ((reason?: unknown) => void) | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+
   const timer = setTimeout(() => {
+    timedOut = true;
     controller.abort();
+    rejectTimeout?.(
+      new DomainError('UPSTREAM_TIMEOUT', 'Apple Music 上游请求超时，请稍后重试')
+    );
   }, options.timeoutMs);
 
-  try {
-    return await options.fetchImpl(url, {
-      method: init.method,
-      headers: init.headers,
-      signal: controller.signal
-    });
-  } catch (error) {
-    if (isAbortError(error)) {
-      throw new DomainError('UPSTREAM_TIMEOUT', 'Apple Music 上游请求超时，请稍后重试');
+  const run = async (): Promise<T> => {
+    try {
+      const response = await options.fetchImpl(url, {
+        method: init.method,
+        headers: init.headers,
+        signal: controller.signal
+      });
+      return await handler(response);
+    } catch (error) {
+      if (error instanceof DomainError) {
+        throw error;
+      }
+      if (timedOut || controller.signal.aborted || isAbortError(error)) {
+        throw new DomainError('UPSTREAM_TIMEOUT', 'Apple Music 上游请求超时，请稍后重试');
+      }
+      throw new DomainError('UPSTREAM_ERROR', 'Apple Music 上游网络请求失败，请稍后重试');
     }
-    throw new DomainError('UPSTREAM_ERROR', 'Apple Music 上游网络请求失败，请稍后重试');
+  };
+
+  try {
+    return await Promise.race([run(), timeoutPromise]);
   } finally {
     clearTimeout(timer);
   }
@@ -177,10 +189,15 @@ function resolveProtocolOptions(
  * contentRating（explicit/clean）不改变音乐作品变体类型，变体识别统一复用 core 的 detectVariantKind。
  */
 export function mapAppleMusicSongToCatalogTrack(
-  resource: AppleMusicSongResource
+  resource: unknown
 ): TargetCatalogTrack | null {
-  const catalogTrackId = asNonEmptyString(resource.id);
-  const attrs = resource.attributes;
+  if (!isRecord(resource)) {
+    return null;
+  }
+  const catalogTrackId = asNonEmptyString(resource['id']);
+  const attrs = isRecord(resource['attributes'])
+    ? (resource['attributes'] as AppleMusicSongAttributes)
+    : null;
   if (!catalogTrackId || !attrs) {
     return null;
   }
@@ -212,7 +229,8 @@ export function mapAppleMusicSongToCatalogTrack(
 
 /**
  * 轻量只读探活：调用 GET /v1/me/storefront 验证 Developer Token 与 Music-User-Token。
- * 401/403 返回 valid: false（脱敏原因），绝不泄露任何 Token。
+ * 401/403 返回 valid: false（脱敏原因）；HTTP 200 但响应非合法 JSON 对象时抛出 UPSTREAM_ERROR，
+ * 绝不把畸形响应误判为成功或覆盖已有有效凭据。
  */
 export async function checkAppleMusicAuth(
   ctx: AppleMusicRequestContext,
@@ -220,43 +238,56 @@ export async function checkAppleMusicAuth(
 ): Promise<AuthCheckResult> {
   const resolved = resolveProtocolOptions(options);
   const url = `${ctx.apiBaseUrl}/v1/me/storefront`;
-  const response = await executeRequest(
+
+  return executeRequest(
     url,
     { method: 'GET', headers: buildHeaders(ctx) },
-    resolved
-  );
-
-  if (response.status === 401 || response.status === 403) {
-    return {
-      valid: false,
-      accountLabel: null,
-      expiresAt: null,
-      reason: 'Apple Music 授权已过期或无权限'
-    };
-  }
-
-  if (!response.ok) {
-    throw mapHttpError(response.status, response.headers.get('retry-after'));
-  }
-
-  let accountLabel: string | null = ctx.storefront;
-  if (response.status !== 204) {
-    try {
-      const payload = (await response.json()) as AppleMusicStorefrontResponse;
-      const storefrontId = asNonEmptyString(payload.data?.[0]?.id);
-      if (storefrontId) {
-        accountLabel = storefrontId.toLowerCase();
+    resolved,
+    async (response) => {
+      if (response.status === 401 || response.status === 403) {
+        return {
+          valid: false,
+          accountLabel: null,
+          expiresAt: null,
+          reason: 'Apple Music 授权已过期或无权限'
+        };
       }
-    } catch {
-      // 响应体为空或非 JSON 时仍视为探活成功，保留请求 storefront 作为标签
-    }
-  }
 
-  return {
-    valid: true,
-    accountLabel,
-    expiresAt: null
-  };
+      if (!response.ok) {
+        throw mapHttpError(response.status, response.headers.get('retry-after'));
+      }
+
+      if (response.status === 204) {
+        return {
+          valid: true,
+          accountLabel: ctx.storefront,
+          expiresAt: null
+        };
+      }
+
+      const rawText = await response.text();
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        throw new DomainError('UPSTREAM_ERROR', 'Apple Music 鉴权响应格式无效');
+      }
+
+      if (!isRecord(decoded) || !Array.isArray(decoded['data'])) {
+        throw new DomainError('UPSTREAM_ERROR', 'Apple Music 鉴权响应格式无效');
+      }
+
+      const payload = decoded as AppleMusicStorefrontResponse;
+      const firstItem = payload.data?.[0];
+      const storefrontId = isRecord(firstItem) ? asNonEmptyString(firstItem['id']) : null;
+
+      return {
+        valid: true,
+        accountLabel: storefrontId ? storefrontId.toLowerCase() : ctx.storefront,
+        expiresAt: null
+      };
+    }
+  );
 }
 
 /**
@@ -280,36 +311,44 @@ export async function searchAppleMusicCatalog(
   });
   const url = `${ctx.apiBaseUrl}/v1/catalog/${encodeURIComponent(ctx.storefront)}/search?${params.toString()}`;
 
-  const response = await executeRequest(
+  return executeRequest(
     url,
     { method: 'GET', headers: buildHeaders(ctx) },
-    resolved
-  );
+    resolved,
+    async (response) => {
+      if (!response.ok) {
+        throw mapHttpError(response.status, response.headers.get('retry-after'));
+      }
 
-  if (!response.ok) {
-    throw mapHttpError(response.status, response.headers.get('retry-after'));
-  }
+      const rawText = await response.text();
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        throw new DomainError('UPSTREAM_ERROR', 'Apple Music 目录检索响应格式无效');
+      }
 
-  let payload: AppleMusicSearchResponse;
-  try {
-    payload = (await response.json()) as AppleMusicSearchResponse;
-  } catch {
-    throw new DomainError('UPSTREAM_ERROR', 'Apple Music 目录检索响应格式无效');
-  }
+      if (!isRecord(decoded)) {
+        throw new DomainError('UPSTREAM_ERROR', 'Apple Music 目录检索响应格式无效');
+      }
 
-  const songs = payload.results?.songs?.data;
-  if (!Array.isArray(songs) || songs.length === 0) {
-    return [];
-  }
+      const results = isRecord(decoded['results']) ? decoded['results'] : null;
+      const songsNode = results && isRecord(results['songs']) ? results['songs'] : null;
+      const songs = songsNode && Array.isArray(songsNode['data']) ? songsNode['data'] : null;
+      if (!songs || songs.length === 0) {
+        return [];
+      }
 
-  const tracks: TargetCatalogTrack[] = [];
-  for (const song of songs) {
-    const mapped = mapAppleMusicSongToCatalogTrack(song);
-    if (mapped) {
-      tracks.push(mapped);
+      const tracks: TargetCatalogTrack[] = [];
+      for (const song of songs) {
+        const mapped = mapAppleMusicSongToCatalogTrack(song);
+        if (mapped) {
+          tracks.push(mapped);
+        }
+      }
+      return tracks;
     }
-  }
-  return tracks;
+  );
 }
 
 /**
@@ -329,24 +368,25 @@ export async function addAppleMusicTrackToLibrary(
   const resolved = resolveProtocolOptions(options);
   const url = `${ctx.apiBaseUrl}/v1/me/library?ids[songs]=${encodeURIComponent(trimmedId)}`;
 
-  const response = await executeRequest(
+  return executeRequest(
     url,
     { method: 'POST', headers: buildHeaders(ctx) },
-    resolved
+    resolved,
+    (response) => {
+      if (
+        response.status === 200 ||
+        response.status === 201 ||
+        response.status === 202 ||
+        response.status === 204
+      ) {
+        return Promise.resolve({
+          added: true,
+          alreadyPresent: false,
+          catalogTrackId: trimmedId
+        });
+      }
+
+      throw mapHttpError(response.status, response.headers.get('retry-after'));
+    }
   );
-
-  if (
-    response.status === 200 ||
-    response.status === 201 ||
-    response.status === 202 ||
-    response.status === 204
-  ) {
-    return {
-      added: true,
-      alreadyPresent: false,
-      catalogTrackId: trimmedId
-    };
-  }
-
-  throw mapHttpError(response.status, response.headers.get('retry-after'));
 }

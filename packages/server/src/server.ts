@@ -67,14 +67,20 @@ function resolveUserId(request: FastifyRequest, fallback: string): string {
   return fallback;
 }
 
-function toPublicConnection(account: PlatformAccount): PublicConnectionView {
+function toPublicConnection(
+  account: PlatformAccount | DecryptedPlatformAccount
+): PublicConnectionView {
+  const hasCredentials =
+    'encryptedCredentials' in account
+      ? account.encryptedCredentials.length > 0
+      : account.credentials.length > 0;
   return {
     id: account.id,
     platform: account.platform,
     status: account.status,
     cursor: account.cursor,
     lastVerifiedAt: account.lastVerifiedAt,
-    hasCredentials: account.encryptedCredentials.length > 0,
+    hasCredentials,
     createdAt: account.createdAt,
     updatedAt: account.updatedAt
   };
@@ -363,6 +369,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       );
     }
 
+    // 记录校验发起时的账户快照，避免迟到的 verify 覆盖并发重连写入的新凭据
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
     let valid = false;
     let accountLabel: string | null = null;
     try {
@@ -376,15 +387,39 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       valid = false;
     }
 
+    const latest = deps.vaultStore.getAccount(userId, 'apple_music');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        connection: toPublicConnection(latest)
+      });
+    }
+
     const now = Date.now();
     const updated = deps.vaultStore.saveAccount({
-      id: account.id,
-      userId: account.userId,
-      platform: account.platform,
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
       status: valid ? 'connected' : 'expired',
-      plaintextCredentials: account.credentials,
-      cursor: account.cursor,
-      lastVerifiedAt: valid ? now : account.lastVerifiedAt,
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
       now
     });
 

@@ -352,4 +352,152 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
       code: 'NOT_IMPLEMENTED'
     });
   });
+
+  it('回归(P1): checkAuth 收到 HTTP 200 但非合法 JSON 对象时抛出 UPSTREAM_ERROR', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>();
+    const adapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock });
+
+    for (const badBody of ['not-json', 'null', '{}', '[]', JSON.stringify({ data: 'oops' })]) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(badBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+      await expect(adapter.checkAuth(makeAccount())).rejects.toMatchObject({
+        code: 'UPSTREAM_ERROR'
+      });
+    }
+  });
+
+  it('回归(P1): 超时控制覆盖完整响应体读取（慢 body 同样中止并抛 UPSTREAM_TIMEOUT）', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockImplementationOnce(() => {
+      const slowStream = new ReadableStream<Uint8Array>({
+        start() {
+          // 模拟响应头已返回但响应体长期挂死
+        }
+      });
+      return Promise.resolve(
+        new Response(slowStream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    });
+
+    const adapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock, timeoutMs: 30 });
+    const start = performance.now();
+    await expect(adapter.checkAuth(makeAccount())).rejects.toMatchObject({
+      code: 'UPSTREAM_TIMEOUT'
+    });
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(500);
+
+    // searchCatalog 慢响应体同样超时
+    fetchMock.mockImplementationOnce(() => {
+      const slowStream = new ReadableStream<Uint8Array>({
+        start() {
+          // 挂死
+        }
+      });
+      return Promise.resolve(
+        new Response(slowStream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    });
+    await expect(adapter.searchCatalog(makeAccount(), '晴天')).rejects.toMatchObject({
+      code: 'UPSTREAM_TIMEOUT'
+    });
+  });
+
+  it('回归(P2): searchCatalog 处理根 null 与 data 数组内畸形元素不抛 TypeError', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>();
+    const adapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    await expect(adapter.searchCatalog(makeAccount(), '晴天')).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR'
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          results: {
+            songs: {
+              data: [
+                null,
+                { id: 'missing-attrs' },
+                { id: 'bad-attrs', attributes: null },
+                {
+                  id: 'valid-1',
+                  attributes: {
+                    name: '七里香',
+                    artistName: '周杰伦',
+                    albumName: '七里香',
+                    releaseDate: '2004-08-03',
+                    isrc: 'CNZ120400001'
+                  }
+                }
+              ]
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const tracks = await adapter.searchCatalog(makeAccount(), '七里香');
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]?.catalogTrackId).toBe('valid-1');
+    expect(tracks[0]?.releaseYear).toBe(2004);
+  });
+
+  it('回归(P3): parseReleaseYear 不将五位年份 "20245" 截断为 2024', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          results: {
+            songs: {
+              data: [
+                {
+                  id: 'y-bad',
+                  attributes: {
+                    name: '异常年份',
+                    artistName: '测试歌手',
+                    releaseDate: '20245'
+                  }
+                },
+                {
+                  id: 'y-ok-full',
+                  attributes: {
+                    name: '完整日期',
+                    artistName: '测试歌手',
+                    releaseDate: '2024-05-01'
+                  }
+                },
+                {
+                  id: 'y-ok-year',
+                  attributes: {
+                    name: '仅年份',
+                    artistName: '测试歌手',
+                    releaseDate: '2024'
+                  }
+                }
+              ]
+            }
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const adapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock });
+    const tracks = await adapter.searchCatalog(makeAccount(), '年份');
+    expect(tracks.find((t) => t.catalogTrackId === 'y-bad')?.releaseYear).toBeNull();
+    expect(tracks.find((t) => t.catalogTrackId === 'y-ok-full')?.releaseYear).toBe(2024);
+    expect(tracks.find((t) => t.catalogTrackId === 'y-ok-year')?.releaseYear).toBe(2024);
+  });
 });
