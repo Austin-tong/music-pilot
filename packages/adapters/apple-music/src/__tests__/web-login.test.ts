@@ -42,6 +42,12 @@ class FakeCdpWebSocket implements CdpWebSocketLike {
       data: JSON.stringify({ method, params })
     });
   }
+
+  emitCdpResult(id: number, result: Record<string, unknown>): void {
+    this.emit('message', {
+      data: JSON.stringify({ id, result })
+    });
+  }
 }
 
 describe('AppleMusicWebLoginManager', () => {
@@ -297,5 +303,329 @@ describe('AppleMusicWebLoginManager', () => {
     expect(childExited).toBe(true);
     expect(cancelDone).toBe(true);
     expect(closeAllDone).toBe(true);
+  });
+
+  it('真机根因 1/2：amp-api-edge.music.apple.com + Media-User-Token 请求头捕获成功并落盘', async () => {
+    const ws = new FakeCdpWebSocket();
+    const closeSpy = vi.fn(() => Promise.resolve());
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 5001, wsEndpoint: 'ws://127.0.0.1:5001/fake', close: closeSpy })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0,
+      checkAuth: vi.fn(() =>
+        Promise.resolve({ valid: true, accountLabel: 'us', expiresAt: null })
+      ),
+      onConfirmed: confirmedSpy
+    });
+
+    const startState = await manager.startSession('user-edge');
+    ws.emit('open', {});
+
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/me/storefront',
+        headers: {
+          authorization: 'Bearer edge_dev_secret_123',
+          'media-user-token': 'edge_media_user_secret_456'
+        }
+      }
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-edge', startState.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
+    expect(confirmedSpy).toHaveBeenCalledWith(
+      'user-edge',
+      expect.objectContaining({
+        developerToken: 'edge_dev_secret_123',
+        mediaUserToken: 'edge_media_user_secret_456',
+        storefront: 'us'
+      }),
+      expect.objectContaining({ valid: true, accountLabel: 'us' }),
+      expect.objectContaining({ initialSnapshot: null })
+    );
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('真机根因 1/2：cookie 请求头解析独立 media-user-token 且拒绝非 Apple 域名', async () => {
+    const ws = new FakeCdpWebSocket();
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 5002, wsEndpoint: 'ws://127.0.0.1:5002/fake', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0,
+      checkAuth: vi.fn(() =>
+        Promise.resolve({ valid: true, accountLabel: 'jp', expiresAt: null })
+      ),
+      onConfirmed: confirmedSpy
+    });
+
+    const startState = await manager.startSession('user-cookie');
+    ws.emit('open', {});
+
+    // 非 Apple 域名不得被捕获
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.evil.example.com/v1/catalog/jp/songs/1',
+        headers: {
+          Authorization: 'Bearer evil_dev',
+          'Media-User-Token': 'evil_mut'
+        }
+      }
+    });
+    expect(confirmedSpy).not.toHaveBeenCalled();
+
+    // 真实边缘域 + URL 编码 cookie（含干扰键名 x-media-user-token）
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-media.music.apple.com/v1/catalog/jp/songs/1',
+        headers: {
+          Authorization: 'Bearer real_dev_token',
+          cookie: 'x-media-user-token=wrong; media-user-token=encoded%2Btok%3D%3D; other=1'
+        }
+      }
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-cookie', startState.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
+    expect(confirmedSpy).toHaveBeenCalledWith(
+      'user-cookie',
+      expect.objectContaining({
+        developerToken: 'real_dev_token',
+        mediaUserToken: 'encoded+tok==',
+        storefront: 'jp'
+      }),
+      expect.anything(),
+      expect.anything()
+    );
+  });
+
+  it('真机根因 1：Network.getCookies 返回 media-user-token + 已有 Authorization 无需等跳转即捕获成功', async () => {
+    const ws = new FakeCdpWebSocket();
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 5003, wsEndpoint: 'ws://127.0.0.1:5003/fake', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 60_000,
+      checkAuth: vi.fn(() =>
+        Promise.resolve({ valid: true, accountLabel: 'us', expiresAt: null })
+      ),
+      onConfirmed: confirmedSpy
+    });
+
+    const startState = await manager.startSession('user-poll');
+    ws.emit('open', {});
+
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/catalog/us/recommendations',
+        headers: {
+          Authorization: 'Bearer bearer_from_home'
+        }
+      }
+    });
+
+    const getCookiesCmd = ws.sent.find((cmd) => cmd['method'] === 'Network.getCookies');
+    expect(getCookiesCmd).toBeDefined();
+    expect(getCookiesCmd?.['params']).toEqual({
+      urls: [
+        'https://music.apple.com',
+        'https://amp-api.music.apple.com',
+        'https://amp-api-edge.music.apple.com'
+      ]
+    });
+
+    ws.emitCdpResult(getCookiesCmd?.['id'] as number, {
+      cookies: [
+        { name: 'other', value: 'skip' },
+        { name: 'media-user-token', value: 'cookie_mut_secret_789' }
+      ]
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-poll', startState.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
+    expect(confirmedSpy).toHaveBeenCalledWith(
+      'user-poll',
+      expect.objectContaining({
+        developerToken: 'bearer_from_home',
+        mediaUserToken: 'cookie_mut_secret_789',
+        storefront: 'us'
+      }),
+      expect.anything(),
+      expect.anything()
+    );
+  });
+
+  it('真机根因 3：open 时通过 Target.getTargets 主动附加已存在页面，并为 worker/iframe/service_worker 启用 Network.enable', async () => {
+    const ws = new FakeCdpWebSocket();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 5004, wsEndpoint: 'ws://127.0.0.1:5004/fake', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0
+    });
+
+    const startState = await manager.startSession('user-targets');
+    ws.emit('open', {});
+
+    const getTargetsCmd = ws.sent.find((cmd) => cmd['method'] === 'Target.getTargets');
+    expect(getTargetsCmd).toBeDefined();
+
+    ws.emitCdpResult(getTargetsCmd?.['id'] as number, {
+      targetInfos: [
+        { targetId: 'page-existing-1', type: 'page', url: 'https://music.apple.com/us/home' },
+        { targetId: 'bg-ext-1', type: 'background_page', url: 'chrome-extension://abc' }
+      ]
+    });
+
+    const attachCmd = ws.sent.find(
+      (cmd) =>
+        cmd['method'] === 'Target.attachToTarget' &&
+        (cmd['params'] as Record<string, unknown> | undefined)?.['targetId'] === 'page-existing-1'
+    );
+    expect(attachCmd).toBeDefined();
+    expect(attachCmd?.['params']).toEqual({ targetId: 'page-existing-1', flatten: true });
+
+    ws.emitCdpEvent('Target.attachedToTarget', {
+      sessionId: 'sess-worker',
+      targetInfo: { targetId: 'worker-1', type: 'service_worker', url: 'https://music.apple.com/sw.js' }
+    });
+    ws.emitCdpEvent('Target.attachedToTarget', {
+      sessionId: 'sess-iframe',
+      targetInfo: { targetId: 'iframe-1', type: 'iframe', url: 'https://music.apple.com/frame' }
+    });
+
+    expect(
+      ws.sent.some((cmd) => cmd['method'] === 'Network.enable' && cmd['sessionId'] === 'sess-worker')
+    ).toBe(true);
+    expect(
+      ws.sent.some((cmd) => cmd['method'] === 'Page.enable' && cmd['sessionId'] === 'sess-worker')
+    ).toBe(false);
+    expect(
+      ws.sent.some((cmd) => cmd['method'] === 'Network.enable' && cmd['sessionId'] === 'sess-iframe')
+    ).toBe(true);
+
+    await manager.cancelSession('user-targets', startState.sessionId);
+  });
+
+  it('回归 #50a：启动耗时 180ms（timeoutMs=300ms）且不轮询，checkAuth 在 expiresAt+60ms 返回 -> onConfirmed 0 次且终态 expired', async () => {
+    let fakeNow = 1_000;
+    const ws = new FakeCdpWebSocket();
+    const confirmedSpy = vi.fn();
+    let resolveCheckAuth!: (v: { valid: boolean; accountLabel: string; expiresAt: null }) => void;
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        fakeNow += 180;
+        return { pid: 6001, wsEndpoint: 'ws://127.0.0.1:6001/a', close: () => Promise.resolve() };
+      },
+      createWebSocket: () => ws,
+      timeoutMs: 300,
+      nudgeDelayMs: 0,
+      now: () => fakeNow,
+      checkAuth: () =>
+        new Promise((resolve) => {
+          resolveCheckAuth = resolve;
+        }),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-50a');
+    expect(session.expiresAt).toBe(1_300);
+
+    ws.emit('open', {});
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/catalog/us/songs/1',
+        headers: {
+          Authorization: 'Bearer dev_50a',
+          'Media-User-Token': 'mut_50a'
+        }
+      }
+    });
+
+    // 模拟不轮询 getSession，校验直到 expiresAt + 60ms 才返回成功
+    fakeNow = session.expiresAt + 60;
+    resolveCheckAuth({ valid: true, accountLabel: 'us', expiresAt: null });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(0);
+    const finalState = manager.getSession('user-50a', session.sessionId);
+    expect(finalState?.status).toBe('expired');
+    expect(finalState?.message).toContain('一键打开网页登录');
+  });
+
+  it('回归 #50b（对照）：启动耗时 180ms（timeoutMs=300ms），checkAuth 在 expiresAt-60ms 返回 -> onConfirmed 1 次且终态 confirmed', async () => {
+    let fakeNow = 2_000;
+    const ws = new FakeCdpWebSocket();
+    const confirmedSpy = vi.fn();
+    let resolveCheckAuth!: (v: { valid: boolean; accountLabel: string; expiresAt: null }) => void;
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        fakeNow += 180;
+        return { pid: 6002, wsEndpoint: 'ws://127.0.0.1:6002/b', close: () => Promise.resolve() };
+      },
+      createWebSocket: () => ws,
+      timeoutMs: 300,
+      nudgeDelayMs: 0,
+      now: () => fakeNow,
+      checkAuth: () =>
+        new Promise((resolve) => {
+          resolveCheckAuth = resolve;
+        }),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-50b');
+    expect(session.expiresAt).toBe(2_300);
+
+    ws.emit('open', {});
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/catalog/us/songs/1',
+        headers: {
+          Authorization: 'Bearer dev_50b',
+          'Media-User-Token': 'mut_50b'
+        }
+      }
+    });
+
+    fakeNow = session.expiresAt - 60;
+    resolveCheckAuth({ valid: true, accountLabel: 'us', expiresAt: null });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-50b', session.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
   });
 });
