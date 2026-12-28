@@ -28,6 +28,7 @@ import {
   generateDeviceIdentity,
   isQishuiDeviceIdentity,
   loadOrCreateQishuiDeviceIdentity,
+  parseBaselineCursor,
   parseQishuiCredentials,
   serializeQishuiCredentials,
   type QishuiDeviceIdentity,
@@ -1007,37 +1008,52 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         };
       }
 
-      // 确认登录成功：加密保存凭据，并立即执行 baseline-only 建立基线游标
+      // 轮询期间同步可能已推进，确认后才读取游标。会话和设备均不能标识平台账号。
       qrSessions.delete(params.sessionId);
       const now = Date.now();
+      const existing = deps.vaultStore.getAccount(userId, 'qishui');
+      const previousId = existing && parseQishuiCredentials(existing.credentials)?.platformUserId;
+      const currentId = poll.credentials.platformUserId;
+      const switched = previousId && currentId && previousId !== currentId;
+      // SQLite 对 null 保留旧值。换号时用适配器解析为无基线的标记隔离旧进度，
+      // 即使首次拉取失败，后续巡检也只会建立新基线。
+      const cursor = switched && existing?.cursor ? '{"mode":"pending"}' : existing?.cursor ?? null;
       const plaintextCredentials = serializeQishuiCredentials(poll.credentials);
-      let account = deps.vaultStore.saveAccount({
-        userId,
-        platform: 'qishui',
-        status: 'connected',
-        plaintextCredentials,
-        cursor: null,
-        lastVerifiedAt: now,
-        now
-      });
+      const saveConnected = (nextCursor: string | null) =>
+        deps.vaultStore.saveAccount({
+          userId,
+          platform: 'qishui',
+          status: 'connected',
+          plaintextCredentials,
+          cursor: nextCursor,
+          lastVerifiedAt: now,
+          now
+        });
 
-      let baselineEstablished = false;
+      const saved = saveConnected(cursor);
+      let account: PlatformAccount | DecryptedPlatformAccount = saved;
+      let baselineEstablished = parseBaselineCursor(saved.cursor) !== null;
       let baselineWarning: string | null = null;
       try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
-        if (decrypted) {
-          const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
-          account = deps.vaultStore.saveAccount({
-            id: account.id,
-            userId,
-            platform: 'qishui',
-            status: 'connected',
-            plaintextCredentials,
-            cursor: baseline.nextCursor,
-            lastVerifiedAt: now,
-            now
-          });
-          baselineEstablished = true;
+        if (!baselineEstablished) {
+          const baseline = await qishuiSourceAdapter.fetchLikesSince(
+            { ...saved, credentials: plaintextCredentials, cursor: null },
+            null
+          );
+          // 等待上游时可能已完成同步或再次重连，迟到的基线不能回写旧快照。
+          const latest = deps.vaultStore.getAccount(userId, 'qishui');
+          if (
+            latest?.id === saved.id &&
+            latest.updatedAt === saved.updatedAt &&
+            latest.credentials === plaintextCredentials &&
+            latest.cursor === saved.cursor &&
+            latest.status === saved.status
+          ) {
+            account = saveConnected(baseline.nextCursor);
+          } else if (latest) {
+            account = latest;
+          }
+          baselineEstablished = parseBaselineCursor(account.cursor) !== null;
         }
       } catch (error) {
         const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';

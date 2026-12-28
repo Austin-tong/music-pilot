@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AesGcmSecretCipher,
+  AuthExpiredError,
   DEFAULT_SCHEDULER_INTERVAL_MS,
   DefaultTrackResolver,
   OpenSourceEntitlementGate,
@@ -17,11 +18,20 @@ import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
   loadOrCreateQishuiDeviceIdentity,
+  parseBaselineCursor,
   serializeQishuiCredentials
 } from '../../../adapters/qishui/src/index.js';
 import { createServer } from '../server.js';
 
 const MOCK_SESSION_ID = 'loopback_secret_session_42';
+
+async function scan(app: ReturnType<typeof createServer>) {
+  const start = await app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+  const { sessionId } = start.json<{ sessionId: string }>();
+  const response = await app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+  expect(response.statusCode).toBe(200);
+  return response.json<unknown>();
+}
 
 interface MockTrack {
   id: string;
@@ -344,7 +354,46 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       expect(deltaElapsedMs).toBeLessThan(50);
       expect(elapsedMs).toBeLessThan(200);
 
-      // 6. 确认无残留定时器
+      // 6. A 已同步，B 在授权过期期间新增。扫码恢复后只能捕获一次 B。
+      const account = () => vaultStore.getAccount('local-user', 'qishui');
+      const cursorA = account()?.cursor ?? null;
+      expect(parseBaselineCursor(cursorA)?.anchorTrackId).toBe('new-3');
+      vi.spyOn(qishuiSourceAdapter, 'fetchLikesSince').mockRejectedValueOnce(
+        new AuthExpiredError('qishui', '模拟授权过期')
+      );
+      virtualNow += DEFAULT_SCHEDULER_INTERVAL_MS;
+      expect((await scheduler.tickSource('qishui')).status).toBe('auth_expired');
+      expect(account()?.status).toBe('expired');
+      expect(scheduler.getState('qishui')?.paused).toBe(true);
+      const deliveries = vi.spyOn(targetAdapter, 'addToLibrary');
+      likedTracks.unshift({
+        id: 'pending-4',
+        name: '待同步歌曲',
+        artists: [{ name: '歌手丁' }],
+        album: { name: '待同步专辑' },
+        duration: 180,
+        isrc: 'CND012400004'
+      });
+      collectionRequestCount = 0;
+      expect.soft(await scan(app)).toMatchObject({
+        status: 'confirmed',
+        baselineEstablished: true,
+        baselineWarning: null,
+        account: { status: 'connected', cursor: cursorA }
+      });
+      expect.soft(account()?.cursor).toBe(cursorA);
+      expect.soft(collectionRequestCount).toBe(0);
+      expect(scheduler.getState('qishui')?.paused).toBe(false);
+      expect.soft((await scheduler.tickSource('qishui')).fetchedCount).toBe(1);
+      expect(parseBaselineCursor(account()?.cursor ?? null)?.anchorTrackId).toBe('pending-4');
+      virtualNow += DEFAULT_SCHEDULER_INTERVAL_MS;
+      expect((await scheduler.tickSource('qishui')).fetchedCount).toBe(0);
+      expect.soft(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(4);
+      expect(deliveries.mock.calls.filter(
+        ([, id]) => id === 'am-pending-4'
+      )).toHaveLength(1);
+
+      // 7. 确认无残留定时器
       await scheduler.stop();
       expect(scheduler.getActiveTimerCount()).toBe(0);
     } finally {
@@ -354,6 +403,72 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       await new Promise<void>((resolve) => {
         mockServer.close(() => resolve());
       });
+    }
+  });
+
+  it('扫码可识别换号时隔离旧锚点，基线失败后可重试，迟到结果不覆盖同步进度', async () => {
+    const vaultStore = new SqliteVaultStore({
+      dbPath: ':memory:',
+      cipher: AesGcmSecretCipher.fromBase64Key(Buffer.alloc(32, 1).toString('base64'))
+    });
+    const qishuiQrClient = new QishuiQrLoginClient({
+      fetchImpl: () => Promise.resolve(Response.json({
+        message: 'success', data: { error_code: 0, token: 'mock-token' }
+      }))
+    });
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: vi.fn() });
+    const app = createServer({
+      vaultStore,
+      syncPipeline: new SyncPipeline({
+        vaultStore,
+        trackResolver: new DefaultTrackResolver({ vaultStore }),
+        entitlementGate: new OpenSourceEntitlementGate()
+      }),
+      qishuiQrClient,
+      qishuiSourceAdapter
+    });
+    const credentials = {
+      sessionId: MOCK_SESSION_ID,
+      cookie: `sessionid=${MOCK_SESSION_ID}`,
+      platformUserId: 'new-user',
+      device: { deviceId: '1', installId: '2', aid: '386088' }
+    };
+    vi.spyOn(qishuiQrClient, 'pollQrLogin').mockResolvedValue({
+      status: 'confirmed', message: '登录成功', credentials
+    });
+    const fetchLikes = vi.spyOn(qishuiSourceAdapter, 'fetchLikesSince')
+      .mockRejectedValueOnce(new Error('模拟基线失败'))
+      .mockImplementationOnce((account, cursor) => {
+        expect(cursor).toBeNull();
+        vaultStore.saveAccount({
+          userId: account.userId,
+          platform: 'qishui',
+          status: 'connected',
+          plaintextCredentials: account.credentials,
+          cursor: 'newer',
+          now: account.updatedAt
+        });
+        return Promise.resolve({ items: [], nextCursor: 'late', hasMore: false });
+      });
+    try {
+      vaultStore.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: serializeQishuiCredentials({ ...credentials, platformUserId: 'old-user' }),
+        cursor: 'old'
+      });
+      expect(await scan(app)).toMatchObject({
+        status: 'confirmed', baselineEstablished: false, baselineWarning: '汽水基线拉取暂时失败，稍后会自动重试'
+      });
+      expect(parseBaselineCursor(vaultStore.getAccount('local-user', 'qishui')?.cursor ?? null)).toBeNull();
+      expect(await scan(app)).toMatchObject({ baselineEstablished: true, account: { cursor: 'newer' } });
+      expect(await scan(app)).toMatchObject({ baselineEstablished: true, account: { cursor: 'newer' } });
+      expect(fetchLikes).toHaveBeenCalledTimes(2);
+      expect(vaultStore.getAccount('local-user', 'qishui')?.cursor).toBe('newer');
+    } finally {
+      await app.close();
+      vaultStore.close();
     }
   });
 
@@ -784,6 +899,7 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       expect(res2.body).not.toContain(bareSessionSecret);
       expect(capturedCookies[capturedCookies.length - 1]).toBe(`sessionid=${bareSessionSecret}`);
       const stored2 = vaultStore.listAccounts('local-user').find((a) => a.platform === 'qishui');
+      expect(stored2?.cursor).toBe(body1.connection.cursor);
       expect(stored2?.encryptedCredentials.startsWith('v1:')).toBe(true);
       expect(stored2?.encryptedCredentials).not.toContain(bareSessionSecret);
     } finally {
