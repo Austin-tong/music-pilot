@@ -24,6 +24,7 @@ import {
 import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
+  isQishuiDeviceIdentity,
   parseQishuiCredentials,
   serializeQishuiCredentials,
   type QishuiDeviceIdentity,
@@ -107,6 +108,8 @@ export interface ServerDependencies {
   targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
   qishuiQrClient?: QishuiQrLoginClient;
   qishuiSourceAdapter?: QishuiSourceAdapter;
+  /** 可选本机数据目录（用于持久化汽水设备指纹等运行态文件） */
+  dataDir?: string;
   qqQrClient?: QqQrLoginClient;
   qqSourceAdapter?: QqMusicSourceAdapter;
   neteaseQrClient?: NeteaseQrLoginClient;
@@ -324,7 +327,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const defaultUserId = deps.defaultUserId ?? 'local-user';
   const sourceAdapters = toAdapterMap(deps.sourceAdapters);
   const targetAdapters = toAdapterMap(deps.targetAdapters);
-  const qishuiQrClient = deps.qishuiQrClient ?? new QishuiQrLoginClient();
+  const qishuiQrClient =
+    deps.qishuiQrClient ??
+    new QishuiQrLoginClient(deps.dataDir ? { dataDir: deps.dataDir } : {});
   const registeredQishui = sourceAdapters.get('qishui');
   const qishuiSourceAdapter =
     deps.qishuiSourceAdapter ??
@@ -932,8 +937,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   app.post('/v1/connections/qishui/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const existing = deps.vaultStore.getAccount(userId, 'qishui');
-    const existingDevice: QishuiDeviceIdentity | undefined = existing
+    const parsedDevice = existing
       ? parseQishuiCredentials(existing.credentials)?.device
+      : undefined;
+    const existingDevice: QishuiDeviceIdentity | undefined = isQishuiDeviceIdentity(parsedDevice)
+      ? parsedDevice
       : undefined;
 
     const session = await qishuiQrClient.startQrLogin(existingDevice);
@@ -961,7 +969,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         status: 'waiting',
         message: '扫码状态确认中，请勿重复轮询',
         retryAfterMs: 1_000,
-        cooling: true
+        cooling: false
       });
     }
 

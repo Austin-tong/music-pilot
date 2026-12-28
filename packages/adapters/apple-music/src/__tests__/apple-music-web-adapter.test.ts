@@ -116,6 +116,7 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
     expect(init?.method).toBe('GET');
     const headers = init?.headers as Record<string, string>;
     expect(headers['Authorization']).toBe(`Bearer ${DEV_TOKEN}`);
+    expect(headers['Media-User-Token']).toBe(USER_TOKEN);
     expect(headers['Music-User-Token']).toBe(USER_TOKEN);
     expect(headers['Origin']).toBe('https://music.apple.com');
     expect(headers['Referer']).toBe('https://music.apple.com/');

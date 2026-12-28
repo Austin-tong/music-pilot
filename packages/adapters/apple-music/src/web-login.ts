@@ -25,7 +25,33 @@ export const DEFAULT_APPLE_MUSIC_LOGIN_URL = 'https://music.apple.com';
 export const DEFAULT_WEB_LOGIN_TIMEOUT_MS = 3 * 60_000;
 export const DEFAULT_APPLE_MUSIC_DATA_DIR = join(homedir(), '.music-pilot');
 
-const DEFAULT_API_HOSTS = new Set(['amp-api.music.apple.com', 'api.music.apple.com']);
+const DEFAULT_API_HOSTS = new Set([
+  'amp-api.music.apple.com',
+  'amp-api-edge.music.apple.com',
+  'api.music.apple.com'
+]);
+const EDGE_API_HOST_RE = /^amp-api(?:-[a-z0-9-]+)?\.music\.apple\.com$/i;
+const COOKIE_POLL_URLS = [
+  'https://music.apple.com',
+  'https://amp-api.music.apple.com',
+  'https://amp-api-edge.music.apple.com'
+];
+const COOKIE_POLL_INTERVAL_MS = 1_500;
+const MAX_ALLOWED_REQUEST_IDS = 512;
+const WEB_LOGIN_TIMEOUT_MESSAGE = '网页登录等待超时，请重新点击「一键打开网页登录」';
+const ATTACHABLE_NETWORK_TARGET_TYPES = new Set(['page', 'iframe', 'worker', 'service_worker']);
+const EXTRACT_DEV_TOKEN_EXPRESSION = `(() => {
+  try {
+    const meta = document.querySelector('meta[name="desktop-music-app/config/environment"]');
+    const content = meta && meta.getAttribute('content');
+    if (!content) return null;
+    const parsed = JSON.parse(decodeURIComponent(content));
+    const token = parsed && parsed.MEDIA_API && parsed.MEDIA_API.token;
+    return typeof token === 'string' && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+})()`;
 const STOREFRONT_CODE_RE = /^[a-z]{2}$/;
 const CATALOG_PATH_RE = /\/v1\/catalog\/([a-z]{2})(?:\/|$|\?)/i;
 const PAGE_STOREFRONT_RE = /^https?:\/\/music\.apple\.com\/([a-z]{2})(?:\/|$|\?)/i;
@@ -345,6 +371,44 @@ function readHeaderCaseInsensitive(headers: Record<string, unknown>, targetName:
   return null;
 }
 
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function extractCookieValue(cookieHeader: string | null, targetName: string): string | null {
+  if (!cookieHeader) {
+    return null;
+  }
+  const lowerTarget = targetName.toLowerCase();
+  for (const pair of cookieHeader.split(';')) {
+    const eqIndex = pair.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+    const key = pair.slice(0, eqIndex).trim().toLowerCase();
+    if (key !== lowerTarget) {
+      continue;
+    }
+    const rawValue = pair.slice(eqIndex + 1).trim();
+    if (!rawValue) {
+      continue;
+    }
+    const unquoted =
+      rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')
+        ? rawValue.slice(1, -1)
+        : rawValue;
+    const decoded = safeDecodeUriComponent(unquoted).trim();
+    if (decoded.length > 0) {
+      return decoded;
+    }
+  }
+  return null;
+}
+
 function extractBearerToken(authHeader: string | null): string | null {
   if (!authHeader) {
     return null;
@@ -391,6 +455,7 @@ interface InternalWebLoginSession {
   ws: CdpWebSocketLike | null;
   timer: ReturnType<typeof setTimeout> | null;
   nudgeTimer: ReturnType<typeof setTimeout> | null;
+  cookiePollTimer: ReturnType<typeof setInterval> | null;
   cleanupStarted: boolean;
   cleanupPromise: Promise<void> | null;
   finalizing: boolean;
@@ -398,6 +463,8 @@ interface InternalWebLoginSession {
   capturedMediaUserToken: string | null;
   capturedStorefront: string | null;
   attachedPageSessionIds: Set<string>;
+  attachedTargetIds: Set<string>;
+  allowedRequestIds: Set<string>;
 }
 
 /**
@@ -486,13 +553,16 @@ export class AppleMusicWebLoginManager {
       ws: null,
       timer: null,
       nudgeTimer: null,
+      cookiePollTimer: null,
       cleanupStarted: false,
       cleanupPromise: null,
       finalizing: false,
       capturedDeveloperToken: null,
       capturedMediaUserToken: null,
       capturedStorefront: null,
-      attachedPageSessionIds: new Set()
+      attachedPageSessionIds: new Set(),
+      attachedTargetIds: new Set(),
+      allowedRequestIds: new Set()
     };
 
     this.sessions.set(sessionId, session);
@@ -529,13 +599,21 @@ export class AppleMusicWebLoginManager {
       return this.toPublicState(session);
     }
 
+    const remainingMs = Math.max(0, session.expiresAt - this.now());
+    if (remainingMs === 0) {
+      session.status = 'expired';
+      session.message = WEB_LOGIN_TIMEOUT_MESSAGE;
+      await this.cleanupSessionResources(session);
+      return this.toPublicState(session);
+    }
+
     session.timer = setTimeout(() => {
       if (session.status === 'waiting') {
         session.status = 'expired';
-        session.message = '网页登录等待超时，请重新点击「一键网页登录续期」';
+        session.message = WEB_LOGIN_TIMEOUT_MESSAGE;
         void this.cleanupSessionResources(session);
       }
-    }, this.timeoutMs);
+    }, remainingMs);
     session.timer.unref?.();
 
     this.attachCdpListener(session, browserHandle.wsEndpoint);
@@ -547,11 +625,7 @@ export class AppleMusicWebLoginManager {
     if (!session || session.userId !== userId) {
       return null;
     }
-    if (session.status === 'waiting' && this.now() >= session.expiresAt) {
-      session.status = 'expired';
-      session.message = '网页登录等待超时，请重新点击「一键网页登录续期」';
-      void this.cleanupSessionResources(session);
-    }
+    this.expireIfPastDeadline(session);
     return this.toPublicState(session);
   }
 
@@ -584,18 +658,47 @@ export class AppleMusicWebLoginManager {
     };
   }
 
+  private isSessionActive(session: InternalWebLoginSession): boolean {
+    return (
+      session.status === 'waiting' &&
+      !session.cleanupStarted &&
+      this.now() < session.expiresAt
+    );
+  }
+
+  private expireIfPastDeadline(session: InternalWebLoginSession): boolean {
+    if (session.status === 'waiting' && this.now() >= session.expiresAt) {
+      session.status = 'expired';
+      session.message = WEB_LOGIN_TIMEOUT_MESSAGE;
+      void this.cleanupSessionResources(session);
+      return true;
+    }
+    return false;
+  }
+
   private attachCdpListener(session: InternalWebLoginSession, wsEndpoint: string): void {
     const ws = this.createWebSocket(wsEndpoint);
     session.ws = ws;
 
     let nextCmdId = 1;
-    const sendCdp = (method: string, params: Record<string, unknown> = {}, cdpSessionId?: string) => {
+    const pendingCommands = new Map<number, 'getTargets' | 'getCookies' | 'extractDevToken'>();
+
+    const sendCdp = (
+      method: string,
+      params: Record<string, unknown> = {},
+      cdpSessionId?: string,
+      trackAs?: 'getTargets' | 'getCookies' | 'extractDevToken'
+    ) => {
       if (session.cleanupStarted || session.status !== 'waiting') {
         return;
       }
       try {
+        const id = nextCmdId++;
+        if (trackAs) {
+          pendingCommands.set(id, trackAs);
+        }
         const payload: Record<string, unknown> = {
-          id: nextCmdId++,
+          id,
           method,
           params
         };
@@ -608,25 +711,82 @@ export class AppleMusicWebLoginManager {
       }
     };
 
-    const enableOnTarget = (cdpSessionId: string) => {
-      if (!session.attachedPageSessionIds.has(cdpSessionId)) {
-        session.attachedPageSessionIds.add(cdpSessionId);
+    const requestCookies = (cdpSessionId?: string) => {
+      if (session.capturedMediaUserToken || !this.isSessionActive(session) || session.finalizing) {
+        return;
       }
+      sendCdp('Network.getCookies', { urls: COOKIE_POLL_URLS }, cdpSessionId, 'getCookies');
+    };
+
+    const requestDevTokenFallback = (cdpSessionId: string) => {
+      if (session.capturedDeveloperToken || !this.isSessionActive(session) || session.finalizing) {
+        return;
+      }
+      sendCdp(
+        'Runtime.evaluate',
+        {
+          expression: EXTRACT_DEV_TOKEN_EXPRESSION,
+          returnByValue: true
+        },
+        cdpSessionId,
+        'extractDevToken'
+      );
+    };
+
+    const enableOnTarget = (cdpSessionId: string, targetType: string) => {
       sendCdp('Network.enable', {}, cdpSessionId);
-      sendCdp('Page.enable', {}, cdpSessionId);
+      if (targetType === '' || targetType === 'page') {
+        session.attachedPageSessionIds.add(cdpSessionId);
+        sendCdp('Page.enable', {}, cdpSessionId);
+        requestCookies(cdpSessionId);
+        requestDevTokenFallback(cdpSessionId);
+      }
     };
 
     ws.addEventListener('open', () => {
+      if (this.expireIfPastDeadline(session)) {
+        return;
+      }
       sendCdp('Target.setAutoAttach', {
         autoAttach: true,
         waitForDebuggerOnStart: false,
         flatten: true
       });
+      sendCdp('Target.getTargets', {}, undefined, 'getTargets');
       sendCdp('Network.enable', {});
+      requestCookies();
+
+      // 主动轮询已登录 Cookie，避免持久化 Profile 已处于登录态时长时间空等
+      session.cookiePollTimer = setInterval(() => {
+        if (this.expireIfPastDeadline(session)) {
+          return;
+        }
+        if (session.status !== 'waiting' || session.finalizing) {
+          return;
+        }
+        if (!session.capturedMediaUserToken) {
+          if (session.attachedPageSessionIds.size > 0) {
+            for (const pageSessionId of session.attachedPageSessionIds) {
+              requestCookies(pageSessionId);
+            }
+          } else {
+            requestCookies();
+          }
+        }
+        if (!session.capturedDeveloperToken) {
+          for (const pageSessionId of session.attachedPageSessionIds) {
+            requestDevTokenFallback(pageSessionId);
+          }
+        }
+      }, COOKIE_POLL_INTERVAL_MS);
+      session.cookiePollTimer.unref?.();
 
       // 若使用持久化目录且用户已登录但未触发 amp-api 请求，短暂等待后温和导航到资料库页以唤醒请求
       if (this.nudgeDelayMs > 0) {
         session.nudgeTimer = setTimeout(() => {
+          if (this.expireIfPastDeadline(session)) {
+            return;
+          }
           if (session.status !== 'waiting' || session.finalizing) {
             return;
           }
@@ -641,6 +801,9 @@ export class AppleMusicWebLoginManager {
     });
 
     ws.addEventListener('message', (event) => {
+      if (this.expireIfPastDeadline(session)) {
+        return;
+      }
       if (session.status !== 'waiting' || session.finalizing) {
         return;
       }
@@ -652,6 +815,67 @@ export class AppleMusicWebLoginManager {
       try {
         msg = JSON.parse(raw) as Record<string, unknown>;
       } catch {
+        return;
+      }
+
+      if (typeof msg['id'] === 'number') {
+        const commandKind = pendingCommands.get(msg['id']);
+        pendingCommands.delete(msg['id']);
+        const result =
+          msg['result'] && typeof msg['result'] === 'object' && !Array.isArray(msg['result'])
+            ? (msg['result'] as Record<string, unknown>)
+            : null;
+        if (!commandKind || !result) {
+          return;
+        }
+        if (commandKind === 'getTargets') {
+          const targetInfos = Array.isArray(result['targetInfos']) ? result['targetInfos'] : [];
+          for (const entry of targetInfos) {
+            if (!entry || typeof entry !== 'object') {
+              continue;
+            }
+            const info = entry as Record<string, unknown>;
+            const targetId = typeof info['targetId'] === 'string' ? info['targetId'] : '';
+            const targetType = typeof info['type'] === 'string' ? info['type'] : '';
+            if (targetType === 'page' && targetId && !session.attachedTargetIds.has(targetId)) {
+              session.attachedTargetIds.add(targetId);
+              sendCdp('Target.attachToTarget', { targetId, flatten: true });
+            }
+          }
+          return;
+        }
+        if (commandKind === 'getCookies') {
+          const cookies = Array.isArray(result['cookies']) ? result['cookies'] : [];
+          for (const entry of cookies) {
+            if (!entry || typeof entry !== 'object') {
+              continue;
+            }
+            const cookie = entry as Record<string, unknown>;
+            const name = typeof cookie['name'] === 'string' ? cookie['name'].toLowerCase() : '';
+            const value = typeof cookie['value'] === 'string' ? cookie['value'].trim() : '';
+            if (name === 'media-user-token' && value.length > 0) {
+              const decoded = safeDecodeUriComponent(value).trim();
+              if (decoded.length > 0) {
+                session.capturedMediaUserToken = decoded;
+                this.maybeFinalizeCredentials(session);
+                break;
+              }
+            }
+          }
+          return;
+        }
+        if (commandKind === 'extractDevToken') {
+          const evalResult =
+            result['result'] && typeof result['result'] === 'object'
+              ? (result['result'] as Record<string, unknown>)
+              : null;
+          const value = typeof evalResult?.['value'] === 'string' ? evalResult['value'].trim() : '';
+          if (value.length > 0 && !session.capturedDeveloperToken) {
+            session.capturedDeveloperToken = value;
+            this.maybeFinalizeCredentials(session);
+          }
+          return;
+        }
         return;
       }
 
@@ -671,16 +895,23 @@ export class AppleMusicWebLoginManager {
           params['targetInfo'] && typeof params['targetInfo'] === 'object'
             ? (params['targetInfo'] as Record<string, unknown>)
             : null;
+        const targetId = typeof targetInfo?.['targetId'] === 'string' ? targetInfo['targetId'] : '';
         const targetType = typeof targetInfo?.['type'] === 'string' ? targetInfo['type'] : '';
         const targetUrl = typeof targetInfo?.['url'] === 'string' ? targetInfo['url'] : '';
+        if (targetId) {
+          session.attachedTargetIds.add(targetId);
+        }
         if (targetUrl) {
           const sf = extractStorefrontFromUrl(targetUrl);
           if (sf && !session.capturedStorefront) {
             session.capturedStorefront = sf;
           }
         }
-        if (attachedSessionId && (targetType === '' || targetType === 'page')) {
-          enableOnTarget(attachedSessionId);
+        if (
+          attachedSessionId &&
+          (targetType === '' || ATTACHABLE_NETWORK_TARGET_TYPES.has(targetType))
+        ) {
+          enableOnTarget(attachedSessionId, targetType);
         }
         return;
       }
@@ -701,12 +932,16 @@ export class AppleMusicWebLoginManager {
       }
 
       if (method === 'Network.requestWillBeSent') {
+        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
         const req =
           params['request'] && typeof params['request'] === 'object'
             ? (params['request'] as Record<string, unknown>)
             : null;
         const reqUrl = typeof req?.['url'] === 'string' ? req['url'] : '';
         if (reqUrl && this.isAllowedApiRequestUrl(reqUrl)) {
+          if (requestId) {
+            this.recordAllowedRequestId(session, requestId);
+          }
           const sf = extractStorefrontFromUrl(reqUrl);
           if (sf && !session.capturedStorefront) {
             session.capturedStorefront = sf;
@@ -723,11 +958,20 @@ export class AppleMusicWebLoginManager {
       }
 
       if (method === 'Network.requestWillBeSentExtraInfo') {
+        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
         const headers =
           params['headers'] && typeof params['headers'] === 'object'
             ? (params['headers'] as Record<string, unknown>)
             : null;
-        if (headers) {
+        if (!headers) {
+          return;
+        }
+        const authority =
+          readHeaderCaseInsensitive(headers, ':authority') ??
+          readHeaderCaseInsensitive(headers, 'host');
+        const allowedByRequestId = requestId.length > 0 && session.allowedRequestIds.has(requestId);
+        const allowedByHost = authority !== null && this.isAllowedApiHost(authority);
+        if (allowedByRequestId || allowedByHost) {
           this.captureHeaders(session, headers);
         }
       }
@@ -750,10 +994,36 @@ export class AppleMusicWebLoginManager {
     });
   }
 
+  private recordAllowedRequestId(session: InternalWebLoginSession, requestId: string): void {
+    session.allowedRequestIds.delete(requestId);
+    session.allowedRequestIds.add(requestId);
+    while (session.allowedRequestIds.size > MAX_ALLOWED_REQUEST_IDS) {
+      const oldest = session.allowedRequestIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      session.allowedRequestIds.delete(oldest);
+    }
+  }
+
+  private isAllowedApiHost(rawHost: string): boolean {
+    const trimmed = rawHost.trim().toLowerCase();
+    if (!trimmed) {
+      return false;
+    }
+    const hostname = trimmed.startsWith('[')
+      ? trimmed.slice(0, trimmed.indexOf(']') + 1)
+      : (trimmed.split(':')[0] ?? '');
+    if (!hostname) {
+      return false;
+    }
+    return this.allowedApiHosts.has(hostname) || EDGE_API_HOST_RE.test(hostname);
+  }
+
   private isAllowedApiRequestUrl(rawUrl: string): boolean {
     try {
       const parsed = new URL(rawUrl);
-      return this.allowedApiHosts.has(parsed.hostname.toLowerCase());
+      return this.isAllowedApiHost(parsed.hostname);
     } catch {
       return false;
     }
@@ -766,11 +1036,21 @@ export class AppleMusicWebLoginManager {
       session.capturedDeveloperToken = bearer;
     }
 
-    const mediaUserToken = readHeaderCaseInsensitive(headers, 'music-user-token');
+    const mediaUserToken =
+      readHeaderCaseInsensitive(headers, 'media-user-token') ??
+      readHeaderCaseInsensitive(headers, 'music-user-token') ??
+      extractCookieValue(readHeaderCaseInsensitive(headers, 'cookie'), 'media-user-token');
     if (mediaUserToken) {
       session.capturedMediaUserToken = mediaUserToken;
     }
 
+    this.maybeFinalizeCredentials(session);
+  }
+
+  private maybeFinalizeCredentials(session: InternalWebLoginSession): void {
+    if (this.expireIfPastDeadline(session)) {
+      return;
+    }
     if (
       session.capturedDeveloperToken &&
       session.capturedMediaUserToken &&
@@ -783,6 +1063,11 @@ export class AppleMusicWebLoginManager {
   }
 
   private async finalizeCapturedCredentials(session: InternalWebLoginSession): Promise<void> {
+    if (!this.isSessionActive(session)) {
+      this.expireIfPastDeadline(session);
+      await this.cleanupSessionResources(session);
+      return;
+    }
     const developerToken = session.capturedDeveloperToken;
     const mediaUserToken = session.capturedMediaUserToken;
     if (!developerToken || !mediaUserToken) {
@@ -801,8 +1086,9 @@ export class AppleMusicWebLoginManager {
 
     try {
       const checkResult = await this.checkAuthFn(probeCredentials);
-      // 校验返回后先检查会话是否仍处于活跃 waiting 态（期间若被取消/超时则彻底丢弃，绝不写库或翻回 confirmed）
-      if (session.status !== 'waiting' || session.cleanupStarted) {
+      // 校验返回后先检查会话是否仍处于活跃 waiting 态且未超过绝对截止时间（绝不写库或翻回 confirmed）
+      if (!this.isSessionActive(session)) {
+        this.expireIfPastDeadline(session);
         await this.cleanupSessionResources(session);
         return;
       }
@@ -842,7 +1128,7 @@ export class AppleMusicWebLoginManager {
           checkResult,
           {
             initialSnapshot: session.initialSnapshot,
-            isStillActive: () => session.status === 'waiting' && !session.cleanupStarted
+            isStillActive: () => this.isSessionActive(session)
           }
         );
         if (accepted === false) {
@@ -855,7 +1141,8 @@ export class AppleMusicWebLoginManager {
         }
       }
 
-      if (session.status !== 'waiting' || session.cleanupStarted) {
+      if (!this.isSessionActive(session)) {
+        this.expireIfPastDeadline(session);
         await this.cleanupSessionResources(session);
         return;
       }
@@ -894,6 +1181,11 @@ export class AppleMusicWebLoginManager {
         clearTimeout(session.nudgeTimer);
         session.nudgeTimer = null;
       }
+      if (session.cookiePollTimer !== null) {
+        clearInterval(session.cookiePollTimer);
+        session.cookiePollTimer = null;
+      }
+      session.allowedRequestIds.clear();
 
       if (session.ws) {
         try {

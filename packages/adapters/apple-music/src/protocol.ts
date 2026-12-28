@@ -63,6 +63,7 @@ interface AppleMusicStorefrontResponse {
 function buildHeaders(ctx: AppleMusicRequestContext): Record<string, string> {
   return {
     Authorization: `Bearer ${ctx.developerToken}`,
+    'Media-User-Token': ctx.mediaUserToken,
     'Music-User-Token': ctx.mediaUserToken,
     Origin: ctx.origin,
     Referer: `${ctx.origin}/`,

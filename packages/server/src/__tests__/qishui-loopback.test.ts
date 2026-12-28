@@ -15,7 +15,9 @@ import {
 } from '../../../core/src/index.js';
 import {
   QishuiQrLoginClient,
-  QishuiSourceAdapter
+  QishuiSourceAdapter,
+  loadOrCreateQishuiDeviceIdentity,
+  serializeQishuiCredentials
 } from '../../../adapters/qishui/src/index.js';
 import { createServer } from '../server.js';
 
@@ -447,7 +449,7 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       await enteredPoll;
       const p2 = await app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
       expect(p2.statusCode).toBe(200);
-      expect(p2.json<{ status: string; cooling: boolean }>().cooling).toBe(true);
+      expect(p2.json<{ status: string; cooling: boolean }>().cooling).toBe(false);
 
       releasePoll();
       const r1 = await p1;
@@ -535,6 +537,136 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     } finally {
       await app.close();
       vaultStore.close();
+    }
+  });
+
+  it('回归：旧版残缺设备身份在 qr/start 回退使用持久化完整 qishui-device.json，并发轮询返回 cooling: false', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'mp-qishui-legacy-device-'));
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    const persistedDevice = loadOrCreateQishuiDeviceIdentity(tempDir);
+
+    // 写入旧版残缺设备（无 msToken / verifyPortraitId，19 位旧 deviceId/installId）
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: serializeQishuiCredentials({
+        sessionId: 'old_session_id',
+        cookie: 'sessionid=old_session_id',
+        device: {
+          deviceId: '1234567890123456789',
+          installId: '9876543210987654321',
+          aid: '386088'
+        },
+        expiresAt: null
+      }),
+      cursor: null,
+      lastVerifiedAt: Date.now()
+    });
+
+    const seenDeviceIds: string[] = [];
+    const seenMsTokens: Array<string | null> = [];
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      releasePoll = resolve;
+    });
+
+    const qrFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      if (url.pathname.endsWith('/get_qrcode/')) {
+        seenDeviceIds.push(url.searchParams.get('device_id') ?? '');
+        seenMsTokens.push(url.searchParams.get('msToken'));
+        return new Response(
+          JSON.stringify({
+            message: 'success',
+            data: {
+              error_code: 0,
+              token: 'tok-fallback',
+              qrcode_index_url: 'https://api.qishui.com/qr/fallback',
+              is_frontier: false
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      await pollGate;
+      return new Response(
+        JSON.stringify({
+          message: 'success',
+          data: { error_code: 0, status: 'new' }
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const qishuiQrClient = new QishuiQrLoginClient({
+      baseUrl: 'https://api.qishui.com',
+      dataDir: tempDir,
+      fetchImpl: qrFetch,
+      minPollIntervalMs: 0
+    });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      qishuiQrClient,
+      dataDir: tempDir
+    });
+
+    try {
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/qr/start'
+      });
+      expect(startRes.statusCode).toBe(200);
+      const { sessionId } = startRes.json<{ sessionId: string }>();
+
+      // 旧版残缺设备必须被丢弃，回退使用持久化完整设备指纹
+      expect(seenDeviceIds).toEqual([persistedDevice.deviceId]);
+      expect(seenMsTokens).toEqual([persistedDevice.msToken ?? null]);
+
+      // 并发重入轮询必须返回 cooling: false（非上游限流）
+      const firstPollPromise = app.inject({
+        method: 'GET',
+        url: `/v1/connections/qishui/qr/${sessionId}`
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const secondPollRes = await app.inject({
+        method: 'GET',
+        url: `/v1/connections/qishui/qr/${sessionId}`
+      });
+      expect(secondPollRes.statusCode).toBe(200);
+      const secondBody = secondPollRes.json<{
+        status: string;
+        cooling: boolean;
+        retryAfterMs: number;
+      }>();
+      expect(secondBody.status).toBe('waiting');
+      expect(secondBody.cooling).toBe(false);
+
+      releasePoll();
+      const firstPollRes = await firstPollPromise;
+      expect(firstPollRes.statusCode).toBe(200);
+      expect(firstPollRes.json<{ status: string; cooling: boolean }>().cooling).toBe(false);
+    } finally {
+      releasePoll();
+      await app.close();
+      vaultStore.close();
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

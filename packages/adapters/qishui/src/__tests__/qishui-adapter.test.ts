@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AuthExpiredError,
@@ -6,6 +10,7 @@ import {
 } from '../../../../core/src/index.js';
 import {
   DEFAULT_MIN_POLL_INTERVAL_MS,
+  DEFAULT_QISHUI_DEVICE_FILE_NAME,
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
   QISHUI_CLIENT_VERSION_CODE,
   QISHUI_DEVICE_PLATFORM,
@@ -14,9 +19,11 @@ import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
   generateDeviceIdentity,
+  loadOrCreateQishuiDeviceIdentity,
   parseBaselineCursor,
   serializeBaselineCursor,
-  serializeQishuiCredentials
+  serializeQishuiCredentials,
+  strictQishuiDeviceIdentitySchema
 } from '../index.js';
 
 const SECRET_SESSION_ID = 'super_secret_qishui_session_99999';
@@ -42,7 +49,7 @@ function makeAccount(
 describe('QishuiQrLoginClient', () => {
   it('覆盖扫码状态机：待扫 -> 已扫 -> 302 跳转 404 捕获 sessionid -> 复用设备身份', async () => {
     let nowMs = 1_700_000_000_000;
-    const device = generateDeviceIdentity(() => '1234567890123456789');
+    const device = generateDeviceIdentity((len) => '1234567890123456789'.slice(0, len));
     const seenDeviceIds: string[] = [];
 
     const responses = [
@@ -132,12 +139,13 @@ describe('QishuiQrLoginClient', () => {
     const waiting = await client.pollQrLogin(session);
     expect(waiting.status).toBe('waiting');
 
-    // 6 秒最小轮询间隔内不发上游请求
+    // 最小轮询间隔内不发上游请求，且 cooling 必须为 false（非上游限流）
+    expect(DEFAULT_MIN_POLL_INTERVAL_MS).toBe(4_000);
     nowMs += 2_000;
     const throttled = await client.pollQrLogin(session);
     expect(throttled.status).toBe('waiting');
     if (throttled.status === 'waiting') {
-      expect(throttled.cooling).toBe(true);
+      expect(throttled.cooling).toBe(false);
       expect(throttled.retryAfterMs).toBe(DEFAULT_MIN_POLL_INTERVAL_MS - 2_000);
     }
 
@@ -212,16 +220,75 @@ describe('QishuiQrLoginClient', () => {
     const verifyRequired = await client.pollQrLogin(session);
     expect(verifyRequired.status).toBe('failed');
     expect(verifyRequired.message).toContain('2046');
+    expect(verifyRequired.message).toContain('已固定本机设备指纹');
   });
 
-  it('回归 4031：get_qrcode 与 check_qrconnect 携带最新客户端参数与 UA，上游 error_code=4031 抛脱敏 UPSTREAM_ERROR', async () => {
+  it('HTTP 429 触发限流冷却并返回 cooling: true', async () => {
+    const nowMs = 1_700_000_000_000;
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            message: 'success',
+            data: { error_code: 0, token: 'tok-429', is_frontier: false }
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response('Too Many Requests', { status: 429 })) as unknown as typeof fetch;
+
+    const client = new QishuiQrLoginClient({
+      fetchImpl,
+      now: () => nowMs
+    });
+    const session = await client.startQrLogin();
+    const res = await client.pollQrLogin(session);
+    expect(res.status).toBe('waiting');
+    if (res.status === 'waiting') {
+      expect(res.cooling).toBe(true);
+      expect(res.retryAfterMs).toBe(DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+    }
+  });
+
+  it('设备身份持久化：0600 权限、严格正则校验、跨重启复用且损坏时整份重建', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'mp-qishui-device-'));
+    try {
+      const first = loadOrCreateQishuiDeviceIdentity(tempDir);
+      expect(strictQishuiDeviceIdentitySchema.safeParse(first).success).toBe(true);
+
+      const filePath = join(tempDir, DEFAULT_QISHUI_DEVICE_FILE_NAME);
+      const mode = statSync(filePath).mode & 0o777;
+      expect(mode).toBe(0o600);
+
+      // 再次读取返回同一套设备指纹，且若权限被放宽会自动收紧至 0600
+      chmodSync(filePath, 0o644);
+      expect(statSync(filePath).mode & 0o777).toBe(0o644);
+      const second = loadOrCreateQishuiDeviceIdentity(tempDir);
+      expect(second).toEqual(first);
+      expect(statSync(filePath).mode & 0o777).toBe(0o600);
+
+      // 写入非法内容后自动整份重建
+      writeFileSync(filePath, JSON.stringify({ deviceId: 'bad', installId: 'bad', aid: '386088' }), 'utf8');
+      const rebuilt = loadOrCreateQishuiDeviceIdentity(tempDir);
+      expect(strictQishuiDeviceIdentitySchema.safeParse(rebuilt).success).toBe(true);
+      expect(rebuilt.deviceId).not.toBe('bad');
+      expect((statSync(filePath).mode & 0o777)).toBe(0o600);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('回归 4031 & 2046 指纹：携带完整护照参数、verify-portrait、trace-id 与 POST x-ss-stub', async () => {
     const capturedUrls: URL[] = [];
     const capturedHeaders: Headers[] = [];
+    const capturedBodies: Array<string | null> = [];
     const fetchImpl = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       capturedUrls.push(
         new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
       );
       capturedHeaders.push(new Headers(init?.headers));
+      capturedBodies.push(typeof init?.body === 'string' ? init.body : null);
       return Promise.resolve(
         new Response(
           JSON.stringify({
@@ -240,19 +307,42 @@ describe('QishuiQrLoginClient', () => {
 
     const client = new QishuiQrLoginClient({ fetchImpl, minPollIntervalMs: 0 });
     const session = await client.startQrLogin();
+    expect(strictQishuiDeviceIdentitySchema.safeParse(session.device).success).toBe(true);
     await client.pollQrLogin(session);
 
     for (const [idx, u] of capturedUrls.entries()) {
       expect(u.searchParams.get('version_code')).toBe(QISHUI_CLIENT_VERSION_CODE);
       expect(u.searchParams.get('device_platform')).toBe(QISHUI_DEVICE_PLATFORM);
       expect(u.searchParams.get('passport_jssdk_version')).toBe(QISHUI_PASSPORT_JSSDK_VERSION);
+      expect(u.searchParams.get('passport_jssdk_type')).toBe('normal');
       expect(u.searchParams.get('is_from_ttaccountsdk')).toBe('1');
       expect(u.searchParams.get('is_from_iesaccountsaas')).toBe('1');
+      expect(u.searchParams.get('is_new_login')).toBe('1');
+      expect(u.searchParams.get('aid')).toBe('386088');
+      expect(u.searchParams.get('language')).toBe('zh');
       expect(u.searchParams.get('account_sdk_source')).toBe('web');
+      expect(u.searchParams.get('p_js_v')).toBe('2.4.13');
+      expect(u.searchParams.get('p_js_t')).toBe('pro');
+      expect(u.searchParams.get('p_zt')).toBe('3.3.5');
+      expect(u.searchParams.get('p_ver')).toBe('1.0.29');
+      expect(u.searchParams.get('request_host')).toBe('app://resources');
+      expect(u.searchParams.get('p_bd')).toBe('1.0.0.41');
+      expect(u.searchParams.get('account_sdk_source_info')).toBe('00');
+      expect(u.searchParams.get('msToken')).toBe(session.device.msToken);
+      const bizTraceId = u.searchParams.get('biz_trace_id');
+      expect(bizTraceId).toBeTruthy();
       expect(u.searchParams.get('did')).toBe(session.device.deviceId);
       expect(u.searchParams.get('iid')).toBe(session.device.installId);
       expect(capturedHeaders[idx]?.get('user-agent')).toBe(QISHUI_PASSPORT_USER_AGENT);
+      expect(capturedHeaders[idx]?.get('x-tt-passport-verify-portrait')).toBe(
+        session.device.verifyPortraitId
+      );
+      expect(capturedHeaders[idx]?.get('x-tt-passport-trace-id')).toBe(bizTraceId);
     }
+
+    const pollBody = capturedBodies[1] ?? '';
+    const expectedStub = createHash('md5').update(pollBody, 'utf8').digest('hex').toUpperCase();
+    expect(capturedHeaders[1]?.get('x-ss-stub')).toBe(expectedStub);
 
     const errFetch = vi.fn(() =>
       Promise.resolve(
@@ -292,7 +382,7 @@ describe('QishuiSourceAdapter', () => {
     cookie: SECRET_COOKIE,
     platformUserId: '888000111',
     nickname: '测试汽水号',
-    device: generateDeviceIdentity(() => '9876543210123456789'),
+    device: generateDeviceIdentity((len) => '9876543210123456789'.slice(0, len)),
     expiresAt: null
   });
 
