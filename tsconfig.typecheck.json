@@ -8,7 +8,9 @@
     "packages/server/src/**/*.ts",
     "packages/adapters/qishui/src/**/*.ts",
     "packages/adapters/qq/src/**/*.ts",
+    "packages/adapters/netease/src/**/*.ts",
     "packages/adapters/apple-music/src/**/*.ts",
+    "packages/adapters/spotify/src/**/*.ts",
     "vitest.config.ts",
     "packages/core/drizzle.config.ts"
   ],
