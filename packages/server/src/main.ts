@@ -1,4 +1,5 @@
 import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
+import { SpotifyTargetAdapter } from '../../adapters/spotify/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -48,7 +49,35 @@ function start(): void {
   const trackResolver = new DefaultTrackResolver({ vaultStore, llmGateway });
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
-  const targetAdapters = { apple_music: appleMusicAdapter };
+  const spotifyAdapter = new SpotifyTargetAdapter({
+    onCredentialsRefreshed: (account, updatedCredentials) => {
+      const latest = vaultStore.getAccount(account.userId, 'spotify');
+      if (
+        !latest ||
+        latest.id !== account.id ||
+        latest.updatedAt !== account.updatedAt ||
+        latest.credentials !== account.credentials
+      ) {
+        return false;
+      }
+      const now = Date.now();
+      vaultStore.saveAccount({
+        id: latest.id,
+        userId: latest.userId,
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: updatedCredentials,
+        cursor: latest.cursor,
+        lastVerifiedAt: now,
+        now
+      });
+      return true;
+    }
+  });
+  const targetAdapters = {
+    apple_music: appleMusicAdapter,
+    spotify: spotifyAdapter
+  };
   const syncPipeline = new SyncPipeline({
     vaultStore,
     trackResolver,
