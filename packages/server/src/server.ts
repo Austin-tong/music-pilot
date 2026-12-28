@@ -376,19 +376,45 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           updatedAt: now
         });
       },
-      onConfirmed: (userId, credentials) => {
-        const now = Date.now();
+      getAccountSnapshot: (userId) => {
         const existing = deps.vaultStore.getAccount(userId, 'apple_music');
+        if (!existing) {
+          return null;
+        }
+        return {
+          id: existing.id,
+          updatedAt: existing.updatedAt,
+          credentials: existing.credentials
+        };
+      },
+      onConfirmed: (userId, credentials, _checkResult, context) => {
+        if (!context.isStillActive()) {
+          return false;
+        }
+        const latest = deps.vaultStore.getAccount(userId, 'apple_music');
+        const initial = context.initialSnapshot;
+        const unchanged =
+          initial === null
+            ? latest === null
+            : latest !== null &&
+              latest.id === initial.id &&
+              latest.updatedAt === initial.updatedAt &&
+              latest.credentials === initial.credentials;
+        if (!unchanged) {
+          return false;
+        }
+        const now = Date.now();
         deps.vaultStore.saveAccount({
-          id: existing?.id,
+          id: latest?.id,
           userId,
           platform: 'apple_music',
           status: 'connected',
           plaintextCredentials: JSON.stringify(credentials),
-          cursor: existing?.cursor ?? null,
+          cursor: latest?.cursor ?? null,
           lastVerifiedAt: now,
           now
         });
+        return true;
       }
     });
   const auth = createAuthController(deps.auth);

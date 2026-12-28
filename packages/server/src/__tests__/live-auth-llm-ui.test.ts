@@ -327,4 +327,196 @@ describe('LLM 加密热重载配置与 Apple Music 一键网页登录 HTTP 路�
       store.close();
     }
   });
+
+  it('回归 P1-2 & P2-5：多用户热重载 LLM 按 userId 严格隔离，未配置用户跳过 L3 不报 Agent 调用失败', async () => {
+    const cipher = createTestCipher();
+    const store = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const calledModels: Array<{ userId?: string; modelId: string }> = [];
+
+    const llmGatewayController = createHotReloadLlmGateway({
+      vaultStore: store,
+      defaultUserId: 'user-b',
+      gatewayFactory: (cfg) => ({
+        listConfiguredProfiles: () => [
+          {
+            profileId: 'default-byok',
+            provider: cfg.provider,
+            modelId: cfg.modelId,
+            label: cfg.modelId,
+            isLocal: true,
+            baseUrl: cfg.baseUrl ?? null
+          }
+        ],
+        completeWithTools: (req) => {
+          calledModels.push({ userId: req.userId, modelId: cfg.modelId });
+          return Promise.resolve({
+            text: JSON.stringify({ action: 'unavailable', reason: 'no match' }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: {
+              modelProvider: cfg.provider,
+              modelId: cfg.modelId,
+              inputTokens: 5,
+              outputTokens: 3,
+              latencyMs: 10
+            }
+          });
+        },
+        healthCheck: () =>
+          Promise.resolve({
+            ok: true,
+            provider: cfg.provider,
+            modelId: cfg.modelId,
+            latencyMs: 10
+          })
+      })
+    });
+
+    const trackResolver = new DefaultTrackResolver({
+      vaultStore: store,
+      llmGateway: llmGatewayController
+    });
+    const fakeTarget = {
+      id: 'apple_music' as const,
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'us', expiresAt: null }),
+      searchCatalog: () => Promise.resolve([]),
+      addToLibrary: () => Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: 'am-1' })
+    };
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver,
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: fakeTarget }
+    });
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      defaultUserId: 'user-b',
+      llmGatewayController
+    });
+
+    try {
+      // 给两个用户都连接目标账户
+      for (const uid of ['user-b', 'user-c', 'user-empty']) {
+        store.saveAccount({
+          userId: uid,
+          platform: 'apple_music',
+          status: 'connected',
+          plaintextCredentials: '{}',
+          now: Date.now()
+        });
+      }
+
+      // 默认用户 B 配模型 model-b；非默认用户 C 配模型 model-c -> 热切换 model-d
+      await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        headers: { 'x-user-id': 'user-b' },
+        payload: { provider: 'openai-compatible', modelId: 'model-b', baseUrl: 'http://127.0.0.1:11434/v1' }
+      });
+      await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        headers: { 'x-user-id': 'user-c' },
+        payload: { provider: 'openai-compatible', modelId: 'model-c', baseUrl: 'http://127.0.0.1:11434/v1' }
+      });
+      await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        headers: { 'x-user-id': 'user-c' },
+        payload: { provider: 'openai-compatible', modelId: 'model-d', baseUrl: 'http://127.0.0.1:11434/v1' }
+      });
+
+      // 1) user-c 同步未命中曲目必须命中 model-d，而非默认用户 user-b 的 model-b
+      const resC = await app.inject({
+        method: 'POST',
+        url: '/v1/vault/ingest',
+        headers: { 'x-user-id': 'user-c' },
+        payload: {
+          targetPlatform: 'apple_music',
+          allowAgentFallback: true,
+          items: [
+            {
+              platform: 'qishui',
+              platformTrackId: 'q-c-1',
+              title: '未知翻唱',
+              artist: '路人甲'
+            }
+          ]
+        }
+      });
+      expect(resC.statusCode).toBe(200);
+      expect(calledModels).toEqual([{ userId: 'user-c', modelId: 'model-d' }]);
+      const eventsC = store.listSyncEvents({ userId: 'user-c', limit: 5, offset: 0 }).items;
+      expect(eventsC[0]?.modelId).toBe('model-d');
+
+      // 2) 未配置任何 LLM 的 user-empty 必须跳过 L3 停留在 deterministic 且零模型调用、不报 Agent 调用失败
+      const resEmpty = await app.inject({
+        method: 'POST',
+        url: '/v1/vault/ingest',
+        headers: { 'x-user-id': 'user-empty' },
+        payload: {
+          targetPlatform: 'apple_music',
+          allowAgentFallback: true,
+          items: [
+            {
+              platform: 'qishui',
+              platformTrackId: 'q-e-1',
+              title: '无模型曲目',
+              artist: '路人乙'
+            }
+          ]
+        }
+      });
+      expect(resEmpty.statusCode).toBe(200);
+      expect(calledModels).toHaveLength(1);
+      const eventsEmpty = store.listSyncEvents({ userId: 'user-empty', limit: 5, offset: 0 }).items;
+      expect(eventsEmpty[0]?.resolutionStage).toBe('deterministic');
+      expect(eventsEmpty[0]?.reason).not.toContain('Agent 服务调用失败');
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
+  it('回归 P2-4：Anthropic 预设走内置 provider（/v1/messages），不误走 /chat/completions', async () => {
+    const { buildLlmGatewayFromConfig } = await import('../llm-config.js');
+    const seenUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: 'msg_test',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-3-5-haiku-latest',
+            content: [{ type: 'text', text: 'OK' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 }
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          }
+        )
+      );
+    }) ;
+
+    try {
+      const gw = buildLlmGatewayFromConfig({
+        provider: 'anthropic',
+        modelId: 'claude-3-5-haiku-latest',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-test-key-0001'
+      });
+      await gw.healthCheck('default-byok');
+      expect(seenUrls.some((u) => u.includes('/v1/messages'))).toBe(true);
+      expect(seenUrls.some((u) => u.includes('/chat/completions'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

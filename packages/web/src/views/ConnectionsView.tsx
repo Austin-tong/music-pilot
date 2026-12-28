@@ -57,9 +57,9 @@ const LLM_PRESETS: readonly LlmPreset[] = [
     key: 'anthropic',
     label: 'Anthropic',
     provider: 'anthropic',
-    defaultBaseUrl: 'https://api.anthropic.com',
+    defaultBaseUrl: '',
     modelPlaceholder: '例如 claude-3-5-haiku-latest',
-    baseUrlPlaceholder: 'https://api.anthropic.com',
+    baseUrlPlaceholder: '留空使用官方默认 (/v1/messages)',
     apiKeyOptional: false
   },
   {

@@ -33,6 +33,7 @@ export {
   DEFAULT_APPLE_MUSIC_LOGIN_URL,
   DEFAULT_WEB_LOGIN_TIMEOUT_MS,
   detectChromiumExecutable,
+  type AccountVersionSnapshot,
   type AppleMusicWebLoginManagerOptions,
   type AppleMusicWebLoginPublicState,
   type BrowserDetector,

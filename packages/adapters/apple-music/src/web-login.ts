@@ -69,6 +69,12 @@ export type BrowserDetector = () => string | null;
 export type BrowserLauncher = (input: LaunchBrowserInput) => Promise<SpawnedBrowserHandle>;
 export type CdpWebSocketFactory = (url: string) => CdpWebSocketLike;
 
+export interface AccountVersionSnapshot {
+  id: string;
+  updatedAt: number;
+  credentials?: string;
+}
+
 export interface AppleMusicWebLoginManagerOptions {
   dataDir?: string;
   targetUrl?: string;
@@ -81,11 +87,13 @@ export interface AppleMusicWebLoginManagerOptions {
   launchBrowser?: BrowserLauncher;
   createWebSocket?: CdpWebSocketFactory;
   checkAuth?: (credentials: AppleMusicWebCredentials) => Promise<AuthCheckResult>;
+  getAccountSnapshot?: (userId: string) => AccountVersionSnapshot | null;
   onConfirmed?: (
     userId: string,
     credentials: AppleMusicWebCredentials,
-    checkResult: AuthCheckResult
-  ) => Promise<void> | void;
+    checkResult: AuthCheckResult,
+    context: { initialSnapshot: AccountVersionSnapshot | null; isStillActive: () => boolean }
+  ) => Promise<boolean | void> | boolean | void;
   now?: () => number;
   /** 若页面已登录但迟迟未触发 amp-api 请求，延迟触发一次温和导航以唤醒令牌请求（毫秒）。 */
   nudgeDelayMs?: number;
@@ -192,9 +200,13 @@ async function closeChildProcess(child: ChildProcess): Promise<void> {
   }
   await new Promise<void>((resolveClose) => {
     let settled = false;
+    let finalTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = () => {
       if (!settled) {
         settled = true;
+        if (finalTimer !== null) {
+          clearTimeout(finalTimer);
+        }
         resolveClose();
       }
     };
@@ -204,9 +216,12 @@ async function closeChildProcess(child: ChildProcess): Promise<void> {
           child.kill('SIGKILL');
         }
       } catch {
-        // 进程已退出
+        finish();
+        return;
       }
-      finish();
+      // 等进程在 SIGKILL 后真正触发 exit 再返回，避免遗留存活进程
+      finalTimer = setTimeout(finish, 3_000);
+      finalTimer.unref?.();
     }, 2_000);
     killTimer.unref?.();
 
@@ -351,6 +366,16 @@ function extractStorefrontFromUrl(rawUrl: string): string | null {
   return null;
 }
 
+function snapshotsMatch(
+  a: AccountVersionSnapshot | null,
+  b: AccountVersionSnapshot | null
+): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return a.id === b.id && a.updatedAt === b.updatedAt && a.credentials === b.credentials;
+}
+
 interface InternalWebLoginSession {
   sessionId: string;
   userId: string;
@@ -360,12 +385,14 @@ interface InternalWebLoginSession {
   accountLabel: string | null;
   createdAt: number;
   expiresAt: number;
+  initialSnapshot: AccountVersionSnapshot | null;
   abortController: AbortController;
   browserHandle: SpawnedBrowserHandle | null;
   ws: CdpWebSocketLike | null;
   timer: ReturnType<typeof setTimeout> | null;
   nudgeTimer: ReturnType<typeof setTimeout> | null;
-  cleaned: boolean;
+  cleanupStarted: boolean;
+  cleanupPromise: Promise<void> | null;
   finalizing: boolean;
   capturedDeveloperToken: string | null;
   capturedMediaUserToken: string | null;
@@ -391,6 +418,7 @@ export class AppleMusicWebLoginManager {
   private readonly launchBrowser: BrowserLauncher;
   private readonly createWebSocket: CdpWebSocketFactory;
   private readonly checkAuthFn: (credentials: AppleMusicWebCredentials) => Promise<AuthCheckResult>;
+  private readonly getAccountSnapshotFn: AppleMusicWebLoginManagerOptions['getAccountSnapshot'];
   private readonly onConfirmedFn: AppleMusicWebLoginManagerOptions['onConfirmed'];
   private readonly now: () => number;
   private readonly nudgeDelayMs: number;
@@ -423,6 +451,7 @@ export class AppleMusicWebLoginManager {
           },
           { fetchImpl: this.fetchImpl }
         ));
+    this.getAccountSnapshotFn = options.getAccountSnapshot;
     this.onConfirmedFn = options.onConfirmed;
     this.now = options.now ?? (() => Date.now());
     this.nudgeDelayMs = options.nudgeDelayMs ?? 12_000;
@@ -451,12 +480,14 @@ export class AppleMusicWebLoginManager {
       accountLabel: null,
       createdAt,
       expiresAt,
+      initialSnapshot: this.getAccountSnapshotFn ? this.getAccountSnapshotFn(userId) : null,
       abortController,
       browserHandle: null,
       ws: null,
       timer: null,
       nudgeTimer: null,
-      cleaned: false,
+      cleanupStarted: false,
+      cleanupPromise: null,
       finalizing: false,
       capturedDeveloperToken: null,
       capturedMediaUserToken: null,
@@ -488,6 +519,15 @@ export class AppleMusicWebLoginManager {
     }
 
     session.browserHandle = browserHandle;
+    if (session.cleanupStarted || session.status !== 'waiting') {
+      try {
+        await browserHandle.close();
+      } catch {
+        // 忽略关闭异常
+      }
+      await this.cleanupSessionResources(session);
+      return this.toPublicState(session);
+    }
 
     session.timer = setTimeout(() => {
       if (session.status === 'waiting') {
@@ -550,7 +590,7 @@ export class AppleMusicWebLoginManager {
 
     let nextCmdId = 1;
     const sendCdp = (method: string, params: Record<string, unknown> = {}, cdpSessionId?: string) => {
-      if (session.cleaned || session.status !== 'waiting') {
+      if (session.cleanupStarted || session.status !== 'waiting') {
         return;
       }
       try {
@@ -761,12 +801,28 @@ export class AppleMusicWebLoginManager {
 
     try {
       const checkResult = await this.checkAuthFn(probeCredentials);
+      // 校验返回后先检查会话是否仍处于活跃 waiting 态（期间若被取消/超时则彻底丢弃，绝不写库或翻回 confirmed）
+      if (session.status !== 'waiting' || session.cleanupStarted) {
+        await this.cleanupSessionResources(session);
+        return;
+      }
       if (!checkResult.valid) {
         session.finalizing = false;
         session.status = 'failed';
         session.message = '已捕获凭证但 Apple Music 校验未通过，请重新登录';
         await this.cleanupSessionResources(session);
         return;
+      }
+
+      // 写库前核对账号版本快照，防止迟到捕获覆盖用户并发手动保存的新凭据
+      if (this.getAccountSnapshotFn) {
+        const latestSnapshot = this.getAccountSnapshotFn(session.userId);
+        if (!snapshotsMatch(session.initialSnapshot, latestSnapshot)) {
+          session.status = 'failed';
+          session.message = '检测到 Apple Music 凭据已更新，已保留最新连接';
+          await this.cleanupSessionResources(session);
+          return;
+        }
       }
 
       const detectedStorefront =
@@ -780,7 +836,28 @@ export class AppleMusicWebLoginManager {
       };
 
       if (this.onConfirmedFn) {
-        await this.onConfirmedFn(session.userId, finalCredentials, checkResult);
+        const accepted = await this.onConfirmedFn(
+          session.userId,
+          finalCredentials,
+          checkResult,
+          {
+            initialSnapshot: session.initialSnapshot,
+            isStillActive: () => session.status === 'waiting' && !session.cleanupStarted
+          }
+        );
+        if (accepted === false) {
+          if (session.status === 'waiting') {
+            session.status = 'failed';
+            session.message = '检测到 Apple Music 凭据已更新，已保留最新连接';
+          }
+          await this.cleanupSessionResources(session);
+          return;
+        }
+      }
+
+      if (session.status !== 'waiting' || session.cleanupStarted) {
+        await this.cleanupSessionResources(session);
+        return;
       }
 
       session.storefront = detectedStorefront;
@@ -789,48 +866,55 @@ export class AppleMusicWebLoginManager {
       session.message = `Apple Music 已连接（区域：${detectedStorefront.toUpperCase()}）`;
       await this.cleanupSessionResources(session);
     } catch (error) {
-      session.status = 'failed';
-      session.message =
-        error instanceof DomainError
-          ? error.message
-          : '校验或保存 Apple Music 凭证失败，请重试';
+      if (session.status === 'waiting') {
+        session.status = 'failed';
+        session.message =
+          error instanceof DomainError
+            ? error.message
+            : '校验或保存 Apple Music 凭证失败，请重试';
+      }
       await this.cleanupSessionResources(session);
     }
   }
 
-  private async cleanupSessionResources(session: InternalWebLoginSession): Promise<void> {
-    if (session.cleaned) {
-      return;
+  private cleanupSessionResources(session: InternalWebLoginSession): Promise<void> {
+    if (session.cleanupPromise) {
+      return session.cleanupPromise;
     }
-    session.cleaned = true;
-    session.abortController.abort();
+    session.cleanupStarted = true;
 
-    if (session.timer !== null) {
-      clearTimeout(session.timer);
-      session.timer = null;
-    }
-    if (session.nudgeTimer !== null) {
-      clearTimeout(session.nudgeTimer);
-      session.nudgeTimer = null;
-    }
+    session.cleanupPromise = (async () => {
+      session.abortController.abort();
 
-    if (session.ws) {
-      try {
-        session.ws.close();
-      } catch {
-        // 忽略关闭异常
+      if (session.timer !== null) {
+        clearTimeout(session.timer);
+        session.timer = null;
       }
-      session.ws = null;
-    }
-
-    const handle = session.browserHandle;
-    session.browserHandle = null;
-    if (handle) {
-      try {
-        await handle.close();
-      } catch {
-        // 忽略进程清理异常
+      if (session.nudgeTimer !== null) {
+        clearTimeout(session.nudgeTimer);
+        session.nudgeTimer = null;
       }
-    }
+
+      if (session.ws) {
+        try {
+          session.ws.close();
+        } catch {
+          // 忽略关闭异常
+        }
+        session.ws = null;
+      }
+
+      const handle = session.browserHandle;
+      session.browserHandle = null;
+      if (handle) {
+        try {
+          await handle.close();
+        } catch {
+          // 忽略进程清理异常
+        }
+      }
+    })();
+
+    return session.cleanupPromise;
   }
 }

@@ -62,7 +62,11 @@ function isLocalEndpoint(provider: string, baseUrl: string | null | undefined, a
 export function buildLlmGatewayFromConfig(config: LlmRuntimeConfig): PiAiLlmGateway {
   const provider = normalizeProvider(config.provider);
   const modelId = config.modelId.trim();
-  const baseUrl = config.baseUrl && config.baseUrl.trim().length > 0 ? config.baseUrl.trim() : null;
+  const rawBaseUrl = config.baseUrl && config.baseUrl.trim().length > 0 ? config.baseUrl.trim() : null;
+  const isBuiltinAnthropic =
+    provider === 'anthropic' &&
+    (!rawBaseUrl || /^https:\/\/api\.anthropic\.com\/?$/i.test(rawBaseUrl));
+  const baseUrl = isBuiltinAnthropic ? null : rawBaseUrl;
   const apiKey = config.apiKey && config.apiKey.trim().length > 0 ? config.apiKey.trim() : undefined;
 
   return new PiAiLlmGateway({
@@ -72,7 +76,7 @@ export function buildLlmGatewayFromConfig(config: LlmRuntimeConfig): PiAiLlmGate
         provider: provider === 'openai-compatible' || provider === 'ollama' ? 'openai' : provider,
         modelId,
         label: `BYOK (${provider}/${modelId})`,
-        isLocal: isLocalEndpoint(provider, baseUrl, apiKey),
+        isLocal: isBuiltinAnthropic ? false : isLocalEndpoint(provider, baseUrl, apiKey),
         baseUrl,
         apiKey
       }
@@ -278,22 +282,27 @@ export function createHotReloadLlmGateway(
     hasConfiguredGateway(userId?: string): boolean {
       return resolveRuntimeConfig(userId).config !== null;
     },
+    isConfiguredForUser(userId?: string): boolean {
+      return resolveRuntimeConfig(userId ?? defaultUserId).config !== null;
+    },
     getPublicConfig,
     resolveRuntimeConfig,
     testConfig,
-    listConfiguredProfiles(): LlmModelProfile[] {
-      const gw = getActiveGateway(defaultUserId);
-      return gw ? gw.listConfiguredProfiles() : [];
+    listConfiguredProfiles(userId?: string): LlmModelProfile[] {
+      const gw = getActiveGateway(userId ?? defaultUserId);
+      return gw ? gw.listConfiguredProfiles(userId ?? defaultUserId) : [];
     },
     async completeWithTools(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
-      const gw = getActiveGateway(defaultUserId);
+      const targetUserId = request.userId ?? defaultUserId;
+      const gw = getActiveGateway(targetUserId);
       if (!gw) {
         throw new Error('尚未配置可用的 AI 模型');
       }
       return gw.completeWithTools(request);
     },
-    async healthCheck(profileId?: string): Promise<LlmHealthCheckResult> {
-      const gw = getActiveGateway(defaultUserId);
+    async healthCheck(profileId?: string, userId?: string): Promise<LlmHealthCheckResult> {
+      const targetUserId = userId ?? defaultUserId;
+      const gw = getActiveGateway(targetUserId);
       if (!gw) {
         return {
           ok: false,
@@ -303,7 +312,7 @@ export function createHotReloadLlmGateway(
           message: '尚未配置可用的 AI 模型'
         };
       }
-      return gw.healthCheck(profileId);
+      return gw.healthCheck(profileId, targetUserId);
     }
   };
 }

@@ -31,6 +31,7 @@ export interface LlmMessage {
 }
 
 export interface LlmCompletionRequest {
+  userId?: string;
   profileId?: string;
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
@@ -59,6 +60,7 @@ export interface LlmHealthCheckResult {
  */
 export interface LlmGateway {
   completeWithTools(request: LlmCompletionRequest): Promise<LlmCompletionResponse>;
-  listConfiguredProfiles(): LlmModelProfile[];
-  healthCheck(profileId?: string): Promise<LlmHealthCheckResult>;
+  listConfiguredProfiles(userId?: string): LlmModelProfile[];
+  healthCheck(profileId?: string, userId?: string): Promise<LlmHealthCheckResult>;
+  isConfiguredForUser?(userId?: string): boolean;
 }

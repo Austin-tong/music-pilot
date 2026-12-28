@@ -110,7 +110,8 @@ describe('AppleMusicWebLoginManager', () => {
         mediaUserToken: 'media_user_secret_abc',
         storefront: 'hk'
       }),
-      expect.objectContaining({ valid: true, accountLabel: 'hk' })
+      expect.objectContaining({ valid: true, accountLabel: 'hk' }),
+      expect.objectContaining({ initialSnapshot: null })
     );
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(ws.closed).toBe(true);
@@ -160,5 +161,141 @@ describe('AppleMusicWebLoginManager', () => {
       expect(manager2.getSession('user-1', s2.sessionId)?.status).toBe('expired');
     });
     expect(closeSpy2).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 P1-1a：手动保存 jp 后，迟到的网页捕获 us 不得覆盖新凭据', async () => {
+    const ws = new FakeCdpWebSocket();
+    let currentSnapshot: { id: string; updatedAt: number; credentials: string } | null = null;
+    let resolveCheckAuth!: (v: { valid: boolean; accountLabel: string; expiresAt: null }) => void;
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 2001, wsEndpoint: 'ws://127.0.0.1:2/a', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0,
+      getAccountSnapshot: () => currentSnapshot,
+      checkAuth: () =>
+        new Promise((resolve) => {
+          resolveCheckAuth = resolve;
+        }),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-1');
+    ws.emit('open', {});
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api.music.apple.com/v1/catalog/us/songs/1',
+        headers: {
+          Authorization: 'Bearer stale_dev',
+          'Music-User-Token': 'stale_mut'
+        }
+      }
+    });
+
+    // 校验尚未完成时，用户手动保存了 jp 凭据
+    currentSnapshot = { id: 'acc-jp', updatedAt: Date.now() + 100, credentials: '{"storefront":"jp"}' };
+    resolveCheckAuth({ valid: true, accountLabel: 'us', expiresAt: null });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-1', session.sessionId)?.status).toBe('failed');
+    });
+    expect(confirmedSpy).not.toHaveBeenCalled();
+    expect(manager.getSession('user-1', session.sessionId)?.message).toContain('保留最新连接');
+  });
+
+  it('回归 P1-1b：取消后迟到的校验结果不得翻回 confirmed 且绝不写库', async () => {
+    const ws = new FakeCdpWebSocket();
+    let resolveCheckAuth!: (v: { valid: boolean; accountLabel: string; expiresAt: null }) => void;
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 2002, wsEndpoint: 'ws://127.0.0.1:2/b', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0,
+      checkAuth: () =>
+        new Promise((resolve) => {
+          resolveCheckAuth = resolve;
+        }),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-1');
+    ws.emit('open', {});
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api.music.apple.com/v1/catalog/us/songs/1',
+        headers: {
+          Authorization: 'Bearer cancelled_dev',
+          'Music-User-Token': 'cancelled_mut'
+        }
+      }
+    });
+
+    // 取消正在等待的会话，然后让 checkAuth 迟到返回 valid: true
+    await manager.cancelSession('user-1', session.sessionId);
+    resolveCheckAuth({ valid: true, accountLabel: 'us', expiresAt: null });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(manager.getSession('user-1', session.sessionId)?.status).toBe('expired');
+    expect(confirmedSpy).not.toHaveBeenCalled();
+  });
+
+  it('回归 P1-3：并发取消与停服共享并等待同一个 cleanupPromise 直至忽略 SIGTERM 的进程退出', async () => {
+    const ws = new FakeCdpWebSocket();
+    let childExited = false;
+    let closeInvocations = 0;
+    let releaseKill!: () => void;
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({
+          pid: 3003,
+          wsEndpoint: 'ws://127.0.0.1:3/c',
+          close: () => {
+            closeInvocations += 1;
+            return new Promise<void>((resolve) => {
+              releaseKill = () => {
+                childExited = true;
+                resolve();
+              };
+            });
+          }
+        })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0
+    });
+
+    const session = await manager.startSession('user-1');
+    let cancelDone = false;
+    let closeAllDone = false;
+
+    const pCancel = manager.cancelSession('user-1', session.sessionId).then(() => {
+      cancelDone = true;
+    });
+    const pCloseAll = manager.closeAll().then(() => {
+      closeAllDone = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // 进程尚未退出时，cancel 与 closeAll 都必须仍在等待同一个 cleanupPromise
+    expect(closeInvocations).toBe(1);
+    expect(childExited).toBe(false);
+    expect(cancelDone).toBe(false);
+    expect(closeAllDone).toBe(false);
+
+    releaseKill();
+    await Promise.all([pCancel, pCloseAll]);
+    expect(childExited).toBe(true);
+    expect(cancelDone).toBe(true);
+    expect(closeAllDone).toBe(true);
   });
 });
