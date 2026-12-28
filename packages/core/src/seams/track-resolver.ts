@@ -16,6 +16,7 @@ export interface SourceTrackCandidate {
   isrc: string | null;
   durationMs: number | null;
   url: string | null;
+  releaseYear?: number | null;
   hintVariantKind?: VariantKind;
 }
 

@@ -10,6 +10,7 @@ import {
 } from '../../core/src/index.js';
 import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
+import { QqMusicSourceAdapter } from '../../adapters/qq/src/index.js';
 import { validateAuthStartupConfig } from './auth.js';
 import { resolveLlmGatewayFromEnv } from './llm-config.js';
 import { createServer } from './server.js';
@@ -87,9 +88,11 @@ function start(): void {
   });
 
   const qishuiSourceAdapter = new QishuiSourceAdapter();
+  const qqSourceAdapter = new QqMusicSourceAdapter();
   const neteaseSourceAdapter = new NeteaseSourceAdapter();
   const sourceAdapters = {
     qishui: qishuiSourceAdapter,
+    qq: qqSourceAdapter,
     netease: neteaseSourceAdapter
   };
   const syncScheduler = new SyncScheduler({
@@ -105,6 +108,7 @@ function start(): void {
     sourceAdapters,
     targetAdapters,
     qishuiSourceAdapter,
+    qqSourceAdapter,
     neteaseSourceAdapter,
     syncScheduler,
     logger: true,
