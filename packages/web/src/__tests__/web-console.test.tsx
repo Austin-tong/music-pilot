@@ -883,9 +883,9 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 5) Apple Music Sheet：BROWSER_UNAVAILABLE 自动展开手动配置
+    // 5) Apple Music Sheet（已连接状态主按钮文案为「重新登录」）：BROWSER_UNAVAILABLE 自动展开手动配置
     const amOpenBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('一键打开网页登录')
+      b.textContent?.includes('重新登录')
     ) as HTMLButtonElement;
     await act(async () => {
       amOpenBtn.click();
@@ -978,9 +978,9 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
       await flushPromises();
 
-      // 汽水手机端 Sheet 显示「保存二维码到相册」与 3 步指引
+      // 汽水手机端 Sheet（未连接状态文案为「相册存码连接」）显示「保存二维码到相册」与 3 步指引
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('相册存码续期')
+        b.textContent?.includes('相册存码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();

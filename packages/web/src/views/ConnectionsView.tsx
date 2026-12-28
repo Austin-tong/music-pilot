@@ -257,7 +257,15 @@ export function ConnectionsView({
               onClick={() => setActiveSheet('qs')}
             >
               <QrIcon />
-              <span>{isMobile ? '相册存码续期' : '扫码续期'}</span>
+              <span>
+                {qishui?.status === 'connected'
+                  ? isMobile
+                    ? '相册存码续期'
+                    : '扫码续期'
+                  : isMobile
+                    ? '相册存码连接'
+                    : '扫码连接'}
+              </span>
             </button>
             <button
               type="button"
@@ -296,11 +304,17 @@ export function ConnectionsView({
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <button
               type="button"
-              className="btn-pri"
+              className={appleMusic?.status === 'connected' ? 'btn-sec' : 'btn-pri'}
               onClick={() => setActiveSheet('am')}
             >
               <GlobeIcon />
-              <span>{isMobile ? '查看登录方式' : '一键打开网页登录'}</span>
+              <span>
+                {isMobile
+                  ? '查看登录方式'
+                  : appleMusic?.status === 'connected'
+                    ? '重新登录'
+                    : '一键打开网页登录'}
+              </span>
             </button>
             <button
               type="button"

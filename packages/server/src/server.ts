@@ -490,6 +490,12 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   app.setNotFoundHandler((request, reply) => {
     const pathname = getRequestPathname(request.url);
     if (
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      pathname === '/favicon.ico'
+    ) {
+      return reply.code(204).send();
+    }
+    if (
       staticRoot &&
       (request.method === 'GET' || request.method === 'HEAD') &&
       !isApiOrHealthPath(pathname)

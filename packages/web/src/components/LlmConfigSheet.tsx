@@ -146,8 +146,18 @@ export function LlmConfigSheet({
 
   if (!open) return null;
 
-  const normalizeUrlKey = (raw: string | null | undefined): string =>
-    (raw ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const normalizeUrlKey = (raw: string | null | undefined): string => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) {
+      return '';
+    }
+    try {
+      const parsed = new URL(trimmed);
+      return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}`;
+    } catch {
+      return trimmed.replace(/\/+$/, '');
+    }
+  };
 
   const activePreset = findPreset(provider);
   const keySavedHere =
@@ -545,9 +555,9 @@ export function LlmConfigSheet({
               <div>
                 <strong>{testResult.ok ? '连通测试通过' : '暂未连通'}：</strong>
                 {testResult.message}
-                {typeof testResult.latencyMs === 'number' ? (
+                {typeof testResult.latencyMs === 'number' && !/\d+\s*ms/i.test(testResult.message) ? (
                   <span className="mono" style={{ marginLeft: 6 }}>
-                    ({testResult.latencyMs}ms)
+                    ({testResult.latencyMs} ms)
                   </span>
                 ) : null}
               </div>

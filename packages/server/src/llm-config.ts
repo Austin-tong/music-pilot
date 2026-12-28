@@ -87,7 +87,19 @@ export function normalizeBaseUrlKey(raw: string | null | undefined): string {
   if (!raw) {
     return '';
   }
-  return raw.trim().replace(/\/+$/, '').toLowerCase();
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${protocol}//${host}${pathname}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
 }
 
 export function shouldPreserveExistingApiKey(params: {

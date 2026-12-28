@@ -889,7 +889,48 @@ describe('LLM 加密热重载配置与 Apple Music 一键网页登录 HTTP 路�
       expect(testCustomBaseUrl.statusCode).toBe(200);
       expect(probedKeys.at(-1)?.apiKey ?? null).toBeNull();
 
-      // 4) 切换到免密 ollama 保存（省略 apiKey） -> 必须彻底清除原 DeepSeek 密文
+      // 4) baseUrl 路径大小写敏感：/TeamA/v1 保存密钥后，对 /teama/v1 调 test/PATCH 省略密钥不得复用旧密钥
+      const saveTeamA = await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        payload: {
+          provider: 'deepseek',
+          baseUrl: 'https://gateway.example/TeamA/v1',
+          modelId: 'deepseek-chat',
+          apiKey: deepseekSecret
+        }
+      });
+      expect(saveTeamA.statusCode).toBe(200);
+
+      const testLowerPath = await app.inject({
+        method: 'POST',
+        url: '/v1/settings/llm/test',
+        payload: {
+          provider: 'deepseek',
+          baseUrl: 'https://gateway.example/teama/v1',
+          modelId: 'deepseek-chat'
+        }
+      });
+      expect(testLowerPath.statusCode).toBe(400);
+
+      const patchLowerPath = await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        payload: {
+          provider: 'deepseek',
+          baseUrl: 'https://gateway.example/teama/v1',
+          modelId: 'deepseek-chat'
+        }
+      });
+      expect(patchLowerPath.statusCode).toBe(200);
+      expect(store.getDecryptedLlmSettings('local-user').apiKey).toBeNull();
+      expect(store.getDecryptedLlmSettings('local-user').hasApiKey).toBe(false);
+
+      // 5) 验证 /favicon.ico 返回 204（消除 404 控制台噪音）
+      const faviconRes = await app.inject({ method: 'GET', url: '/favicon.ico' });
+      expect(faviconRes.statusCode).toBe(204);
+
+      // 6) 切换到免密 ollama 保存（省略 apiKey） -> 必须彻底清除原密钥
       const saveOllama = await app.inject({
         method: 'PATCH',
         url: '/v1/settings/llm',
