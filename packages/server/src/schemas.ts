@@ -81,6 +81,37 @@ export const qrSessionIdParamsSchema = z.object({
   sessionId: nonEmptyText
 });
 
+function isValidRealPastOrTodayDate(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  return dateStr <= todayUtc;
+}
+
 export const qishuiImportHistorySchema = z
   .object({
     page: z.number().int().min(1).max(500).default(1),
@@ -91,7 +122,14 @@ export const qishuiImportHistorySchema = z
     since: z
       .string()
       .trim()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, '起始日期格式应为 YYYY-MM-DD')
+      .refine(
+        (val) => /^\d{4}-\d{2}-\d{2}$/.test(val),
+        '起始日期格式应为 YYYY-MM-DD'
+      )
+      .refine(
+        (val) => isValidRealPastOrTodayDate(val),
+        '起始日期不存在或晚于今天，请重新选择'
+      )
       .optional(),
     sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
     limit: z.number().int().min(1).max(200).optional(),

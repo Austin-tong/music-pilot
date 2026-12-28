@@ -639,4 +639,272 @@ describe('LLM 加密热重载配置与 Apple Music 一键网页登录 HTTP 路�
       store.close();
     }
   });
+
+  it('回归 P1-1：qishui/verify 遇 503/超时不得置为 expired；确证失效码置 expired；正常返回延迟且不泄露 Cookie', async () => {
+    const { QishuiSourceAdapter } = await import('../../../adapters/qishui/src/index.js');
+    const cipher = createTestCipher();
+    const store = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore: store });
+    const secretCookie = 'sessionid=secret_qishui_cookie_value_12345';
+
+    let mode: 'ok' | '503' | 'timeout' | 'expired' = '503';
+    const adapter = new QishuiSourceAdapter({
+      fetchImpl: () => {
+        if (mode === '503') {
+          return Promise.resolve(new Response('service unavailable', { status: 503 }));
+        }
+        if (mode === 'timeout') {
+          return Promise.reject(new Error('ETIMEDOUT upstream'));
+        }
+        if (mode === 'expired') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ status_code: 1001 }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ status_code: 0, my_info: { id: '123', nickname: '汽水用户' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
+      }
+    });
+
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver,
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: {}
+    });
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      qishuiSourceAdapter: adapter
+    });
+
+    try {
+      store.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          sessionId: 'secret_qishui_cookie_value_12345',
+          cookie: secretCookie,
+          device: { deviceId: '1', installId: '2', aid: '386088' }
+        }),
+        now: Date.now()
+      });
+
+      // 503 瞬态失败 -> 非 200，账号保持 connected
+      mode = '503';
+      const res503 = await app.inject({ method: 'POST', url: '/v1/connections/qishui/verify' });
+      expect(res503.statusCode).toBe(502);
+      expect(store.getAccount('local-user', 'qishui')?.status).toBe('connected');
+
+      // 网络超时瞬态失败 -> 非 200，账号保持 connected
+      mode = 'timeout';
+      const resTimeout = await app.inject({ method: 'POST', url: '/v1/connections/qishui/verify' });
+      expect(resTimeout.statusCode).toBe(502);
+      expect(store.getAccount('local-user', 'qishui')?.status).toBe('connected');
+
+      // 正常成功 -> 200 + 非负整数 latencyMs 且不泄露 Cookie
+      mode = 'ok';
+      const resOk = await app.inject({ method: 'POST', url: '/v1/connections/qishui/verify' });
+      expect(resOk.statusCode).toBe(200);
+      expect(resOk.body).not.toContain('secret_qishui_cookie_value_12345');
+      expect(resOk.json<{ valid: boolean; latencyMs: number }>().valid).toBe(true);
+      expect(resOk.json<{ latencyMs: number }>().latencyMs).toBeGreaterThanOrEqual(0);
+      expect(store.getAccount('local-user', 'qishui')?.status).toBe('connected');
+
+      // 确证认证失效码 -> 200 valid: false，账号置为 expired
+      mode = 'expired';
+      const resExpired = await app.inject({ method: 'POST', url: '/v1/connections/qishui/verify' });
+      expect(resExpired.statusCode).toBe(200);
+      expect(resExpired.json<{ valid: boolean }>().valid).toBe(false);
+      expect(store.getAccount('local-user', 'qishui')?.status).toBe('expired');
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
+  it('回归 P1-2：import-history 严格拒绝不存在日历日与未来日期', async () => {
+    const cipher = createTestCipher();
+    const store = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore: store });
+    const fetchHistorySpy = vi.fn(() =>
+      Promise.resolve({ items: [], nextCursor: null, hasMore: false, total: 0 })
+    );
+    const fakeQishui = {
+      id: 'qishui' as const,
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'qs', expiresAt: null }),
+      fetchLikesSince: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false }),
+      fetchAllLikesPaged: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false }),
+      fetchHistoryBatch: fetchHistorySpy
+    };
+    const fakeTarget = {
+      id: 'apple_music' as const,
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'cn', expiresAt: null }),
+      searchCatalog: () => Promise.resolve([]),
+      addToLibrary: () => Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: 'am-1' })
+    };
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver,
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: fakeTarget }
+    });
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      qishuiSourceAdapter: fakeQishui as unknown as import('../../../adapters/qishui/src/index.js').QishuiSourceAdapter
+    });
+
+    try {
+      store.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          sessionId: 'sid',
+          cookie: 'sessionid=sid',
+          device: { deviceId: '1', installId: '2', aid: '386088' }
+        }),
+        now: Date.now()
+      });
+
+      for (const badDate of ['2026-02-31', '9999-12-31', 'not-a-date']) {
+        const badRes = await app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui/import-history',
+          payload: { range: 'since', since: badDate, dryRun: true }
+        });
+        expect(badRes.statusCode).toBe(400);
+      }
+      expect(fetchHistorySpy).not.toHaveBeenCalled();
+
+      const okRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { range: 'since', since: '2026-06-01', dryRun: true }
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
+
+  it('回归 P1-3 & GET /v1/settings/llm：按 (provider, baseUrl) 严格隔离密钥，杜绝跨服务商串台泄密', async () => {
+    const cipher = createTestCipher();
+    const store = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const probedKeys: Array<{ provider: string; baseUrl: string | null | undefined; apiKey: string | null | undefined }> = [];
+    const deepseekSecret = 'sk-deepseek-private-key-9988';
+
+    const llmGatewayController = createHotReloadLlmGateway({
+      vaultStore: store,
+      defaultUserId: 'local-user',
+      gatewayFactory: (cfg) => ({
+        listConfiguredProfiles: () => [],
+        completeWithTools: () =>
+          Promise.resolve({
+            text: 'OK',
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { modelProvider: cfg.provider, modelId: cfg.modelId, inputTokens: 1, outputTokens: 1, latencyMs: 1 }
+          }),
+        healthCheck: () => {
+          probedKeys.push({ provider: cfg.provider, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
+          return Promise.resolve({ ok: true, provider: cfg.provider, modelId: cfg.modelId, latencyMs: 15 });
+        }
+      })
+    });
+
+    const trackResolver = new DefaultTrackResolver({
+      vaultStore: store,
+      llmGateway: llmGatewayController
+    });
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver,
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: {}
+    });
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      llmGatewayController
+    });
+
+    try {
+      // 1) 保存 DeepSeek + 密钥
+      const saveDs = await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        payload: {
+          provider: 'deepseek',
+          baseUrl: 'https://api.deepseek.com/v1',
+          modelId: 'deepseek-chat',
+          apiKey: deepseekSecret
+        }
+      });
+      expect(saveDs.statusCode).toBe(200);
+      expect(saveDs.body).not.toContain(deepseekSecret);
+
+      // 2) 验证对称只读接口 GET /v1/settings/llm
+      const getLlm = await app.inject({ method: 'GET', url: '/v1/settings/llm' });
+      expect(getLlm.statusCode).toBe(200);
+      expect(getLlm.body).not.toContain(deepseekSecret);
+      expect(getLlm.json<{ provider: string; hasApiKey: boolean; presets: unknown[] }>()).toMatchObject({
+        provider: 'deepseek',
+        hasApiKey: true
+      });
+      expect(Array.isArray(getLlm.json<{ presets: unknown[] }>().presets)).toBe(true);
+      expect(typeof getLlm.json<{ updatedAt: number }>().updatedAt).toBe('number');
+
+      // 3) 测试切换到不同 provider (openai) 或不同 baseUrl（省略 apiKey）均不得携带旧 DeepSeek 密钥
+      const testOtherProvider = await app.inject({
+        method: 'POST',
+        url: '/v1/settings/llm/test',
+        payload: { provider: 'openai', modelId: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' }
+      });
+      expect(testOtherProvider.statusCode).toBe(400);
+
+      const testOtherBaseUrl = await app.inject({
+        method: 'POST',
+        url: '/v1/settings/llm/test',
+        payload: { provider: 'deepseek', modelId: 'deepseek-chat', baseUrl: 'https://evil-proxy.example/v1' }
+      });
+      expect(testOtherBaseUrl.statusCode).toBe(400);
+
+      const testCustomBaseUrl = await app.inject({
+        method: 'POST',
+        url: '/v1/settings/llm/test',
+        payload: { provider: 'custom', modelId: 'my-model', baseUrl: 'http://127.0.0.1:9999/v1' }
+      });
+      expect(testCustomBaseUrl.statusCode).toBe(200);
+      expect(probedKeys.at(-1)?.apiKey ?? null).toBeNull();
+
+      // 4) 切换到免密 ollama 保存（省略 apiKey） -> 必须彻底清除原 DeepSeek 密文
+      const saveOllama = await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings/llm',
+        payload: {
+          provider: 'ollama',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          modelId: 'qwen2.5:7b'
+        }
+      });
+      expect(saveOllama.statusCode).toBe(200);
+      expect(store.getDecryptedLlmSettings('local-user').apiKey).toBeNull();
+      expect(store.getDecryptedLlmSettings('local-user').hasApiKey).toBe(false);
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
 });

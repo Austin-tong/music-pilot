@@ -146,8 +146,15 @@ export function LlmConfigSheet({
 
   if (!open) return null;
 
+  const normalizeUrlKey = (raw: string | null | undefined): string =>
+    (raw ?? '').trim().replace(/\/+$/, '').toLowerCase();
+
   const activePreset = findPreset(provider);
-  const keySavedHere = Boolean(config?.hasApiKey) && activePreset.id === savedProvider;
+  const keySavedHere =
+    Boolean(config?.hasApiKey) &&
+    activePreset.id !== 'ollama' &&
+    activePreset.id === savedProvider &&
+    normalizeUrlKey(baseUrl) === normalizeUrlKey(config?.baseUrl);
   const needUrl =
     activePreset.id === 'ollama' || activePreset.id === 'custom' || showAdvancedUrl;
 
@@ -231,8 +238,14 @@ export function LlmConfigSheet({
         provider: activePreset.id,
         baseUrl: baseUrl.trim() || null,
         modelId: trimmedModel,
-        apiKey: clearKeyPending ? undefined : apiKeyInput.trim() || undefined,
-        clearApiKey: clearKeyPending || undefined
+        apiKey:
+          clearKeyPending || activePreset.id === 'ollama'
+            ? undefined
+            : apiKeyInput.trim() || undefined,
+        clearApiKey:
+          clearKeyPending || (activePreset.id === 'ollama' && Boolean(config?.hasApiKey))
+            ? true
+            : undefined
       });
       await onSaved();
       onClose();

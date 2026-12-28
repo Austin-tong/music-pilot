@@ -83,6 +83,34 @@ export interface LlmRuntimeConfig {
   apiKey?: string | null;
 }
 
+export function normalizeBaseUrlKey(raw: string | null | undefined): string {
+  if (!raw) {
+    return '';
+  }
+  return raw.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+export function shouldPreserveExistingApiKey(params: {
+  existingProvider: string | null | undefined;
+  existingBaseUrl: string | null | undefined;
+  targetProvider: string;
+  targetBaseUrl: string | null | undefined;
+  clearApiKey?: boolean;
+}): boolean {
+  if (params.clearApiKey) {
+    return false;
+  }
+  const targetProv = params.targetProvider.trim().toLowerCase();
+  if (targetProv === 'ollama') {
+    return false;
+  }
+  const existingProv = (params.existingProvider ?? '').trim().toLowerCase();
+  if (!existingProv || existingProv !== targetProv) {
+    return false;
+  }
+  return normalizeBaseUrlKey(params.existingBaseUrl) === normalizeBaseUrlKey(params.targetBaseUrl);
+}
+
 /**
  * 脱敏错误消息中可能回显的密钥文本。
  */

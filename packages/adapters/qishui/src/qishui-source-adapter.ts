@@ -348,15 +348,10 @@ export class QishuiSourceAdapter implements SourceAdapter {
           reason: '汽水授权已失效，请重新扫码连接'
         };
       }
-      if (error instanceof RateLimitedError) {
+      if (error instanceof RateLimitedError || error instanceof DomainError) {
         throw error;
       }
-      return {
-        valid: false,
-        accountLabel: credentials.nickname ?? null,
-        expiresAt: credentials.expiresAt ?? null,
-        reason: '汽水账号校验失败'
-      };
+      throw new DomainError('UPSTREAM_ERROR', '汽水账号校验上游请求失败，请稍后重试');
     }
   }
 

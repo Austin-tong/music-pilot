@@ -70,6 +70,7 @@ import {
   LLM_PRESETS,
   createHotReloadLlmGateway,
   redactSecretText,
+  shouldPreserveExistingApiKey,
   type HotReloadLlmGatewayController
 } from './llm-config.js';
 import {
@@ -738,26 +739,59 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
-  // 保存并热生效 AI 模型配置（API Key 加密落库，响应绝不回显明文）
+  // 读取当前用户的 AI 模型安全视图（绝不返回明文密钥）
+  app.get('/v1/settings/llm', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const settings = deps.vaultStore.getUserSettings(userId);
+    const llmConfig = llmGatewayController.getPublicConfig(userId);
+    return reply.send({
+      ...llmConfig,
+      updatedAt: settings.updatedAt,
+      presets: LLM_PRESETS
+    });
+  });
+
+  // 保存并热生效 AI 模型配置（API Key 加密落库，响应绝不回显明文；切换 provider/baseUrl 或 ollama 时严格清理旧密钥）
   app.patch('/v1/settings/llm', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(patchLlmSettingsRequestSchema.safeParse(request.body ?? {}));
+    const existing = deps.vaultStore.getDecryptedLlmSettings?.(userId);
+    const targetProvider = body.provider.trim().toLowerCase();
     const normalizedBaseUrl =
       body.baseUrl === undefined
         ? undefined
         : body.baseUrl === null || body.baseUrl.trim() === ''
           ? null
           : body.baseUrl.trim();
+    const effectiveTargetBaseUrl =
+      normalizedBaseUrl === undefined ? existing?.baseUrl ?? null : normalizedBaseUrl;
     const shouldClearKey = body.clearApiKey === true;
     const trimmedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
 
+    const preserveExisting =
+      trimmedKey.length === 0 &&
+      shouldPreserveExistingApiKey({
+        existingProvider: existing?.provider,
+        existingBaseUrl: existing?.baseUrl,
+        targetProvider,
+        targetBaseUrl: effectiveTargetBaseUrl,
+        clearApiKey: shouldClearKey
+      });
+
+    const llmApiKeyInput =
+      trimmedKey.length > 0 && targetProvider !== 'ollama'
+        ? trimmedKey
+        : preserveExisting
+          ? undefined
+          : null;
+
     const updated = deps.vaultStore.updateUserSettings({
       userId,
-      llmProvider: body.provider.trim().toLowerCase(),
+      llmProvider: targetProvider,
       llmBaseUrl: normalizedBaseUrl,
       llmModelId: body.modelId.trim(),
-      llmApiKey: shouldClearKey ? null : trimmedKey.length > 0 ? trimmedKey : undefined,
-      clearLlmApiKey: shouldClearKey
+      llmApiKey: llmApiKeyInput,
+      clearLlmApiKey: llmApiKeyInput === null
     });
 
     llmGatewayController.invalidate(userId);
@@ -772,7 +806,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
-  // AI 模型低 token 连通测活（绝不回显任何密钥）
+  // AI 模型低 token 连通测活（绝不回显任何密钥；严禁跨 provider/baseUrl 复用旧密钥）
   app.post('/v1/settings/llm/test', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(testLlmSettingsRequestSchema.safeParse(request.body ?? {}));
@@ -788,10 +822,38 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         : body.baseUrl === null || body.baseUrl.trim() === ''
           ? null
           : body.baseUrl.trim();
+    const trimmedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+
+    const canReuseSavedKey =
+      trimmedKey.length === 0 &&
+      shouldPreserveExistingApiKey({
+        existingProvider: current?.provider,
+        existingBaseUrl: current?.baseUrl,
+        targetProvider: provider,
+        targetBaseUrl: baseUrl
+      });
+
     const apiKey =
-      typeof body.apiKey === 'string' && body.apiKey.trim().length > 0
-        ? body.apiKey.trim()
-        : current?.apiKey ?? null;
+      provider === 'ollama'
+        ? null
+        : trimmedKey.length > 0
+          ? trimmedKey
+          : canReuseSavedKey
+            ? current?.apiKey ?? null
+            : null;
+
+    if (
+      provider !== 'ollama' &&
+      !apiKey &&
+      (provider === 'openai' || provider === 'anthropic' || provider === 'deepseek' || provider === 'gemini')
+    ) {
+      return sendError(
+        reply,
+        400,
+        'VALIDATION_ERROR',
+        '切换服务商或接口地址后请填入对应的访问密钥再测试'
+      );
+    }
 
     const result = await llmGatewayController.testConfig({
       provider,
