@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -261,9 +261,12 @@ describe('QishuiQrLoginClient', () => {
       const mode = statSync(filePath).mode & 0o777;
       expect(mode).toBe(0o600);
 
-      // 再次读取返回同一套设备指纹
+      // 再次读取返回同一套设备指纹，且若权限被放宽会自动收紧至 0600
+      chmodSync(filePath, 0o644);
+      expect(statSync(filePath).mode & 0o777).toBe(0o644);
       const second = loadOrCreateQishuiDeviceIdentity(tempDir);
       expect(second).toEqual(first);
+      expect(statSync(filePath).mode & 0o777).toBe(0o600);
 
       // 写入非法内容后自动整份重建
       writeFileSync(filePath, JSON.stringify({ deviceId: 'bad', installId: 'bad', aid: '386088' }), 'utf8');

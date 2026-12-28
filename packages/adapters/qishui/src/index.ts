@@ -23,6 +23,7 @@ export {
   extractSessionIdFromCookie,
   formatCookieJar,
   generateDeviceIdentity,
+  isQishuiDeviceIdentity,
   loadOrCreateQishuiDeviceIdentity,
   parseBaselineCursor,
   parseQishuiCredentials,

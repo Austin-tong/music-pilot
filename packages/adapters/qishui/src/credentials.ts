@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 
@@ -80,6 +80,10 @@ export function generateDeviceIdentity(
   };
 }
 
+export function isQishuiDeviceIdentity(value: unknown): value is QishuiDeviceIdentity {
+  return strictQishuiDeviceIdentitySchema.safeParse(value).success;
+}
+
 /**
  * 读取或重建持久化本机汽水设备身份（`<dataDir>/qishui-device.json`，权限 0600）。
  * 读入时严格正则校验全部字段，格式无效或缺失则整份重建覆盖。
@@ -92,6 +96,13 @@ export function loadOrCreateQishuiDeviceIdentity(dataDir: string): QishuiDeviceI
       const parsedJson: unknown = JSON.parse(raw);
       const validated = strictQishuiDeviceIdentitySchema.safeParse(parsedJson);
       if (validated.success) {
+        try {
+          if ((statSync(filePath).mode & 0o777) !== 0o600) {
+            chmodSync(filePath, 0o600);
+          }
+        } catch {
+          // 非 POSIX 文件系统忽略 chmod
+        }
         return validated.data;
       }
     } catch {

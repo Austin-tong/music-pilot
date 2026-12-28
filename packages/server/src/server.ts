@@ -24,6 +24,7 @@ import {
 import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
+  isQishuiDeviceIdentity,
   parseQishuiCredentials,
   serializeQishuiCredentials,
   type QishuiDeviceIdentity,
@@ -936,8 +937,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   app.post('/v1/connections/qishui/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const existing = deps.vaultStore.getAccount(userId, 'qishui');
-    const existingDevice: QishuiDeviceIdentity | undefined = existing
+    const parsedDevice = existing
       ? parseQishuiCredentials(existing.credentials)?.device
+      : undefined;
+    const existingDevice: QishuiDeviceIdentity | undefined = isQishuiDeviceIdentity(parsedDevice)
+      ? parsedDevice
       : undefined;
 
     const session = await qishuiQrClient.startQrLogin(existingDevice);
@@ -965,7 +969,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         status: 'waiting',
         message: '扫码状态确认中，请勿重复轮询',
         retryAfterMs: 1_000,
-        cooling: true
+        cooling: false
       });
     }
 
