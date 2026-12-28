@@ -39,3 +39,180 @@ jobs:
 
       - name: Vitest 单元、持久化与性能基准测试
         run: npm test
+
+  docker-smoke:
+    name: docker-smoke（单容器构建 / 鉴权 / 重启持久化冒烟）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建 Docker 镜像并打印体积
+        run: |
+          docker build -t music-pilot:ci .
+          docker images music-pilot:ci
+
+      - name: 启动容器并验证拒启防线、鉴权登出与重建容器持久化
+        env:
+          CONTAINER_NAME: music-pilot-ci-smoke
+          VOLUME_NAME: music-pilot-ci-data
+        run: |
+          set -euo pipefail
+          MASTER_KEY="$(openssl rand -base64 32)"
+          ADMIN_PASSWORD="$(openssl rand -hex 16)"
+
+          assert_status() {
+            local label="$1"
+            local expected="$2"
+            shift 2
+            local body_file
+            body_file="$(mktemp)"
+            local code
+            code="$(curl -sS -o "$body_file" -w '%{http_code}' "$@")"
+            if [ "$code" != "$expected" ]; then
+              echo "FAIL [$label]: expected HTTP $expected, got HTTP $code"
+              echo "Response body: $(cat "$body_file")"
+              rm -f "$body_file"
+              docker logs "$CONTAINER_NAME" || true
+              exit 1
+            fi
+            echo "OK [$label]: HTTP $code"
+            rm -f "$body_file"
+          }
+
+          assert_track_present() {
+            local label="$1"
+            local token="$2"
+            local body_file
+            body_file="$(mktemp)"
+            local code
+            code="$(curl -sS -o "$body_file" -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:8730/v1/vault/tracks)"
+            if [ "$code" != "200" ]; then
+              echo "FAIL [$label]: expected HTTP 200, got HTTP $code"
+              echo "Response body: $(cat "$body_file")"
+              rm -f "$body_file"
+              docker logs "$CONTAINER_NAME" || true
+              exit 1
+            fi
+            if ! node -e "
+              const d = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));
+              const title = d.items?.[0]?.canonical?.title;
+              if (d.total !== 1 || title !== 'CI Smoke Track') {
+                console.error('Unexpected tracks payload:', JSON.stringify({ total: d.total, firstTitle: title }));
+                process.exit(1);
+              }
+            " "$body_file"; then
+              echo "FAIL [$label]: track assertion failed"
+              rm -f "$body_file"
+              docker logs "$CONTAINER_NAME" || true
+              exit 1
+            fi
+            echo "OK [$label]: total=1, canonical.title=CI Smoke Track"
+            rm -f "$body_file"
+          }
+
+          # 1) 非回环地址无口令启动必须非零退出拒绝启动
+          echo "Step 1: verify non-loopback startup without password is refused"
+          if docker run --rm \
+            -e "HOST=0.0.0.0" \
+            -e "MUSICPILOT_MASTER_KEY=$MASTER_KEY" \
+            music-pilot:ci; then
+            echo "FAIL [step 1]: 非回环无口令启动应当被拒绝"
+            exit 1
+          fi
+          echo "OK [step 1]: non-loopback no-password refused"
+
+          # 2) 使用命名卷与口令启动容器
+          echo "Step 2: start container with named volume and password"
+          docker volume create "$VOLUME_NAME"
+          run_container() {
+            docker run -d \
+              --name "$CONTAINER_NAME" \
+              -p 127.0.0.1:8730:8730 \
+              -v "$VOLUME_NAME:/data" \
+              -e "MUSICPILOT_MASTER_KEY=$MASTER_KEY" \
+              -e "MUSICPILOT_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
+              music-pilot:ci
+          }
+          run_container
+
+          wait_health() {
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8730/health >/dev/null; then
+                echo "OK [health]: HTTP 200"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "FAIL [health]: timed out waiting for /health"
+            docker logs "$CONTAINER_NAME" || true
+            return 1
+          }
+
+          wait_health
+
+          # 3) 未登录访问业务接口（含大小写绕过与空 JSON 请求体）必须返回 401
+          echo "Step 3: verify unauthenticated /v1/* endpoints return 401"
+          assert_status "GET /v1/vault/tracks (unauth)" "401" http://127.0.0.1:8730/v1/vault/tracks
+          assert_status "GET /V1/vault/tracks (unauth uppercase)" "401" http://127.0.0.1:8730/V1/vault/tracks
+          assert_status "POST /v1/vault/ingest (unauth empty json)" "401" -X POST -H 'Content-Type: application/json' -d '' http://127.0.0.1:8730/v1/vault/ingest
+
+          # 4) 登录获取 Cookie 与 Bearer Token 并访问业务接口
+          echo "Step 4: login and verify Bearer + Cookie auth"
+          COOKIE_JAR="$(mktemp)"
+          trap 'rm -f "$COOKIE_JAR"' EXIT
+          LOGIN_JSON="$(curl -fsS -c "$COOKIE_JAR" -X POST http://127.0.0.1:8730/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
+          TOKEN="$(printf '%s' "$LOGIN_JSON" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
+          assert_status "GET /v1/vault/tracks (bearer)" "200" -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks
+          assert_status "GET /v1/vault/tracks (cookie)" "200" -b "$COOKIE_JAR" http://127.0.0.1:8730/v1/vault/tracks
+
+          # 5) 写入一条真实持久化曲目记录（仅测试占位数据）
+          echo "Step 5: write canonical track into persistent SQLite volume"
+          docker exec "$CONTAINER_NAME" node -e "
+            import('./dist/packages/core/src/index.js').then(({ AesGcmSecretCipher, SqliteVaultStore }) => {
+              const store = new SqliteVaultStore({
+                dbPath: process.env.MUSICPILOT_DB_PATH,
+                cipher: AesGcmSecretCipher.fromBase64Key(process.env.MUSICPILOT_MASTER_KEY)
+              });
+              try {
+                store.upsertCanonicalTrack({
+                  userId: 'local-user',
+                  title: 'CI Smoke Track',
+                  artist: 'CI Artist',
+                  album: 'CI Album',
+                  isrc: 'USCI02600001',
+                  variantKind: 'original'
+                });
+              } finally {
+                store.close();
+              }
+            }).catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+          assert_track_present "step 5 before recreate" "$TOKEN"
+
+          # 6) 登出后旧 Bearer Token 与旧 Cookie 再次访问必须返回 401
+          echo "Step 6: logout and verify old Bearer + Cookie are revoked"
+          assert_status "POST /v1/auth/logout" "200" -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/auth/logout
+          assert_status "GET /v1/vault/tracks (revoked bearer)" "401" -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8730/v1/vault/tracks
+          assert_status "GET /v1/vault/tracks (revoked cookie)" "401" -b "$COOKIE_JAR" http://127.0.0.1:8730/v1/vault/tracks
+
+          # 7) 删除并重建容器挂载同一命名卷，登录后验证曲目数据持久化仍在
+          echo "Step 7: recreate container with same volume and verify persistence"
+          docker rm -f "$CONTAINER_NAME"
+          run_container
+          wait_health
+          LOGIN_JSON_2="$(curl -fsS -X POST http://127.0.0.1:8730/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"password\":\"$ADMIN_PASSWORD\"}")"
+          TOKEN_2="$(printf '%s' "$LOGIN_JSON_2" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d.token) process.exit(1); process.stdout.write(d.token);")"
+          assert_track_present "step 7 after recreate" "$TOKEN_2"
+
+      - name: 清理测试容器与临时卷
+        if: always()
+        run: |
+          docker rm -f music-pilot-ci-smoke || true
+          docker volume rm -f music-pilot-ci-data || true

@@ -112,3 +112,7 @@ export const appleMusicConnectRequestSchema = z.object({
   origin: httpUrlSchema.optional(),
   apiBaseUrl: httpUrlSchema.optional()
 });
+
+export const authLoginRequestSchema = z.object({
+  password: z.string().min(1, '口令不能为空')
+});

@@ -1,0 +1,21 @@
+services:
+  music-pilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: music-pilot
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8730}:8730"
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8730"
+      MUSICPILOT_DB_PATH: "/data/music-pilot.sqlite"
+    volumes:
+      - music-pilot-data:/data
+
+volumes:
+  music-pilot-data:
+    name: music-pilot-data
