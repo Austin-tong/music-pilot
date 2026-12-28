@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,7 @@ import {
   parseBaselineCursor,
   parseQishuiCredentials,
   serializeQishuiCredentials,
+  type QishuiCredentials,
   type QishuiDeviceIdentity,
   type QrLoginSession
 } from '../../adapters/qishui/src/index.js';
@@ -339,7 +340,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const qishuiSourceAdapter =
     deps.qishuiSourceAdapter ??
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
-  const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
+  const qrSessions = new Map<string, { userId: string; session: QrLoginSession; binding: string | null }>();
   const qrPollInFlight = new Map<string, Promise<unknown>>();
   const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
   const registeredQq = sourceAdapters.get('qq');
@@ -938,6 +939,80 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send({ items: accounts });
   });
 
+  // 扫码会话只记录绑定摘要，不额外持有旧凭据。同步推进游标不改变绑定。
+  function bindingKey(account: DecryptedPlatformAccount | null) {
+    return account ? createHash('sha256').update(account.credentials).digest('hex') : null;
+  }
+
+  async function bindQishui(
+    userId: string,
+    credentials: QishuiCredentials,
+    existing: DecryptedPlatformAccount | null,
+    mode: 'manual' | 'qr'
+  ) {
+    const me = await qishuiSourceAdapter.fetchMe(credentials);
+    const old = existing && parseQishuiCredentials(existing.credentials);
+    let previousId = old?.platformUserId;
+    if (existing && !previousId) {
+      // 旧版未保存平台 ID。只能用旧凭据独立核实，不能根据昵称或收藏猜测。
+      if (!old) throw new ConflictError('无法确认原汽水账号归属，已保留原绑定');
+      try {
+        previousId = (await qishuiSourceAdapter.fetchMe(old)).userId;
+      } catch (error) {
+        if (error instanceof AuthExpiredError) {
+          throw new ConflictError('原汽水凭据已失效，无法确认进度归属，已保留原绑定');
+        }
+        throw error;
+      }
+    }
+
+    const plaintextCredentials = serializeQishuiCredentials({ ...credentials, platformUserId: me.userId });
+    const sameUser = previousId === me.userId;
+    let cursor = sameUser && existing ? existing.cursor : null;
+    let baselineWarning: string | null = null;
+    if (!parseBaselineCursor(cursor)) {
+      const now = Date.now();
+      const probe: DecryptedPlatformAccount = {
+        id: existing?.id ?? 'probe', userId, platform: 'qishui', status: 'connected',
+        credentials: plaintextCredentials, cursor: null, lastVerifiedAt: null,
+        createdAt: existing?.createdAt ?? now, updatedAt: now
+      };
+      try {
+        const baseline = await qishuiSourceAdapter.fetchLikesSince(probe, null);
+        if (!parseBaselineCursor(baseline.nextCursor)) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线无效，请稍后重试');
+        }
+        cursor = baseline.nextCursor;
+      } catch (error) {
+        // 仅首次扫码可保存已验明身份的凭据，交由调度器重试空基线。
+        if (existing || mode !== 'qr' || error instanceof AuthExpiredError) throw error;
+        baselineWarning = error instanceof DomainError
+          ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
+      }
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'qishui');
+    // 同账号续期跟随并发同步的最新进度。换号若遇原账号进度变化，放弃迟到的结果。
+    if (
+      latest?.id !== existing?.id ||
+      latest?.credentials !== existing?.credentials ||
+      (!sameUser && latest?.cursor !== existing?.cursor)
+    ) {
+      throw new ConflictError('汽水账号或同步进度已更新，请重新连接');
+    }
+    if (sameUser && latest && parseBaselineCursor(latest.cursor)) {
+      cursor = latest.cursor;
+    }
+
+    const now = Date.now();
+    const account = deps.vaultStore.saveAccount({
+      id: latest?.id, userId, platform: 'qishui', status: 'connected',
+      plaintextCredentials, cursor, lastVerifiedAt: now, now
+    });
+    deps.syncScheduler?.resumeSource('qishui');
+    return { account, accountLabel: me.nickname || me.userId, baselineWarning };
+  }
+
   // 启动汽水音乐扫码登录会话
   app.post('/v1/connections/qishui/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -950,7 +1025,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       : undefined;
 
     const session = await qishuiQrClient.startQrLogin(existingDevice);
-    qrSessions.set(session.sessionId, { userId, session });
+    qrSessions.set(session.sessionId, { userId, session, binding: bindingKey(existing) });
 
     return reply.send({
       sessionId: session.sessionId,
@@ -1008,73 +1083,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         };
       }
 
-      // 轮询期间同步可能已推进，确认后才读取游标。会话和设备均不能标识平台账号。
       qrSessions.delete(params.sessionId);
-      const now = Date.now();
       const existing = deps.vaultStore.getAccount(userId, 'qishui');
-      const previousId = existing && parseQishuiCredentials(existing.credentials)?.platformUserId;
-      const currentId = poll.credentials.platformUserId;
-      const switched = previousId && currentId && previousId !== currentId;
-      // SQLite 对 null 保留旧值。换号时用适配器解析为无基线的标记隔离旧进度，
-      // 即使首次拉取失败，后续巡检也只会建立新基线。
-      const cursor = switched && existing?.cursor ? '{"mode":"pending"}' : existing?.cursor ?? null;
-      const plaintextCredentials = serializeQishuiCredentials(poll.credentials);
-      const saveConnected = (nextCursor: string | null) =>
-        deps.vaultStore.saveAccount({
-          userId,
-          platform: 'qishui',
-          status: 'connected',
-          plaintextCredentials,
-          cursor: nextCursor,
-          lastVerifiedAt: now,
-          now
-        });
-
-      const saved = saveConnected(cursor);
-      let account: PlatformAccount | DecryptedPlatformAccount = saved;
-      let baselineEstablished = parseBaselineCursor(saved.cursor) !== null;
-      let baselineWarning: string | null = null;
-      try {
-        if (!baselineEstablished) {
-          const baseline = await qishuiSourceAdapter.fetchLikesSince(
-            { ...saved, credentials: plaintextCredentials, cursor: null },
-            null
-          );
-          // 等待上游时可能已完成同步或再次重连，迟到的基线不能回写旧快照。
-          const latest = deps.vaultStore.getAccount(userId, 'qishui');
-          if (
-            latest?.id === saved.id &&
-            latest.updatedAt === saved.updatedAt &&
-            latest.credentials === plaintextCredentials &&
-            latest.cursor === saved.cursor &&
-            latest.status === saved.status
-          ) {
-            account = saveConnected(baseline.nextCursor);
-          } else if (latest) {
-            account = latest;
-          }
-          baselineEstablished = parseBaselineCursor(account.cursor) !== null;
-        }
-      } catch (error) {
-        const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';
-        const safeMsg =
-          error instanceof DomainError ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
-        baselineWarning = safeMsg;
-        request.log.warn(
-          { platform: 'qishui', stage: 'establish_baseline', errorCode: safeCode, reason: safeMsg },
-          '汽水扫码确认后建立基线失败'
-        );
+      if (bindingKey(existing) !== entry.binding) {
+        return { status: 'failed', message: '汽水绑定已更新，请重新扫码' };
       }
-
-      deps.syncScheduler?.resumeSource('qishui');
-
-      return {
-        status: 'confirmed',
-        message: baselineWarning ? `登录成功（${baselineWarning}）` : poll.message,
-        baselineEstablished,
-        baselineWarning,
-        account: toPublicConnection(account)
-      };
+      try {
+        const { account, baselineWarning } = await bindQishui(userId, poll.credentials, existing, 'qr');
+        return {
+          status: 'confirmed',
+          message: baselineWarning ? `登录成功（${baselineWarning}）` : poll.message,
+          baselineEstablished: !baselineWarning,
+          baselineWarning,
+          account: toPublicConnection(account)
+        };
+      } catch (error) {
+        return {
+          status: 'failed',
+          message: error instanceof DomainError ? error.message : '汽水连接失败，请稍后重试'
+        };
+      }
     })();
 
     qrPollInFlight.set(params.sessionId, work);
@@ -1195,39 +1223,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         ? loadOrCreateQishuiDeviceIdentity(deps.dataDir)
         : generateDeviceIdentity();
 
-    const now = Date.now();
-    const plaintextCredentials = serializeQishuiCredentials({
-      sessionId,
-      cookie: normalizedCookie,
-      device,
-      expiresAt: null
-    });
-
-    const probeAccount: DecryptedPlatformAccount = {
-      id: existing?.id ?? 'probe',
-      userId,
-      platform: 'qishui',
-      status: 'connected',
-      credentials: plaintextCredentials,
-      cursor: existing?.cursor ?? null,
-      lastVerifiedAt: null,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now
-    };
-
-    let accountLabel: string | null = null;
     try {
-      const checkResult = await qishuiSourceAdapter.checkAuth(probeAccount);
-      if (!checkResult.valid) {
-        return sendError(
-          reply,
-          401,
-          'AUTH_EXPIRED',
-          '汽水音乐凭证无效或已过期，请检查后重新粘贴'
-        );
-      }
-      accountLabel = checkResult.accountLabel;
+      const { account, accountLabel } = await bindQishui(userId, {
+        sessionId, cookie: normalizedCookie, device, expiresAt: null
+      }, existing, 'manual');
+      return reply.send({
+        connection: toPublicConnection(account),
+        accountLabel,
+        baselineEstablished: true,
+        baselineWarning: null
+      });
     } catch (error) {
+      if (error instanceof ConflictError) throw error;
       if (error instanceof AuthExpiredError) {
         return sendError(
           reply,
@@ -1245,76 +1252,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       request.log.warn(
         {
           platform: 'qishui',
-          stage: 'manual_connect_verify',
+          stage: 'manual_connect',
           errorCode: error instanceof DomainError ? error.code : 'UPSTREAM_ERROR'
         },
-        '汽水音乐手动凭证校验失败'
+        '汽水音乐手动连接失败'
       );
       return sendError(
         reply,
         502,
         'UPSTREAM_ERROR',
-        '汽水音乐校验服务暂时不可用，请稍后重试'
+        '汽水音乐连接服务暂时不可用，请稍后重试'
       );
     }
-
-    // 首次连接（尚无既有游标）：先拉取并构建初始基线，仅基线成功后才原子落库 connected + 游标，绝不写入空游标账号
-    let nextCursor: string | null = existing?.cursor ?? null;
-    if (!nextCursor) {
-      try {
-        const baseline = await qishuiSourceAdapter.fetchLikesSince(probeAccount, null);
-        nextCursor = baseline.nextCursor;
-      } catch (error) {
-        if (error instanceof AuthExpiredError) {
-          return sendError(
-            reply,
-            401,
-            'AUTH_EXPIRED',
-            '汽水音乐凭证无效或已过期，请检查后重新粘贴'
-          );
-        }
-        if (error instanceof RateLimitedError) {
-          return sendError(reply, 429, error.code, '汽水音乐请求触发限流，请稍后重试');
-        }
-        if (error instanceof DomainError && error.code === 'UPSTREAM_TIMEOUT') {
-          return sendError(reply, 504, error.code, '汽水音乐基线拉取超时，请稍后重试');
-        }
-        request.log.warn(
-          {
-            platform: 'qishui',
-            stage: 'manual_connect_baseline',
-            errorCode: error instanceof DomainError ? error.code : 'UPSTREAM_ERROR'
-          },
-          '汽水手动连接建立基线失败'
-        );
-        return sendError(
-          reply,
-          502,
-          'UPSTREAM_ERROR',
-          '汽水音乐基线拉取暂时失败，请稍后重试'
-        );
-      }
-    }
-
-    const account = deps.vaultStore.saveAccount({
-      id: existing?.id,
-      userId,
-      platform: 'qishui',
-      status: 'connected',
-      plaintextCredentials,
-      cursor: nextCursor,
-      lastVerifiedAt: now,
-      now
-    });
-
-    deps.syncScheduler?.resumeSource('qishui');
-
-    return reply.send({
-      connection: toPublicConnection(account),
-      accountLabel,
-      baselineEstablished: true,
-      baselineWarning: null
-    });
   });
 
   // 显式分批导入汽水历史「我喜欢」

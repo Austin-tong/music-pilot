@@ -554,7 +554,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     return credentials;
   }
 
-  private async fetchMe(credentials: QishuiCredentials): Promise<{ userId: string; nickname: string }> {
+  async fetchMe(credentials: QishuiCredentials): Promise<{ userId: string; nickname: string }> {
     const url = new URL('/luna/pc/me', this.baseUrl);
     applyQishuiPcQueryParams(url, credentials);
 

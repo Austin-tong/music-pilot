@@ -19,6 +19,7 @@ import {
   QishuiSourceAdapter,
   loadOrCreateQishuiDeviceIdentity,
   parseBaselineCursor,
+  parseQishuiCredentials,
   serializeQishuiCredentials
 } from '../../../adapters/qishui/src/index.js';
 import { createServer } from '../server.js';
@@ -406,7 +407,7 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     }
   });
 
-  it('扫码可识别换号时隔离旧锚点，基线失败后可重试，迟到结果不覆盖同步进度', async () => {
+  it('首次扫码基线失败后可重试，迟到结果不覆盖同步进度', async () => {
     const vaultStore = new SqliteVaultStore({
       dbPath: ':memory:',
       cipher: AesGcmSecretCipher.fromBase64Key(Buffer.alloc(32, 1).toString('base64'))
@@ -430,12 +431,12 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     const credentials = {
       sessionId: MOCK_SESSION_ID,
       cookie: `sessionid=${MOCK_SESSION_ID}`,
-      platformUserId: 'new-user',
       device: { deviceId: '1', installId: '2', aid: '386088' }
     };
     vi.spyOn(qishuiQrClient, 'pollQrLogin').mockResolvedValue({
       status: 'confirmed', message: '登录成功', credentials
     });
+    vi.spyOn(qishuiSourceAdapter, 'fetchMe').mockResolvedValue({ userId: 'new-user', nickname: '' });
     const fetchLikes = vi.spyOn(qishuiSourceAdapter, 'fetchLikesSince')
       .mockRejectedValueOnce(new Error('模拟基线失败'))
       .mockImplementationOnce((account, cursor) => {
@@ -451,13 +452,6 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
         return Promise.resolve({ items: [], nextCursor: 'late', hasMore: false });
       });
     try {
-      vaultStore.saveAccount({
-        userId: 'local-user',
-        platform: 'qishui',
-        status: 'connected',
-        plaintextCredentials: serializeQishuiCredentials({ ...credentials, platformUserId: 'old-user' }),
-        cursor: 'old'
-      });
       expect(await scan(app)).toMatchObject({
         status: 'confirmed', baselineEstablished: false, baselineWarning: '汽水基线拉取暂时失败，稍后会自动重试'
       });
@@ -466,6 +460,106 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       expect(await scan(app)).toMatchObject({ baselineEstablished: true, account: { cursor: 'newer' } });
       expect(fetchLikes).toHaveBeenCalledTimes(2);
       expect(vaultStore.getAccount('local-user', 'qishui')?.cursor).toBe('newer');
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
+  it.each([
+    { mode: 'qr', history: ['X', 'Y'] },
+    { mode: 'qr', history: ['B', 'C', 'D'] },
+    { mode: 'manual', history: ['X', 'Y'] },
+    { mode: 'manual', history: ['B', 'C', 'D'] }
+  ])('$mode 按真实身份迁移旧绑定，换号只建基线，失败保留原进度', async ({ mode, history }) => {
+    const vaultStore = new SqliteVaultStore({
+      dbPath: ':memory:',
+      cipher: AesGcmSecretCipher.fromBase64Key(Buffer.alloc(32, 2).toString('base64'))
+    });
+    const credentials = {
+      sessionId: 'fresh', cookie: 'sessionid=fresh',
+      device: { deviceId: '1', installId: '2', aid: '386088' }
+    };
+    const qishuiQrClient = new QishuiQrLoginClient({
+      fetchImpl: () => Promise.resolve(Response.json({
+        message: 'success', data: { error_code: 0, token: 'mock-token' }
+      }))
+    });
+    vi.spyOn(qishuiQrClient, 'pollQrLogin').mockResolvedValue({
+      status: 'confirmed', message: '登录成功', credentials
+    });
+    let legacyStatus = 401;
+    let currentId = 'old';
+    let collectionStatus = 503;
+    let collections = 0;
+    const qishuiSourceAdapter = new QishuiSourceAdapter({
+      fetchImpl: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname.endsWith('/me')) {
+          const legacy = new Headers(init?.headers).get('cookie') === 'sessionid=legacy';
+          return Promise.resolve(Response.json({
+            status_code: 0, my_info: { id: legacy ? 'old' : currentId, nickname: '相同昵称' }
+          }, { status: legacy ? legacyStatus : 200 }));
+        }
+        collections++;
+        return Promise.resolve(Response.json({
+          status_code: 0, has_more: false,
+          mixed_collections: history.map(id => ({
+            playable: { id, name: id, artists: [{ name: '歌手' }] }
+          }))
+        }, { status: collectionStatus }));
+      }
+    });
+    const app = createServer({
+      vaultStore, qishuiSourceAdapter, qishuiQrClient,
+      syncPipeline: new SyncPipeline({
+        vaultStore, trackResolver: new DefaultTrackResolver({ vaultStore }),
+        entitlementGate: new OpenSourceEntitlementGate()
+      })
+    });
+    const connect = async () => {
+      if (mode === 'qr') return (await scan(app) as { status: string }).status;
+      const result = await app.inject({
+        method: 'POST', url: '/v1/connections/qishui', payload: { cookie: credentials.cookie }
+      });
+      return result.statusCode;
+    };
+    const read = () => vaultStore.getAccount('local-user', 'qishui');
+    try {
+      vaultStore.saveAccount({
+        userId: 'local-user', platform: 'qishui', status: 'expired',
+        plaintextCredentials: serializeQishuiCredentials({
+          ...credentials, sessionId: 'legacy', cookie: 'sessionid=legacy'
+        }),
+        cursor: JSON.stringify({ mode: 'baseline', anchorTrackId: 'A',
+          anchorTrackIds: ['A', 'B', 'C'], establishedAt: 1 })
+      });
+      const original = read();
+      expect(await connect()).toBe(mode === 'qr' ? 'failed' : 409);
+      expect(read()).toEqual(original);
+      legacyStatus = 503;
+      expect(await connect()).toBe(mode === 'qr' ? 'failed' : 502);
+      expect(read()).toEqual(original);
+      legacyStatus = 200;
+      expect(await connect()).toBe(mode === 'qr' ? 'confirmed' : 200);
+      const renewed = read();
+      expect(renewed?.cursor).toBe(original?.cursor);
+      expect(parseQishuiCredentials(renewed?.credentials ?? '')?.platformUserId).toBe('old');
+      expect(collections).toBe(0);
+
+      currentId = '';
+      expect(await connect()).toBe(mode === 'qr' ? 'failed' : 401);
+      expect(read()).toEqual(renewed);
+      currentId = 'new';
+      expect(await connect()).toBe(mode === 'qr' ? 'failed' : 502);
+      expect(read()).toEqual(renewed);
+      collectionStatus = 200;
+      expect(await connect()).toBe(mode === 'qr' ? 'confirmed' : 200);
+      const switched = read();
+      if (!switched) throw new Error('缺少换号后的绑定');
+      expect(parseQishuiCredentials(switched.credentials)?.platformUserId).toBe('new');
+      expect(parseBaselineCursor(switched.cursor)?.anchorTrackIds).toEqual(history);
+      expect((await qishuiSourceAdapter.fetchLikesSince(switched, switched.cursor)).items).toEqual([]);
     } finally {
       await app.close();
       vaultStore.close();
