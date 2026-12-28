@@ -1,9 +1,21 @@
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AppleMusicWebLoginManager,
   type CdpWebSocketLike,
   type SpawnedBrowserHandle
 } from '../index.js';
+import { defaultLaunchBrowser } from '../web-login.js';
 
 class FakeCdpWebSocket implements CdpWebSocketLike {
   readyState = 1;
@@ -718,5 +730,138 @@ describe('AppleMusicWebLoginManager', () => {
       expect.anything(),
       expect.anything()
     );
+  });
+
+  it('回归旧端口：defaultLaunchBrowser 启动前清理旧 DevToolsActivePort，保留登录态文件并返回新端口，关闭后清理端口文件', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'mp-apple-stale-port-'));
+    const userDataDir = join(tempRoot, 'profile');
+    const cookiesFile = join(userDataDir, 'Cookies');
+    const portFile = join(userDataDir, 'DevToolsActivePort');
+    const fakeBrowserPath = join(tempRoot, 'fake-browser.mjs');
+    const abortController = new AbortController();
+
+    try {
+      // 模拟持久化目录中已有登录态 Cookies 与上一次遗留的死端口文件
+      writeFileSync(fakeBrowserPath, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const userDataArg = process.argv.find((arg) => arg.startsWith('--user-data-dir='));
+const dir = userDataArg ? userDataArg.slice('--user-data-dir='.length) : '';
+setTimeout(() => {
+  if (dir) {
+    writeFileSync(join(dir, 'DevToolsActivePort'), '59999\\n/devtools/browser/new-session\\n', 'utf8');
+  }
+  process.stderr.write('DevTools listening on ws://127.0.0.1:59999/devtools/browser/new-session\\n');
+}, 300);
+const keepAlive = setTimeout(() => {}, 10000);
+process.on('SIGTERM', () => {
+  clearTimeout(keepAlive);
+  process.exit(0);
+});
+`, 'utf8');
+      chmodSync(fakeBrowserPath, 0o755);
+
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(userDataDir, { recursive: true });
+      writeFileSync(cookiesFile, 'preserved-cookie-data', 'utf8');
+      writeFileSync(portFile, '54536\n/devtools/browser/stale-dead-session\n', 'utf8');
+      const staleTime = new Date(Date.now() - 5_000);
+      utimesSync(portFile, staleTime, staleTime);
+
+      const startedAt = Date.now();
+      const handle = await defaultLaunchBrowser({
+        executablePath: fakeBrowserPath,
+        userDataDir,
+        targetUrl: 'https://music.apple.com',
+        signal: abortController.signal
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(handle.wsEndpoint).toBe('ws://127.0.0.1:59999/devtools/browser/new-session');
+      expect(handle.wsEndpoint).not.toContain('54536');
+      expect(elapsedMs).toBeGreaterThanOrEqual(250);
+      expect(handle.isAlive?.()).toBe(true);
+      expect(readFileSync(cookiesFile, 'utf8')).toBe('preserved-cookie-data');
+
+      await handle.close();
+      expect(existsSync(portFile)).toBe(false);
+      expect(readFileSync(cookiesFile, 'utf8')).toBe('preserved-cookie-data');
+    } finally {
+      abortController.abort();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('回归瞬态竞争：首次 WebSocket 在 open 前 error，第 2 次重试 open 成功且不误报 failed 并完成捕获', async () => {
+    const sockets: FakeCdpWebSocket[] = [];
+    const confirmedSpy = vi.fn();
+    const closeSpy = vi.fn(() => Promise.resolve());
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({
+          pid: 8001,
+          wsEndpoint: 'ws://127.0.0.1:59999/devtools/browser/retry',
+          isAlive: () => true,
+          close: closeSpy
+        })
+      ),
+      createWebSocket: () => {
+        const ws = new FakeCdpWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      nudgeDelayMs: 0,
+      checkAuth: vi.fn(() =>
+        Promise.resolve({ valid: true, accountLabel: 'us', expiresAt: null })
+      ),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-ws-retry');
+    expect(sockets).toHaveLength(1);
+
+    // 模拟新端口刚写入但 listener 尚未 accept 完毕，触发瞬态 error + close
+    sockets[0]?.emit('error', new Error('ECONNREFUSED'));
+    sockets[0]?.emit('close', {});
+
+    // 重试等待期间会话必须保持 waiting，绝不得误报 failed/expired
+    expect(manager.getSession('user-ws-retry', session.sessionId)?.status).toBe('waiting');
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // 等待 200ms 后的第 2 次连接建立
+    await vi.waitFor(() => {
+      expect(sockets).toHaveLength(2);
+    }, { timeout: 1_000 });
+
+    const secondWs = sockets[1]!;
+    secondWs.emit('open', {});
+    secondWs.emitCdpEvent('Network.requestWillBeSent', {
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/catalog/us/songs/1',
+        headers: {
+          Authorization: 'Bearer retry_dev_token',
+          'Media-User-Token': 'retry_mut_token'
+        }
+      }
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-ws-retry', session.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
+    expect(confirmedSpy).toHaveBeenCalledWith(
+      'user-ws-retry',
+      expect.objectContaining({
+        developerToken: 'retry_dev_token',
+        mediaUserToken: 'retry_mut_token',
+        storefront: 'us'
+      }),
+      expect.anything(),
+      expect.anything()
+    );
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });
