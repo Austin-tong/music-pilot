@@ -1284,4 +1284,139 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       vi.useRealTimers();
     }
   });
+
+  it('回归 P1-1：管理员认证开启时 401 AUTH_EXPIRED 不弹解锁遮罩并保留输入，对照 401 UNAUTHORIZED 正常弹出解锁遮罩', async () => {
+    let nextQishuiCode: 'AUTH_EXPIRED' | 'UNAUTHORIZED' = 'AUTH_EXPIRED';
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ authEnabled: true, authenticated: true, mode: 'password' }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-sess-auth-check',
+              qrUrl: 'https://api.qishui.com/qr/auth-check',
+              qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              expiresAt: Date.now() + 180_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: nextQishuiCode,
+                message:
+                  nextQishuiCode === 'AUTH_EXPIRED'
+                    ? '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+                    : '未授权访问，请先登录'
+              }
+            }),
+            { status: 401 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushPromises();
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await flushPromises();
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+      });
+      await flushPromises();
+
+      // 手动展开兜底表单
+      const toggleBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级：扫码触发安全验证？手动填入凭证')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        toggleBtn.click();
+      });
+      await flushPromises();
+
+      const input = container.querySelector('#qishui-manual-cookie') as HTMLInputElement;
+      const submitBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('验证并保存')
+      ) as HTMLButtonElement;
+
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'sessionid=wrong_platform_cookie');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+
+      // 1. 401 AUTH_EXPIRED：不弹解锁遮罩，保留输入并内联红色报错
+      nextQishuiCode = 'AUTH_EXPIRED';
+      await act(async () => {
+        submitBtn.click();
+      });
+      await flushPromises();
+      expect(container.querySelector('input[type="password"]#admin-password')).toBeNull();
+      expect(container.textContent).not.toContain('解锁音乐库控制台');
+      expect(input.value).toBe('sessionid=wrong_platform_cookie');
+      expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+        '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+      );
+
+      // 2. 对照 401 UNAUTHORIZED：正常弹出管理员解锁遮罩
+      nextQishuiCode = 'UNAUTHORIZED';
+      await act(async () => {
+        submitBtn.click();
+      });
+      await flushPromises();
+      expect(container.textContent).toContain('解锁音乐库控制台');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

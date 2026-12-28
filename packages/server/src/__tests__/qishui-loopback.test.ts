@@ -806,12 +806,14 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     });
 
     let nextStatus = 401;
-    const qsFetch = vi.fn(() =>
+    const qsFetchMock = vi.fn(() =>
       Promise.resolve(
         new Response(JSON.stringify({ status_code: nextStatus }), { status: nextStatus })
       )
-    ) as unknown as typeof fetch;
-    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qsFetch });
+    );
+    const qishuiSourceAdapter = new QishuiSourceAdapter({
+      fetchImpl: qsFetchMock as unknown as typeof fetch
+    });
 
     const app = createServer({
       vaultStore,
@@ -829,14 +831,22 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     });
 
     try {
-      // 1. 非法控制字符注入返回 400
-      const badCtrl = await app.inject({
-        method: 'POST',
-        url: '/v1/connections/qishui',
-        payload: { cookie: 'sessionid=abc\r\nX-Injected: 1' }
-      });
-      expect(badCtrl.statusCode).toBe(400);
-      expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+      // 1. 非法控制字符注入（内嵌 \r\n、首 \r、尾 \n）均返回 400 且零上游请求
+      qsFetchMock.mockClear();
+      for (const badCookie of [
+        'sessionid=abc\r\nX-Injected: 1',
+        '\rsessionid=abc',
+        'sessionid=abc\n'
+      ]) {
+        const badCtrl = await app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui',
+          payload: { cookie: badCookie }
+        });
+        expect(badCtrl.statusCode).toBe(400);
+        expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+      }
+      expect(qsFetchMock).not.toHaveBeenCalled();
 
       // 2. 上游 401 无效凭据返回 401 且不写库
       nextStatus = 401;
@@ -872,6 +882,63 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       expect(unauth.statusCode).toBe(401);
     } finally {
       await authedApp.close();
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
+  it('回归 P1-2：首次手动连接 checkAuth 成功但基线收藏列表返回 503 时返回 502 且绝不写入空游标账号', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    const qsFetch = vi.fn((input: string | URL | Request) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      if (url.pathname === '/luna/pc/me') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status_code: 0,
+              my_info: { id: '778899', nickname: '基线失败测试号' }
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.pathname === '/luna/pc/user/collection/mixed') {
+        return Promise.resolve(new Response('Service Unavailable', { status: 503 }));
+      }
+      return Promise.resolve(new Response('', { status: 404 }));
+    }) as unknown as typeof fetch;
+
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qsFetch });
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiSourceAdapter
+    });
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { cookie: 'sessionid=baseline_503_secret' }
+      });
+      expect(res.statusCode).toBe(502);
+      expect(res.body).not.toContain('baseline_503_secret');
+      expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+    } finally {
       await app.close();
       vaultStore.close();
     }

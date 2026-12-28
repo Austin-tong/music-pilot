@@ -61,10 +61,6 @@ export class MusicPilotApi {
       credentials: 'include'
     });
 
-    if (response.status === 401 && !opts.skipUnauthorizedHook) {
-      this.onUnauthorized?.();
-    }
-
     if (!response.ok) {
       let code = 'HTTP_ERROR';
       let message = '请求未完成，请稍后重试';
@@ -80,6 +76,9 @@ export class MusicPilotApi {
         }
       } catch {
         // 保持安全默认文案
+      }
+      if (response.status === 401 && !opts.skipUnauthorizedHook && code === 'UNAUTHORIZED') {
+        this.onUnauthorized?.();
       }
       throw new ApiError(response.status, code, message);
     }

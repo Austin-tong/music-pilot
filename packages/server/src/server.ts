@@ -1242,60 +1242,62 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       );
     }
 
-    // 校验通过后再落盘：保留既有基线游标；若尚无基线则与扫码确认一致仅建基线（绝不倒灌历史曲目）
-    let account = deps.vaultStore.saveAccount({
+    // 首次连接（尚无既有游标）：先拉取并构建初始基线，仅基线成功后才原子落库 connected + 游标，绝不写入空游标账号
+    let nextCursor: string | null = existing?.cursor ?? null;
+    if (!nextCursor) {
+      try {
+        const baseline = await qishuiSourceAdapter.fetchLikesSince(probeAccount, null);
+        nextCursor = baseline.nextCursor;
+      } catch (error) {
+        if (error instanceof AuthExpiredError) {
+          return sendError(
+            reply,
+            401,
+            'AUTH_EXPIRED',
+            '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+          );
+        }
+        if (error instanceof RateLimitedError) {
+          return sendError(reply, 429, error.code, '汽水音乐请求触发限流，请稍后重试');
+        }
+        if (error instanceof DomainError && error.code === 'UPSTREAM_TIMEOUT') {
+          return sendError(reply, 504, error.code, '汽水音乐基线拉取超时，请稍后重试');
+        }
+        request.log.warn(
+          {
+            platform: 'qishui',
+            stage: 'manual_connect_baseline',
+            errorCode: error instanceof DomainError ? error.code : 'UPSTREAM_ERROR'
+          },
+          '汽水手动连接建立基线失败'
+        );
+        return sendError(
+          reply,
+          502,
+          'UPSTREAM_ERROR',
+          '汽水音乐基线拉取暂时失败，请稍后重试'
+        );
+      }
+    }
+
+    const account = deps.vaultStore.saveAccount({
       id: existing?.id,
       userId,
       platform: 'qishui',
       status: 'connected',
       plaintextCredentials,
-      cursor: existing?.cursor ?? null,
+      cursor: nextCursor,
       lastVerifiedAt: now,
       now
     });
-
-    let baselineEstablished = Boolean(existing?.cursor);
-    let baselineWarning: string | null = null;
-    if (!existing?.cursor) {
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
-        if (decrypted) {
-          const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
-          account = deps.vaultStore.saveAccount({
-            id: account.id,
-            userId,
-            platform: 'qishui',
-            status: 'connected',
-            plaintextCredentials,
-            cursor: baseline.nextCursor,
-            lastVerifiedAt: now,
-            now
-          });
-          baselineEstablished = true;
-        }
-      } catch (error) {
-        const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';
-        const safeMsg =
-          error instanceof DomainError ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
-        baselineWarning = safeMsg;
-        request.log.warn(
-          {
-            platform: 'qishui',
-            stage: 'manual_connect_baseline',
-            errorCode: safeCode
-          },
-          '汽水手动连接后建立基线失败'
-        );
-      }
-    }
 
     deps.syncScheduler?.resumeSource('qishui');
 
     return reply.send({
       connection: toPublicConnection(account),
       accountLabel,
-      baselineEstablished,
-      baselineWarning
+      baselineEstablished: true,
+      baselineWarning: null
     });
   });
 
