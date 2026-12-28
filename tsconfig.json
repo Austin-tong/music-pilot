@@ -20,6 +20,7 @@
     "packages/core/src/**/*.ts",
     "packages/server/src/**/*.ts",
     "packages/adapters/qishui/src/**/*.ts",
+    "packages/adapters/netease/src/**/*.ts",
     "packages/adapters/apple-music/src/**/*.ts",
     "packages/adapters/spotify/src/**/*.ts"
   ],
@@ -29,6 +30,7 @@
     "packages/core/src/__tests__/**/*.ts",
     "packages/server/src/__tests__/**/*.ts",
     "packages/adapters/qishui/src/__tests__/**/*.ts",
+    "packages/adapters/netease/src/__tests__/**/*.ts",
     "packages/adapters/apple-music/src/__tests__/**/*.ts",
     "packages/adapters/spotify/src/__tests__/**/*.ts"
   ]
