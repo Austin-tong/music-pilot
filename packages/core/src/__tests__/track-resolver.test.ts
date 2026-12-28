@@ -491,34 +491,82 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
     ]).toEqual([true, true, true, true]);
   });
 
-  it('回归：ISRC 命中变体且存在原版时交由 L3 归一，不直接在 L2 锁死变体', async () => {
-    const { gateway, calls } = makeFakeLlm(() => ({
-      text: '',
-      stopReason: 'tool_use',
-      toolCalls: [
-        {
-          id: 't-orig',
-          name: 'submit_resolution',
-          arguments: {
-            outcome: 'matched',
-            catalogTrackId: 'am-orig',
-            sourceVariantKind: 'cover',
-            reason: '存在原版，归一到原版'
-          }
-        }
-      ],
-      usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 40, outputTokens: 15, latencyMs: 5 }
-    }));
+  it('同版优先：ISRC 命中官方 Live 且目标库同时存在原版时，L2 直接命中官方 Live（0 LLM token）', async () => {
+    const { gateway, calls } = makeFakeLlm(() => {
+      throw new Error('同版优先 ISRC 命中正式 Live 时不应调用 LLM');
+    });
 
     const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
     const res = await resolver.resolve(
       {
         platform: 'qishui',
-        platformTrackId: 'qs-var-isrc',
-        title: '红豆 (Cover)',
-        artist: '某翻唱',
-        album: null,
-        isrc: 'HKC019800101',
+        platformTrackId: 'qs-live-isrc',
+        title: '七里香 (Live)',
+        artist: '周杰伦',
+        album: '2004 Live',
+        isrc: 'TWK970400101',
+        durationMs: null,
+        url: null,
+        hintVariantKind: 'live'
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'original'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-live',
+            title: '七里香 (Live)',
+            artist: '周杰伦',
+            album: '2004 Live',
+            releaseYear: 2004,
+            isrc: 'TWK970400101',
+            url: null,
+            variantKind: 'live'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(calls).toHaveLength(0);
+    expect(res.kind).toBe('matched');
+    if (res.kind === 'matched') {
+      expect(res.resolutionStage).toBe('deterministic');
+      expect(res.targetTrack.catalogTrackId).toBe('am-live');
+      expect(res.canonical.variantKind).toBe('live');
+      expect(res.sourceVariantKind).toBe('live');
+      expect(res.usage.inputTokens).toBe(0);
+      expect(res.usage.outputTokens).toBe(0);
+    }
+  });
+
+  it('同版优先：无 ISRC 时标准化曲名+艺人+同版型唯一精确直配官方 Live 与正式翻唱（0 LLM token）', async () => {
+    const { gateway, calls } = makeFakeLlm(() => {
+      throw new Error('目标库存在唯一同款正式版本时不应调用 LLM');
+    });
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+
+    // 官方 Live 同版命中，不被强替为原版
+    const liveRes = await resolver.resolve(
+      {
+        platform: 'netease',
+        platformTrackId: 'ne-live-no-isrc',
+        title: '七里香 (Live)',
+        artist: '周杰伦',
+        album: '2004 Live',
+        isrc: null,
         durationMs: null,
         url: null
       },
@@ -526,15 +574,55 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
         Promise.resolve([
           {
             platform: 'apple_music',
-            catalogTrackId: 'am-cover',
-            title: '红豆 (Cover)',
-            artist: '某翻唱',
-            album: null,
-            releaseYear: 2022,
-            isrc: 'HKC019800101',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: null,
             url: null,
-            variantKind: 'cover'
+            variantKind: 'original'
           },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-live',
+            title: '七里香 (Live)',
+            artist: '周杰伦',
+            album: '2004 Live',
+            releaseYear: 2004,
+            isrc: null,
+            url: null,
+            variantKind: 'live'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(liveRes.kind).toBe('matched');
+    if (liveRes.kind === 'matched') {
+      expect(liveRes.resolutionStage).toBe('deterministic');
+      expect(liveRes.targetTrack.catalogTrackId).toBe('am-live');
+      expect(liveRes.canonical.variantKind).toBe('live');
+      expect(liveRes.sourceVariantKind).toBe('live');
+      expect(liveRes.usage.inputTokens).toBe(0);
+    }
+
+    // 正式翻唱同版命中，不被强替为原版
+    const coverRes = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-cover-no-isrc',
+        title: '红豆 (Cover)',
+        artist: '某正式翻唱歌手',
+        album: null,
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
           {
             platform: 'apple_music',
             catalogTrackId: 'am-orig',
@@ -542,7 +630,82 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
             artist: '王菲',
             album: '唱游',
             releaseYear: 1998,
-            isrc: 'HKC019800100',
+            isrc: null,
+            url: null,
+            variantKind: 'original'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-cover',
+            title: '红豆 (Cover)',
+            artist: '某正式翻唱歌手',
+            album: null,
+            releaseYear: 2022,
+            isrc: null,
+            url: null,
+            variantKind: 'cover'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(coverRes.kind).toBe('matched');
+    if (coverRes.kind === 'matched') {
+      expect(coverRes.resolutionStage).toBe('deterministic');
+      expect(coverRes.targetTrack.catalogTrackId).toBe('am-cover');
+      expect(coverRes.canonical.variantKind).toBe('cover');
+      expect(coverRes.sourceVariantKind).toBe('cover');
+      expect(coverRes.usage.inputTokens).toBe(0);
+    }
+
+    expect(calls).toHaveLength(0);
+  });
+
+  it('原版回退：目标库无同款 Live 或源为抖音非官方剪辑时交由 L3 Agent 回退原版，且 Prompt 包含同版优先与原版回退规则', async () => {
+    const { gateway, calls } = makeFakeLlm((_req, idx) => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: `t-fallback-${idx}`,
+          name: 'submit_resolution',
+          arguments: {
+            outcome: 'matched',
+            catalogTrackId: 'am-orig',
+            canonicalVariantKind: 'original',
+            reason: '目标库无同款版本或源为非官方剪辑，优雅回退到正式原版'
+          }
+        }
+      ],
+      usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 40, outputTokens: 15, latencyMs: 5 }
+    }));
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+
+    // 场景 A：目标库仅有原版，无同款官方 Live
+    const missingLiveRes = await resolver.resolve(
+      {
+        platform: 'netease',
+        platformTrackId: 'ne-live-fallback',
+        title: '七里香 (Live)',
+        artist: '周杰伦',
+        album: null,
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: null,
             url: null,
             variantKind: 'original'
           }
@@ -552,12 +715,62 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
       { userId: USER_ID, allowAgentFallback: true }
     );
 
-    expect(calls).toHaveLength(1);
-    expect(res.kind).toBe('matched');
-    if (res.kind === 'matched') {
-      expect(res.resolutionStage).toBe('agent');
-      expect(res.targetTrack.catalogTrackId).toBe('am-orig');
+    expect(missingLiveRes.kind).toBe('matched');
+    if (missingLiveRes.kind === 'matched') {
+      expect(missingLiveRes.resolutionStage).toBe('agent');
+      expect(missingLiveRes.targetTrack.catalogTrackId).toBe('am-orig');
+      expect(missingLiveRes.canonical.variantKind).toBe('original');
+      expect(missingLiveRes.sourceVariantKind).toBe('live');
     }
+
+    // 场景 B：源为抖音非官方 DJ 慢摇剪辑（unofficial_clip），即使带相同 ISRC 也交由 L3 回退
+    const clipRes = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-unofficial-clip',
+        title: '七里香 (抖音DJ慢摇剪辑)',
+        artist: '周杰伦',
+        album: null,
+        isrc: 'TWK970400100',
+        durationMs: null,
+        url: null,
+        hintVariantKind: 'unofficial_clip'
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(clipRes.kind).toBe('matched');
+    if (clipRes.kind === 'matched') {
+      expect(clipRes.resolutionStage).toBe('agent');
+      expect(clipRes.targetTrack.catalogTrackId).toBe('am-orig');
+      expect(clipRes.canonical.variantKind).toBe('original');
+      expect(clipRes.sourceVariantKind).toBe('unofficial_clip');
+    }
+
+    expect(calls).toHaveLength(2);
+    const systemPrompt = calls[0]?.messages.find((m) => m.role === 'system')?.content ?? '';
+    expect(systemPrompt).toContain('同版优先');
+    expect(systemPrompt).toContain('Exact-Variant First');
+    expect(systemPrompt).toContain('原版回退');
+    expect(systemPrompt).toContain('Canonical Fallback');
+    expect(systemPrompt).toContain('unofficial_clip');
+    expect(systemPrompt).not.toContain('默认优先归一到目标平台的正规原版');
   });
 
   it('回归：Agent 省略 canonicalVariantKind 保留候选变体、强制使用目录真实 ISRC、且异常消息脱敏', async () => {
