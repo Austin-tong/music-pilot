@@ -343,4 +343,238 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
 
     expect(rebindSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('Escape 关闭详情 Sheet 与 P1 回归：重试防旧闭包串歌、手动同步汇报失败计数、历史导入分页拉完', async () => {
+    let resolveSlowRetryT2!: (res: Response) => void;
+    const slowRetryT2Promise = new Promise<Response>((resolve) => {
+      resolveSlowRetryT2 = resolve;
+    });
+    const retryCalls: string[] = [];
+    const importCalls: Array<{ page?: number; cursor?: string | null }> = [];
+
+    const fetchImpl = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks/t2/retry')) {
+        retryCalls.push('t2');
+        return slowRetryT2Promise;
+      }
+      if (url.startsWith('/v1/vault/tracks/t1/retry')) {
+        retryCalls.push('t1');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'qishui',
+              platformTrackId: 'q-t1',
+              canonicalTrackId: 't1',
+              resolutionStage: 'agent',
+              status: 'synced',
+              targetCatalogTrackId: 'am-1',
+              reason: '重试成功',
+              skippedWrite: false
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks/t1')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeTrackDetail('t1', '晴天', 'failed')), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks/t2')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeTrackDetail('t2', '悬溺', 'failed')), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [makeTrackSummary('t1', '晴天', 'failed'), makeTrackSummary('t2', '悬溺', 'failed')],
+              total: 2,
+              limit: 30,
+              offset: 0
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/sync/run')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'completed',
+              batches: [{ total: 3, synced: 2, skipped: 0, unavailable: 0, failed: 1 }]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/connections/qishui/import-history')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          page?: number;
+          cursor?: string | null;
+        };
+        importCalls.push(body);
+        if (importCalls.length === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                page: 1,
+                pageSize: 50,
+                importedCount: 2,
+                filterMode: 'timestamp',
+                nextCursor: 'cur-page-2',
+                hasMore: true,
+                total: 3,
+                batch: { total: 2, synced: 2, failed: 0, unavailable: 0 }
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              page: 1,
+              pageSize: 50,
+              importedCount: 1,
+              filterMode: 'timestamp',
+              nextCursor: null,
+              hasMore: false,
+              total: 3,
+              batch: { total: 1, synced: 1, failed: 0, unavailable: 0 }
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/connections')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'c1',
+                  platform: 'qishui',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: Date.now(),
+                  hasCredentials: true,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now()
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: true }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 1) 手动同步存在 failed > 0 时明确提示失败条数，绝不误报「库已最新」
+    const syncBtn = container.querySelector('.sync-pill') as HTMLButtonElement;
+    await act(async () => {
+      syncBtn.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('成功 2 首，失败 1 首');
+    expect(container.textContent).not.toContain('已是最新');
+
+    // 2) 打开 t2 -> 发起慢重试 -> 切到 t1 -> t2 迟到返回不覆盖 t1，再次重试命中 t1
+    const rows = Array.from(container.querySelectorAll('.song-row')) as HTMLButtonElement[];
+    await act(async () => {
+      rows[1]?.click();
+    });
+    await flushPromises();
+    const t2RetryBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('让 AI 重试')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      t2RetryBtn.click();
+    });
+    await act(async () => {
+      rows[0]?.click();
+    });
+    await flushPromises();
+
+    resolveSlowRetryT2(
+      new Response(
+        JSON.stringify({
+          platform: 'qishui',
+          platformTrackId: 'q-t2',
+          canonicalTrackId: 't2',
+          resolutionStage: 'agent',
+          status: 'synced',
+          targetCatalogTrackId: 'am-2',
+          reason: '重试成功',
+          skippedWrite: false
+        }),
+        { status: 200 }
+      )
+    );
+    await flushPromises();
+
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('晴天');
+    const t1RetryBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('让 AI 重试')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      t1RetryBtn.click();
+    });
+    await flushPromises();
+    expect(retryCalls).toEqual(['t2', 't1']);
+
+    // 3) 按 Escape 关闭详情 Sheet
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    // 4) 历史导入跟随 hasMore + nextCursor 自动翻页直至完成
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+    const importBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('导入历史我喜欢')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      importBtn.click();
+    });
+    await flushPromises();
+    expect(importCalls).toHaveLength(2);
+    expect(importCalls[1]?.cursor).toBe('cur-page-2');
+    expect(container.textContent).toContain('3 首');
+  });
 });

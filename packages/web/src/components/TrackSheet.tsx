@@ -122,8 +122,25 @@ export function TrackSheet({
       setRebindQuery('');
       setCandidates([]);
       setSearchError(null);
+      setActionBusy(false);
     }
   }, [trackId, initialOpenRebind]);
+
+  // 详情 Sheet 打开时监听 Escape 键自动关闭
+  useEffect(() => {
+    if (!trackId) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [trackId, onClose]);
 
   useEffect(() => {
     if (!detail || prevTrackIdRef.current !== detail.canonical.id) {

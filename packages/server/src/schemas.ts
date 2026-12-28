@@ -130,6 +130,86 @@ export const appleMusicConnectRequestSchema = z.object({
   apiBaseUrl: httpUrlSchema.optional()
 });
 
+export const qqConnectRequestSchema = z
+  .object({
+    cookie: z.string().trim().min(1).optional(),
+    uin: z.string().trim().min(1).optional(),
+    qmKeyst: z.string().trim().min(1).optional(),
+    nickname: z.string().trim().min(1).optional()
+  })
+  .refine(
+    (data) =>
+      (typeof data.cookie === 'string' && data.cookie.length > 0) ||
+      (typeof data.uin === 'string' &&
+        data.uin.length > 0 &&
+        typeof data.qmKeyst === 'string' &&
+        data.qmKeyst.length > 0),
+    '必须提供 cookie，或同时提供 uin 与 qmKeyst'
+  );
+
+export const qqImportHistorySchema = z.object({
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  page: z.number().int().min(1).max(500).default(1),
+  pageSize: z.number().int().min(1).max(100).default(50),
+  targetPlatform: platformIdSchema.optional(),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});
+
+export const neteaseQrStartRequestSchema = z.object({
+  bridgeBaseUrl: httpUrlSchema.optional()
+});
+
+export const neteaseConnectRequestSchema = z.object({
+  cookie: nonEmptyText,
+  bridgeBaseUrl: httpUrlSchema.optional(),
+  likedPlaylistId: z.string().trim().min(1).nullable().optional()
+});
+
+export const neteaseImportHistorySchema = z.object({
+  page: z.number().int().min(1).max(500).default(1),
+  pageSize: z.number().int().min(1).max(100).default(50),
+  targetPlatform: platformIdSchema.optional(),
+  dryRun: z.boolean().optional(),
+  allowAgentFallback: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(10).optional()
+});
+
+const spotifyMarketSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z]{2}$/, 'market 必须是两位字母国家/地区码（如 US、HK、JP）');
+
+export const spotifyOauthStartRequestSchema = z.object({
+  clientId: nonEmptyText,
+  clientSecret: nonEmptyText.optional(),
+  redirectUri: httpUrlSchema,
+  market: spotifyMarketSchema.optional(),
+  scope: z.string().trim().min(1).optional(),
+  showDialog: z.boolean().optional(),
+  apiBaseUrl: httpUrlSchema.optional(),
+  accountsBaseUrl: httpUrlSchema.optional()
+});
+
+export const spotifyOauthCallbackRequestSchema = z.object({
+  state: nonEmptyText,
+  code: nonEmptyText
+});
+
+export const spotifyConnectRequestSchema = z.object({
+  clientId: nonEmptyText,
+  clientSecret: nonEmptyText.optional(),
+  accessToken: nonEmptyText,
+  refreshToken: nonEmptyText,
+  expiresAt: z.number().int().nonnegative('expiresAt 必须为非负整数毫秒时间戳'),
+  market: spotifyMarketSchema.optional(),
+  apiBaseUrl: httpUrlSchema.optional(),
+  accountsBaseUrl: httpUrlSchema.optional()
+});
+
 export const authLoginRequestSchema = z.object({
   password: z.string().min(1, '口令不能为空')
 });

@@ -68,6 +68,7 @@ export function App({ apiOverride }: AppProps = {}) {
   const listAbortRef = useRef<AbortController | null>(null);
   const detailReqIdRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const selectedTrackIdRef = useRef<string | null>(null);
 
   const api = useMemo(
     () =>
@@ -322,6 +323,7 @@ export function App({ apiOverride }: AppProps = {}) {
       const reqId = ++detailReqIdRef.current;
       const controller = new AbortController();
       detailAbortRef.current = controller;
+      selectedTrackIdRef.current = trackId;
 
       setSheetTrackId(trackId);
       setSheetOpenRebind(openRebind);
@@ -359,6 +361,7 @@ export function App({ apiOverride }: AppProps = {}) {
   const closeTrackDetail = () => {
     detailAbortRef.current?.abort();
     detailReqIdRef.current += 1;
+    selectedTrackIdRef.current = null;
     setSheetTrackId(null);
     setSheetDetail(null);
     setSheetError(null);
@@ -366,6 +369,7 @@ export function App({ apiOverride }: AppProps = {}) {
   };
 
   const handleRetryTrack = async (trackId: string) => {
+    const activeReqId = detailReqIdRef.current;
     try {
       const outcome = await api.retryTrack(trackId, 'apple_music');
       if (outcome.status === 'synced') {
@@ -378,7 +382,8 @@ export function App({ apiOverride }: AppProps = {}) {
         refreshAttentionCount(),
         loadActivity()
       ]);
-      if (sheetTrackId === trackId) {
+      // 仅当当前打开的仍是同一首曲目且详情请求代次未变化时回写详情，防旧闭包串歌
+      if (selectedTrackIdRef.current === trackId && detailReqIdRef.current === activeReqId) {
         await openTrackDetail(trackId, false);
       }
     } catch (err) {
@@ -395,6 +400,7 @@ export function App({ apiOverride }: AppProps = {}) {
     trackId: string,
     candidate: TargetSearchCandidate
   ): Promise<boolean> => {
+    const activeReqId = detailReqIdRef.current;
     try {
       const outcome = await api.rebindTrack(trackId, {
         targetPlatform: 'apple_music',
@@ -415,7 +421,7 @@ export function App({ apiOverride }: AppProps = {}) {
         refreshAttentionCount(),
         loadActivity()
       ]);
-      if (sheetTrackId === trackId) {
+      if (selectedTrackIdRef.current === trackId && detailReqIdRef.current === activeReqId) {
         await openTrackDetail(trackId, false);
       }
       return true;
@@ -435,12 +441,37 @@ export function App({ apiOverride }: AppProps = {}) {
     setSyncing(true);
     try {
       const res = await api.runSync();
+      const batches = res.batches ?? [];
+      let totalSynced = 0;
+      let totalSkipped = 0;
+      let totalUnavailable = 0;
+      let totalFailed = 0;
+      for (const batch of batches) {
+        totalSynced += batch.synced ?? 0;
+        totalSkipped += batch.skipped ?? 0;
+        totalUnavailable += batch.unavailable ?? 0;
+        totalFailed += batch.failed ?? 0;
+      }
+      const newSynced = Math.max(0, totalSynced - totalSkipped);
+
       if (res.status === 'aborted') {
-        showToast('同步中途遇到授权过期，请前往平台连接续期', 'error');
+        showToast(
+          `同步中途遇到授权过期：成功 ${totalSynced} 首，失败 ${totalFailed} 首，请前往平台连接续期`,
+          'error'
+        );
       } else if (res.status === 'no_connected_sources') {
         showToast('请先连接汽水音乐后再触发同步', 'error');
+      } else if (totalFailed > 0) {
+        const extra = totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : '';
+        showToast(`同步完成：成功 ${totalSynced} 首，失败 ${totalFailed} 首${extra}`, 'error');
+      } else if (totalUnavailable > 0) {
+        showToast(`同步完成：成功 ${totalSynced} 首，${totalUnavailable} 首暂无正版`);
+      } else if (res.hasMore) {
+        showToast(`本轮已同步 ${newSynced} 首新红心，仍有更多待同步`);
+      } else if (newSynced > 0) {
+        showToast(`已同步 ${newSynced} 首新红心歌曲`);
       } else {
-        showToast('同步完成，音乐库已是最新状态');
+        showToast('音乐库已是最新状态');
       }
       await refreshAll();
     } catch (err) {

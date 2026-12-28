@@ -110,7 +110,7 @@ export class SyncScheduler {
   private readonly intervalMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
-  private readonly allowAgentFallback: boolean;
+  private readonly allowAgentFallback: boolean | undefined;
   private readonly maxAgentTurns: number | undefined;
   private readonly maxPagesPerTick: number;
   private readonly now: () => number;
@@ -130,7 +130,7 @@ export class SyncScheduler {
     this.intervalMs = Math.max(1, options.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS);
     this.baseBackoffMs = Math.max(1, options.baseBackoffMs ?? this.intervalMs);
     this.maxBackoffMs = Math.max(this.baseBackoffMs, options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
-    this.allowAgentFallback = options.allowAgentFallback ?? true;
+    this.allowAgentFallback = options.allowAgentFallback;
     this.maxAgentTurns = options.maxAgentTurns;
     this.maxPagesPerTick = Math.max(1, options.maxPagesPerTick ?? DEFAULT_MAX_PAGES_PER_TICK);
     this.now = options.now ?? (() => Date.now());

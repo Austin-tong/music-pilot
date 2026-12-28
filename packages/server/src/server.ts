@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,35 @@ import {
   type QrLoginSession
 } from '../../adapters/qishui/src/index.js';
 import {
+  QqMusicSourceAdapter,
+  QqQrLoginClient,
+  buildQqCookieString,
+  extractQqCookieFields,
+  normalizeQqUin,
+  parseQqCredentials,
+  serializeQqCredentials,
+  type QqQrLoginSession
+} from '../../adapters/qq/src/index.js';
+import {
+  DEFAULT_NETEASE_BRIDGE_URL,
+  NeteaseQrLoginClient,
+  NeteaseSourceAdapter,
+  normalizeBridgeBaseUrl,
+  parseNeteaseCredentials,
+  serializeNeteaseCredentials,
+  type NeteaseQrLoginSession
+} from '../../adapters/netease/src/index.js';
+import {
+  DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
+  SpotifyTargetAdapter,
+  buildSpotifyAuthUrl,
+  createSpotifyPkcePair,
+  exchangeSpotifyCode,
+  refreshSpotifyToken,
+  serializeSpotifyCredentials,
+  type SpotifyFetch
+} from '../../adapters/spotify/src/index.js';
+import {
   createAuthController,
   type ServerAuthOptions
 } from './auth.js';
@@ -36,12 +66,20 @@ import {
   appleMusicConnectRequestSchema,
   authLoginRequestSchema,
   ingestRequestSchema,
+  neteaseConnectRequestSchema,
+  neteaseImportHistorySchema,
+  neteaseQrStartRequestSchema,
   paginationQuerySchema,
   patchSettingsRequestSchema,
   qishuiImportHistorySchema,
+  qqConnectRequestSchema,
+  qqImportHistorySchema,
   qrSessionIdParamsSchema,
   rebindRequestSchema,
   retryRequestSchema,
+  spotifyConnectRequestSchema,
+  spotifyOauthCallbackRequestSchema,
+  spotifyOauthStartRequestSchema,
   syncRunRequestSchema,
   targetSearchParamsSchema,
   targetSearchQuerySchema,
@@ -56,6 +94,11 @@ export interface ServerDependencies {
   targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
   qishuiQrClient?: QishuiQrLoginClient;
   qishuiSourceAdapter?: QishuiSourceAdapter;
+  qqQrClient?: QqQrLoginClient;
+  qqSourceAdapter?: QqMusicSourceAdapter;
+  neteaseQrClient?: NeteaseQrLoginClient;
+  neteaseSourceAdapter?: NeteaseSourceAdapter;
+  spotifyOauthFetch?: SpotifyFetch;
   syncScheduler?: SyncScheduler;
   defaultUserId?: string;
   logger?: boolean;
@@ -65,6 +108,20 @@ export interface ServerDependencies {
   /** 可选覆盖：前端构建产物目录（默认自动探测 packages/web/dist）。 */
   staticDir?: string | null;
 }
+
+interface SpotifyOauthStateEntry {
+  userId: string;
+  clientId: string;
+  clientSecret?: string;
+  redirectUri: string;
+  codeVerifier: string;
+  market?: string;
+  apiBaseUrl?: string;
+  accountsBaseUrl?: string;
+  expiresAt: number;
+}
+
+const SPOTIFY_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
 export interface PublicConnectionView {
   id: string;
@@ -259,6 +316,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
   const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
   const qrPollInFlight = new Map<string, Promise<unknown>>();
+  const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
+  const registeredQq = sourceAdapters.get('qq');
+  const qqSourceAdapter =
+    deps.qqSourceAdapter ??
+    (registeredQq instanceof QqMusicSourceAdapter ? registeredQq : new QqMusicSourceAdapter());
+  const qqQrSessions = new Map<string, { userId: string; session: QqQrLoginSession }>();
+  const qqQrPollInFlight = new Map<string, Promise<unknown>>();
+  const neteaseQrClient = deps.neteaseQrClient ?? new NeteaseQrLoginClient();
+  const registeredNetease = sourceAdapters.get('netease');
+  const neteaseSourceAdapter =
+    deps.neteaseSourceAdapter ??
+    (registeredNetease instanceof NeteaseSourceAdapter
+      ? registeredNetease
+      : new NeteaseSourceAdapter());
+  const neteaseQrSessions = new Map<string, { userId: string; session: NeteaseQrLoginSession }>();
+  const neteaseQrPollInFlight = new Map<string, Promise<unknown>>();
+  const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
   const auth = createAuthController(deps.auth);
   const staticRoot =
     deps.staticDir === undefined
@@ -810,6 +884,687 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
+  // QQ 音乐直连校验与加密落盘（换绑不同 uin 清空旧游标并立即重建新基线；防覆盖并发新凭据）
+  app.post('/v1/connections/qq', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qqConnectRequestSchema.safeParse(request.body));
+    const extracted = body.cookie ? extractQqCookieFields(body.cookie) : { uin: null, qmKeyst: null };
+    const rawUin = body.uin ?? extracted.uin;
+    const qmKeyst = body.qmKeyst ?? extracted.qmKeyst;
+    if (!rawUin || !qmKeyst) {
+      throw new ValidationError('QQ 音乐凭据缺少有效的 uin 或 qm_keyst');
+    }
+
+    const uin = normalizeQqUin(rawUin);
+    const cookie = buildQqCookieString({ uin, qmKeyst, cookie: body.cookie });
+    const serializedCredentials = serializeQqCredentials({
+      uin,
+      qmKeyst,
+      cookie,
+      platformUserId: uin,
+      nickname: body.nickname,
+      expiresAt: null
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'qq');
+    const snapshot = existing
+      ? { id: existing.id, updatedAt: existing.updatedAt, credentials: existing.credentials }
+      : null;
+
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'qq',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    const checkResult = await qqSourceAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'QQ 音乐授权验证未通过，请检查凭据是否有效'
+      );
+    }
+
+    // 校验完成后重新读取，防止覆盖并发写入的新凭据
+    const latest = deps.vaultStore.getAccount(userId, 'qq');
+    const sameSnapshot =
+      snapshot === null
+        ? latest === null
+        : latest !== null &&
+          latest.id === snapshot.id &&
+          latest.updatedAt === snapshot.updatedAt &&
+          latest.credentials === snapshot.credentials;
+
+    if (!sameSnapshot) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        '检测到并发更新的 QQ 音乐凭据，本次连接未覆盖最新凭据'
+      );
+    }
+
+    const prevCreds = latest ? parseQqCredentials(latest.credentials) : null;
+    const prevUserId = prevCreds ? normalizeQqUin(prevCreds.platformUserId ?? prevCreds.uin) : null;
+    const switchedUser = prevUserId !== null && prevUserId !== uin;
+    const keepCursor = latest && !switchedUser ? latest.cursor : null;
+
+    const verifiedAt = Date.now();
+    let saved = deps.vaultStore.saveAccount({
+      id: latest?.id,
+      userId,
+      platform: 'qq',
+      status: 'connected',
+      plaintextCredentials: serializedCredentials,
+      cursor: keepCursor,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+
+    let baselineEstablished = keepCursor !== null;
+    if (!keepCursor) {
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
+        if (decrypted) {
+          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
+          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
+          if (
+            afterBaseline &&
+            afterBaseline.id === saved.id &&
+            afterBaseline.updatedAt === saved.updatedAt &&
+            afterBaseline.credentials === serializedCredentials
+          ) {
+            saved = deps.vaultStore.saveAccount({
+              id: saved.id,
+              userId,
+              platform: 'qq',
+              status: 'connected',
+              plaintextCredentials: serializedCredentials,
+              cursor: baseline.nextCursor,
+              lastVerifiedAt: verifiedAt,
+              now: verifiedAt
+            });
+            baselineEstablished = true;
+          }
+        }
+      } catch {
+        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      }
+    }
+
+    deps.syncScheduler?.resumeSource('qq');
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      baselineEstablished,
+      userSwitched: switchedUser
+    });
+  });
+
+  // 重测已保存的 QQ 音乐凭据健康状态（防迟到 401 覆盖并发重连的新凭据）
+  app.post('/v1/connections/qq/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'qq');
+    if (!account) {
+      throw new NotFoundError('QQ 音乐账号未连接');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await qqSourceAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'qq');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        reason: 'QQ 音乐授权已过期，请重新连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      connection: toPublicConnection(updated)
+    });
+  });
+
+  // 显式分批导入 QQ 音乐历史「我喜欢」
+  app.post('/v1/connections/qq/import-history', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qqImportHistorySchema.safeParse(request.body ?? {}));
+
+    const account = deps.vaultStore.getAccount(userId, 'qq');
+    if (!account) {
+      throw new NotFoundError('QQ 音乐账号尚未连接');
+    }
+    if (account.status === 'expired') {
+      throw new AuthExpiredError('qq', 'QQ 音乐授权已过期，请重新连接');
+    }
+    if (account.status !== 'connected') {
+      throw new DomainError('ACCOUNT_NOT_CONNECTED', 'QQ 音乐账号当前未处于已连接状态');
+    }
+
+    const registeredTargets = deps.syncPipeline.listTargetPlatforms();
+    const targetPlatform = body.targetPlatform ?? registeredTargets[0];
+    if (!targetPlatform || !registeredTargets.includes(targetPlatform)) {
+      return sendError(
+        reply,
+        503,
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册可用的目标平台适配器，请先完成目标平台接入'
+      );
+    }
+
+    const limit = body.limit ?? body.pageSize;
+    const offset = body.offset ?? (body.page - 1) * limit;
+    const batch = await qqSourceAdapter.fetchAllLikes(account, { offset, limit });
+
+    const syncResult =
+      batch.items.length > 0
+        ? await deps.syncPipeline.ingestAndSync(userId, batch.items, {
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          })
+        : null;
+
+    return reply.send({
+      offset: batch.offset,
+      limit: batch.limit,
+      importedCount: batch.items.length,
+      nextCursor: batch.nextCursor,
+      hasMore: batch.hasMore,
+      total: batch.total,
+      batch: syncResult
+    });
+  });
+
+  // 启动 QQ 音乐 Web 扫码只读登录会话
+  app.post('/v1/connections/qq/qr/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const session = await qqQrClient.startQrLogin();
+    qqQrSessions.set(session.sessionId, { userId, session });
+
+    return reply.send({
+      sessionId: session.sessionId,
+      qrUrl: session.qrUrl,
+      qrImageDataUrl: session.qrImageDataUrl,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  // 轮询 QQ 音乐扫码状态（并发防重入；慢确认不得覆盖并发直连新凭据）
+  app.get('/v1/connections/qq/qr/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const entry = qqQrSessions.get(params.sessionId);
+    if (!entry || entry.userId !== userId) {
+      throw new NotFoundError('扫码会话不存在或已失效');
+    }
+
+    if (qqQrPollInFlight.has(params.sessionId)) {
+      return reply.send({
+        status: 'waiting',
+        message: '扫码状态确认中，请勿重复轮询',
+        retryAfterMs: 1_000,
+        cooling: true
+      });
+    }
+
+    const beforeAccount = deps.vaultStore.getAccount(userId, 'qq');
+    const beforeSnapshot = beforeAccount
+      ? {
+          id: beforeAccount.id,
+          updatedAt: beforeAccount.updatedAt,
+          credentials: beforeAccount.credentials
+        }
+      : null;
+
+    const work = (async () => {
+      const poll = await qqQrClient.pollQrLogin(entry.session);
+      if (poll.status === 'waiting') {
+        return {
+          status: 'waiting',
+          message: poll.message,
+          retryAfterMs: poll.retryAfterMs ?? null,
+          cooling: poll.cooling ?? false
+        };
+      }
+      if (poll.status === 'scanned') {
+        return {
+          status: 'scanned',
+          message: poll.message
+        };
+      }
+      if (poll.status === 'expired' || poll.status === 'failed') {
+        qqQrSessions.delete(params.sessionId);
+        return {
+          status: poll.status,
+          message: poll.message
+        };
+      }
+
+      qqQrSessions.delete(params.sessionId);
+
+      // 慢确认落盘前重读，不得覆盖并发直连写入的新凭据
+      const latest = deps.vaultStore.getAccount(userId, 'qq');
+      const unchanged =
+        beforeSnapshot === null
+          ? latest === null
+          : latest !== null &&
+            latest.id === beforeSnapshot.id &&
+            latest.updatedAt === beforeSnapshot.updatedAt &&
+            latest.credentials === beforeSnapshot.credentials;
+
+      if (!unchanged && latest) {
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: '检测到并发更新的新凭据，已保留最新连接',
+          baselineEstablished: false,
+          account: toPublicConnection(latest)
+        };
+      }
+
+      const now = Date.now();
+      const plaintextCredentials = serializeQqCredentials(poll.credentials);
+      let account = deps.vaultStore.saveAccount({
+        id: latest?.id,
+        userId,
+        platform: 'qq',
+        status: 'connected',
+        plaintextCredentials,
+        cursor: null,
+        lastVerifiedAt: now,
+        now
+      });
+
+      let baselineEstablished = false;
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
+        if (decrypted) {
+          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
+          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
+          if (
+            afterBaseline &&
+            afterBaseline.id === account.id &&
+            afterBaseline.updatedAt === account.updatedAt &&
+            afterBaseline.credentials === plaintextCredentials
+          ) {
+            account = deps.vaultStore.saveAccount({
+              id: account.id,
+              userId,
+              platform: 'qq',
+              status: 'connected',
+              plaintextCredentials,
+              cursor: baseline.nextCursor,
+              lastVerifiedAt: now,
+              now
+            });
+            baselineEstablished = true;
+          }
+        }
+      } catch {
+        // 基线拉取失败不影响已成功建立的加密连接
+      }
+
+      deps.syncScheduler?.resumeSource('qq');
+
+      return {
+        status: 'confirmed',
+        message: poll.message,
+        baselineEstablished,
+        account: toPublicConnection(account)
+      };
+    })();
+
+    qqQrPollInFlight.set(params.sessionId, work);
+    try {
+      const responsePayload = await work;
+      return reply.send(responsePayload);
+    } finally {
+      qqQrPollInFlight.delete(params.sessionId);
+    }
+  });
+
+  // 启动网易云音乐扫码登录会话
+  app.post('/v1/connections/netease/qr/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(neteaseQrStartRequestSchema.safeParse(request.body ?? {}));
+    const existing = deps.vaultStore.getAccount(userId, 'netease');
+    const existingBridgeUrl = existing
+      ? parseNeteaseCredentials(existing.credentials)?.bridgeBaseUrl
+      : undefined;
+    const bridgeBaseUrl = body.bridgeBaseUrl ?? existingBridgeUrl ?? DEFAULT_NETEASE_BRIDGE_URL;
+
+    const session = await neteaseQrClient.startQrLogin(bridgeBaseUrl);
+    neteaseQrSessions.set(session.sessionId, { userId, session });
+
+    return reply.send({
+      sessionId: session.sessionId,
+      qrUrl: session.qrUrl,
+      qrImageDataUrl: session.qrImageDataUrl,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  // 轮询网易云扫码状态；userId 严格隔离，并发慢确认防重入，成功后加密落盘并仅建立基线（绝不回传 cookie）
+  app.get('/v1/connections/netease/qr/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const entry = neteaseQrSessions.get(params.sessionId);
+    if (!entry || entry.userId !== userId) {
+      throw new NotFoundError('扫码会话不存在或已失效');
+    }
+
+    if (neteaseQrPollInFlight.has(params.sessionId)) {
+      return reply.send({
+        status: 'waiting',
+        message: '扫码状态确认中，请勿重复轮询',
+        retryAfterMs: 1_000,
+        cooling: true
+      });
+    }
+
+    const work = (async () => {
+      const poll = await neteaseQrClient.pollQrLogin(entry.session);
+      if (poll.status === 'waiting') {
+        return {
+          status: 'waiting',
+          message: poll.message,
+          retryAfterMs: poll.retryAfterMs ?? null,
+          cooling: poll.cooling ?? false
+        };
+      }
+      if (poll.status === 'scanned') {
+        return {
+          status: 'scanned',
+          message: poll.message
+        };
+      }
+      if (poll.status === 'expired' || poll.status === 'failed') {
+        neteaseQrSessions.delete(params.sessionId);
+        return {
+          status: poll.status,
+          message: poll.message
+        };
+      }
+
+      // 确认登录成功：慢确认期间保留会话，待校验与基线完成后单次落盘再清理会话；若期间已被并发更新则丢弃旧写回
+      const snapshot = deps.vaultStore.getAccount(userId, 'netease');
+      const snapshotId = snapshot?.id ?? null;
+      const snapshotUpdatedAt = snapshot?.updatedAt ?? null;
+      const snapshotCredentials = snapshot?.credentials ?? null;
+
+      let identity: { uid: string; nickname: string; bridgeBaseUrl: string };
+      let plaintextCredentials: string;
+      let baselineCursor: string | null = null;
+      let baselineEstablished = false;
+
+      try {
+        identity = await neteaseSourceAdapter.verifyCookie(poll.cookie, poll.bridgeBaseUrl);
+        const now = Date.now();
+        plaintextCredentials = serializeNeteaseCredentials({
+          cookie: poll.cookie,
+          uid: identity.uid,
+          bridgeBaseUrl: identity.bridgeBaseUrl,
+          nickname: identity.nickname || undefined,
+          expiresAt: null
+        });
+
+        const probeAccount: DecryptedPlatformAccount = {
+          id: snapshot?.id ?? 'probe',
+          userId,
+          platform: 'netease',
+          status: 'connected',
+          credentials: plaintextCredentials,
+          cursor: null,
+          lastVerifiedAt: now,
+          createdAt: snapshot?.createdAt ?? now,
+          updatedAt: now
+        };
+
+        try {
+          const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+          baselineCursor = baseline.nextCursor;
+          baselineEstablished = true;
+        } catch {
+          // 基线拉取失败不影响已成功校验的加密连接，后续调度器会继续执行 baseline-only
+        }
+      } finally {
+        neteaseQrSessions.delete(params.sessionId);
+      }
+
+      const latest = deps.vaultStore.getAccount(userId, 'netease');
+      if (
+        (latest?.id ?? null) !== snapshotId ||
+        (latest?.updatedAt ?? null) !== snapshotUpdatedAt ||
+        (latest?.credentials ?? null) !== snapshotCredentials
+      ) {
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: '账号已在其他请求中更新，已忽略过期扫码写回',
+          baselineEstablished: false,
+          accountLabel: identity.nickname || identity.uid,
+          account: latest ? toPublicConnection(latest) : null
+        };
+      }
+
+      const now = Date.now();
+      const account = deps.vaultStore.saveAccount({
+        id: snapshot?.id,
+        userId,
+        platform: 'netease',
+        status: 'connected',
+        plaintextCredentials,
+        cursor: baselineCursor,
+        lastVerifiedAt: now,
+        now
+      });
+
+      deps.syncScheduler?.resumeSource('netease');
+
+      return {
+        status: 'confirmed',
+        message: poll.message,
+        baselineEstablished,
+        accountLabel: identity.nickname || identity.uid,
+        account: toPublicConnection(account)
+      };
+    })();
+
+    neteaseQrPollInFlight.set(params.sessionId, work);
+    try {
+      const responsePayload = await work;
+      return reply.send(responsePayload);
+    } finally {
+      neteaseQrPollInFlight.delete(params.sessionId);
+    }
+  });
+
+  // 直接导入网易云 Cookie 与 bridgeBaseUrl 并校验落盘（响应绝不回显 cookie）
+  app.post('/v1/connections/netease', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(neteaseConnectRequestSchema.safeParse(request.body));
+    const bridgeBaseUrl = normalizeBridgeBaseUrl(body.bridgeBaseUrl ?? DEFAULT_NETEASE_BRIDGE_URL);
+    const identity = await neteaseSourceAdapter.verifyCookie(body.cookie, bridgeBaseUrl);
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'netease');
+    const existingUid = existing
+      ? (parseNeteaseCredentials(existing.credentials)?.uid ?? null)
+      : null;
+    const uidChanged = existingUid !== null && existingUid !== identity.uid;
+    const plaintextCredentials = serializeNeteaseCredentials({
+      cookie: body.cookie,
+      uid: identity.uid,
+      bridgeBaseUrl: identity.bridgeBaseUrl,
+      likedPlaylistId: body.likedPlaylistId ?? null,
+      nickname: identity.nickname || undefined,
+      expiresAt: null
+    });
+
+    const preserveExistingCursor =
+      !uidChanged && existing?.cursor !== null && existing?.cursor !== undefined;
+    let cursorToSave: string | null = preserveExistingCursor ? existing.cursor : null;
+    let baselineEstablished = preserveExistingCursor;
+
+    if (!preserveExistingCursor) {
+      const probeAccount: DecryptedPlatformAccount = {
+        id: existing?.id ?? 'probe',
+        userId,
+        platform: 'netease',
+        status: 'connected',
+        credentials: plaintextCredentials,
+        cursor: null,
+        lastVerifiedAt: now,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now
+      };
+      try {
+        const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+        cursorToSave = baseline.nextCursor;
+        baselineEstablished = true;
+      } catch {
+        // 基线拉取失败不影响已建立的加密连接，且换绑新 UID 时绝不保留旧游标
+      }
+    }
+
+    const account = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'netease',
+      status: 'connected',
+      plaintextCredentials,
+      cursor: cursorToSave,
+      lastVerifiedAt: now,
+      now
+    });
+
+    deps.syncScheduler?.resumeSource('netease');
+
+    return reply.send({
+      connection: toPublicConnection(account),
+      accountLabel: identity.nickname || identity.uid,
+      baselineEstablished
+    });
+  });
+
+  // 显式分批导入网易云历史「我喜欢」
+  app.post('/v1/connections/netease/import-history', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(neteaseImportHistorySchema.safeParse(request.body ?? {}));
+
+    const account = deps.vaultStore.getAccount(userId, 'netease');
+    if (!account) {
+      throw new NotFoundError('网易云音乐账号尚未连接');
+    }
+    if (account.status === 'expired') {
+      throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
+    }
+    if (account.status !== 'connected') {
+      throw new DomainError('ACCOUNT_NOT_CONNECTED', '网易云音乐账号当前未处于已连接状态');
+    }
+
+    const registeredTargets = deps.syncPipeline.listTargetPlatforms();
+    const targetPlatform = body.targetPlatform ?? registeredTargets[0];
+    if (!targetPlatform || !registeredTargets.includes(targetPlatform)) {
+      return sendError(
+        reply,
+        503,
+        'TARGET_ADAPTER_UNAVAILABLE',
+        '当前未注册可用的目标平台适配器，请先完成目标平台接入'
+      );
+    }
+
+    const batch = await neteaseSourceAdapter.fetchHistoryBatch(
+      account,
+      body.page,
+      body.pageSize
+    );
+
+    const syncResult =
+      batch.items.length > 0
+        ? await deps.syncPipeline.ingestAndSync(userId, batch.items, {
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          })
+        : null;
+
+    return reply.send({
+      page: body.page,
+      pageSize: body.pageSize,
+      importedCount: batch.items.length,
+      nextCursor: batch.nextCursor,
+      hasMore: batch.hasMore,
+      total: batch.total,
+      batch: syncResult
+    });
+  });
+
   // Apple Music 凭据校验联通并加密落盘（响应绝不回显任何 Token）
   app.post('/v1/connections/apple-music', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -964,6 +1719,351 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
+  // 启动 Spotify OAuth2 PKCE 授权会话（生成授权 URL 与一次性 state，绑定 userId）
+  app.post('/v1/connections/spotify/oauth/start', (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyOauthStartRequestSchema.safeParse(request.body));
+    const now = Date.now();
+
+    // 清理过期 state
+    for (const [key, entry] of spotifyOauthStates.entries()) {
+      if (entry.expiresAt <= now) {
+        spotifyOauthStates.delete(key);
+      }
+    }
+
+    const state = randomBytes(16).toString('hex');
+    const pkce = createSpotifyPkcePair();
+    const expiresAt = now + SPOTIFY_OAUTH_STATE_TTL_MS;
+
+    const stateEntry: SpotifyOauthStateEntry = {
+      userId,
+      clientId: body.clientId,
+      redirectUri: body.redirectUri,
+      codeVerifier: pkce.codeVerifier,
+      expiresAt
+    };
+    if (body.clientSecret !== undefined) {
+      stateEntry.clientSecret = body.clientSecret;
+    }
+    if (body.market !== undefined) {
+      stateEntry.market = body.market;
+    }
+    if (body.apiBaseUrl !== undefined) {
+      stateEntry.apiBaseUrl = body.apiBaseUrl;
+    }
+    if (body.accountsBaseUrl !== undefined) {
+      stateEntry.accountsBaseUrl = body.accountsBaseUrl;
+    }
+    spotifyOauthStates.set(state, stateEntry);
+
+    const authUrl = buildSpotifyAuthUrl({
+      clientId: body.clientId,
+      redirectUri: body.redirectUri,
+      state,
+      codeChallenge: pkce.codeChallenge,
+      scope: body.scope,
+      accountsBaseUrl: body.accountsBaseUrl,
+      showDialog: body.showDialog
+    });
+
+    return reply.send({
+      state,
+      authUrl,
+      expiresAt
+    });
+  });
+
+  // 处理 Spotify OAuth2 回调：校验一次性 state 与 userId、换取 Token、探活并加密落盘
+  app.post('/v1/connections/spotify/oauth/callback', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyOauthCallbackRequestSchema.safeParse(request.body));
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    const entry = spotifyOauthStates.get(body.state);
+    if (!entry || entry.userId !== userId || entry.expiresAt <= Date.now()) {
+      if (entry && entry.expiresAt <= Date.now()) {
+        spotifyOauthStates.delete(body.state);
+      }
+      throw new ValidationError('Spotify OAuth state 无效或已过期，请重新发起授权');
+    }
+    // 一次性消费 state，防止重放
+    spotifyOauthStates.delete(body.state);
+
+    const tokenResult = await exchangeSpotifyCode({
+      clientId: entry.clientId,
+      clientSecret: entry.clientSecret,
+      code: body.code,
+      redirectUri: entry.redirectUri,
+      codeVerifier: entry.codeVerifier,
+      accountsBaseUrl: entry.accountsBaseUrl,
+      fetchImpl: deps.spotifyOauthFetch
+    });
+
+    if (!tokenResult.refreshToken) {
+      throw new DomainError('UPSTREAM_ERROR', 'Spotify 授权响应未返回 refresh_token');
+    }
+
+    const serializedCredentials = serializeSpotifyCredentials({
+      clientId: entry.clientId,
+      clientSecret: entry.clientSecret,
+      accessToken: tokenResult.accessToken,
+      refreshToken: tokenResult.refreshToken,
+      expiresAt: tokenResult.expiresAt,
+      market: entry.market,
+      apiBaseUrl: entry.apiBaseUrl,
+      accountsBaseUrl: entry.accountsBaseUrl
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'spotify');
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'spotify',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'Spotify 授权验证未通过，请重新发起授权'
+      );
+    }
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
+    const verifiedAt = Date.now();
+    const saved = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: credentialsToSave,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      market: entry.market ?? null
+    });
+  });
+
+  // 直接导入已获取的 Spotify OAuth 凭据并校验加密落盘（响应绝不回显任何 Token/Secret）
+  app.post('/v1/connections/spotify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyConnectRequestSchema.safeParse(request.body));
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    let accessToken = body.accessToken;
+    let refreshToken = body.refreshToken;
+    let expiresAt = body.expiresAt;
+
+    if (expiresAt <= Date.now() + DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS) {
+      const refreshed = await refreshSpotifyToken({
+        clientId: body.clientId,
+        clientSecret: body.clientSecret,
+        refreshToken,
+        accountsBaseUrl: body.accountsBaseUrl,
+        fetchImpl: deps.spotifyOauthFetch
+      });
+      accessToken = refreshed.accessToken;
+      refreshToken = refreshed.refreshToken ?? refreshToken;
+      expiresAt = refreshed.expiresAt;
+    }
+
+    const serializedCredentials = serializeSpotifyCredentials({
+      clientId: body.clientId,
+      clientSecret: body.clientSecret,
+      accessToken,
+      refreshToken,
+      expiresAt,
+      market: body.market,
+      apiBaseUrl: body.apiBaseUrl,
+      accountsBaseUrl: body.accountsBaseUrl
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'spotify');
+    // 首次直连探活统一使用 'probe' 作为 id，确保探活期间若触发 401 自动刷新能把轮换后的新凭据交回本路由落盘
+    const probeAccount: DecryptedPlatformAccount = {
+      id: 'probe',
+      userId,
+      platform: 'spotify',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'Spotify 授权验证未通过，请检查凭据是否有效'
+      );
+    }
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
+    const verifiedAt = Date.now();
+    const saved = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: credentialsToSave,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      market: body.market ?? null
+    });
+  });
+
+  // 重测已保存的 Spotify 凭据健康状态（乐观版本防迟到 verify 回滚新凭据，同时区分自身刷新与外部重连）
+  app.post('/v1/connections/spotify/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'spotify');
+    if (!account) {
+      throw new NotFoundError('Spotify 账号未连接');
+    }
+
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    let selfRefreshedCredentials: string | undefined;
+    try {
+      const checkResult =
+        spotifyAdapter instanceof SpotifyTargetAdapter
+          ? await spotifyAdapter.checkAuthWithRefresh(account)
+          : await spotifyAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+      if (
+        'updatedCredentials' in checkResult &&
+        typeof checkResult.updatedCredentials === 'string'
+      ) {
+        selfRefreshedCredentials = checkResult.updatedCredentials;
+      }
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'spotify');
+    if (!latest) {
+      return reply.send({
+        valid: false,
+        stale: true,
+        accountLabel: null,
+        reason: '账号状态已变更，已忽略过期的校验结果',
+        connection: null
+      });
+    }
+
+    const matchesOriginalSnapshot =
+      latest.id === snapshotId &&
+      latest.updatedAt === snapshotUpdatedAt &&
+      latest.credentials === snapshotCredentials;
+    const matchesSelfRefresh =
+      selfRefreshedCredentials !== undefined &&
+      latest.id === snapshotId &&
+      latest.credentials === selfRefreshedCredentials;
+
+    // 仅当既非原始快照、也非本次 verify 自身触发的刷新结果时，才视为并发重连并放弃写回
+    if (!matchesOriginalSnapshot && !matchesSelfRefresh) {
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        reason: 'Spotify 授权已过期，请重新连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      connection: toPublicConnection(updated)
+    });
+  });
+
   // 手动立即同步触发
   app.post('/v1/sync/run', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -1012,6 +2112,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         continue;
       }
 
+      let accountSnapshot = {
+        id: account.id,
+        updatedAt: account.updatedAt,
+        credentials: account.credentials
+      };
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
@@ -1032,15 +2137,33 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         }
 
         if (!body.dryRun && page.nextCursor !== null) {
-          deps.vaultStore.saveAccount({
-            id: account.id,
-            userId: account.userId,
-            platform: account.platform,
-            status: account.status,
-            plaintextCredentials: account.credentials,
+          // 写回游标前重读当前账户快照，防止并发换绑时旧同步覆盖新账号凭据
+          const latest = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+          if (
+            !latest ||
+            latest.id !== accountSnapshot.id ||
+            latest.updatedAt !== accountSnapshot.updatedAt ||
+            latest.credentials !== accountSnapshot.credentials
+          ) {
+            aborted = true;
+            lastNextCursor = latest?.cursor ?? cursor;
+            break;
+          }
+
+          const updated = deps.vaultStore.saveAccount({
+            id: latest.id,
+            userId: latest.userId,
+            platform: latest.platform,
+            status: latest.status,
+            plaintextCredentials: latest.credentials,
             cursor: page.nextCursor,
-            lastVerifiedAt: account.lastVerifiedAt
+            lastVerifiedAt: latest.lastVerifiedAt
           });
+          accountSnapshot = {
+            id: updated.id,
+            updatedAt: updated.updatedAt,
+            credentials: latest.credentials
+          };
         }
 
         cursor = page.nextCursor;

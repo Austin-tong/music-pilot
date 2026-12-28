@@ -129,6 +129,16 @@ export interface QrPollResponse {
   account?: PublicConnectionView;
 }
 
+export interface SyncBatchSummary {
+  total?: number;
+  synced?: number;
+  previewed?: number;
+  skipped?: number;
+  unavailable?: number;
+  failed?: number;
+  abortedByAuthExpired?: boolean;
+}
+
 export interface ImportHistoryResponse {
   page: number;
   pageSize: number;
@@ -137,6 +147,7 @@ export interface ImportHistoryResponse {
   nextCursor: string | null;
   hasMore: boolean;
   total: number | null;
+  batch?: SyncBatchSummary | null;
 }
 
 export interface AuthStatusResponse {

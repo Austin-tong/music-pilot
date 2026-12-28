@@ -192,7 +192,19 @@ export class MusicPilotApi {
     });
   }
 
-  runSync(): Promise<{ status: string; aborted?: boolean; batches?: unknown[] }> {
+  runSync(): Promise<{
+    status: string;
+    aborted?: boolean;
+    hasMore?: boolean;
+    batches?: Array<{
+      total?: number;
+      synced?: number;
+      skipped?: number;
+      unavailable?: number;
+      failed?: number;
+      abortedByAuthExpired?: boolean;
+    }>;
+  }> {
     return this.request('/v1/sync/run', {
       method: 'POST',
       body: JSON.stringify({})
@@ -216,13 +228,15 @@ export class MusicPilotApi {
     range: ImportRange;
     page?: number;
     pageSize?: number;
+    cursor?: string | null;
   }): Promise<ImportHistoryResponse> {
     return this.request<ImportHistoryResponse>('/v1/connections/qishui/import-history', {
       method: 'POST',
       body: JSON.stringify({
         range: payload.range,
         page: payload.page ?? 1,
-        pageSize: payload.pageSize ?? 50
+        pageSize: payload.pageSize ?? 50,
+        cursor: payload.cursor ?? undefined
       })
     });
   }

@@ -19,6 +19,7 @@ export interface SourceTrackCandidate {
   artworkUrl?: string | null;
   /** 源平台提供的收藏/点赞毫秒时间戳（若上游未返回则为 null/undefined）。 */
   collectedAt?: number | null;
+  releaseYear?: number | null;
   hintVariantKind?: VariantKind;
 }
 

@@ -1,4 +1,5 @@
 import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
+import { SpotifyTargetAdapter } from '../../adapters/spotify/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -7,7 +8,9 @@ import {
   SyncPipeline,
   SyncScheduler
 } from '../../core/src/index.js';
+import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
+import { QqMusicSourceAdapter } from '../../adapters/qq/src/index.js';
 import { validateAuthStartupConfig } from './auth.js';
 import { resolveLlmGatewayFromEnv } from './llm-config.js';
 import { createServer } from './server.js';
@@ -48,7 +51,35 @@ function start(): void {
   const trackResolver = new DefaultTrackResolver({ vaultStore, llmGateway });
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
-  const targetAdapters = { apple_music: appleMusicAdapter };
+  const spotifyAdapter = new SpotifyTargetAdapter({
+    onCredentialsRefreshed: (account, updatedCredentials) => {
+      const latest = vaultStore.getAccount(account.userId, 'spotify');
+      if (
+        !latest ||
+        latest.id !== account.id ||
+        latest.updatedAt !== account.updatedAt ||
+        latest.credentials !== account.credentials
+      ) {
+        return false;
+      }
+      const now = Date.now();
+      vaultStore.saveAccount({
+        id: latest.id,
+        userId: latest.userId,
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: updatedCredentials,
+        cursor: latest.cursor,
+        lastVerifiedAt: now,
+        now
+      });
+      return true;
+    }
+  });
+  const targetAdapters = {
+    apple_music: appleMusicAdapter,
+    spotify: spotifyAdapter
+  };
   const syncPipeline = new SyncPipeline({
     vaultStore,
     trackResolver,
@@ -57,7 +88,13 @@ function start(): void {
   });
 
   const qishuiSourceAdapter = new QishuiSourceAdapter();
-  const sourceAdapters = { qishui: qishuiSourceAdapter };
+  const qqSourceAdapter = new QqMusicSourceAdapter();
+  const neteaseSourceAdapter = new NeteaseSourceAdapter();
+  const sourceAdapters = {
+    qishui: qishuiSourceAdapter,
+    qq: qqSourceAdapter,
+    netease: neteaseSourceAdapter
+  };
   const syncScheduler = new SyncScheduler({
     vaultStore,
     syncPipeline,
@@ -71,6 +108,8 @@ function start(): void {
     sourceAdapters,
     targetAdapters,
     qishuiSourceAdapter,
+    qqSourceAdapter,
+    neteaseSourceAdapter,
     syncScheduler,
     aiConfigured: Boolean(llmGateway),
     logger: true,

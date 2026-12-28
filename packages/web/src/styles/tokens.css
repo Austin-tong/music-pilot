@@ -477,6 +477,9 @@ html, body, #root {
 
 .h-card {
   flex: 0 0 132px;
+  width: 132px;
+  min-width: 132px;
+  max-width: 132px;
   scroll-snap-align: start;
   cursor: pointer;
   border: none;
@@ -486,11 +489,21 @@ html, body, #root {
   transition: transform 0.16s ease;
 }
 
+.h-card .cover-lg {
+  width: 132px;
+  height: 132px;
+  aspect-ratio: 1 / 1;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
 .h-card:hover {
   transform: translateY(-3px);
 }
 
 .h-card-title {
+  display: block;
+  width: 100%;
   font-weight: 600;
   font-size: 12.5px;
   margin-top: 7px;
@@ -501,6 +514,8 @@ html, body, #root {
 }
 
 .h-card-sub {
+  display: block;
+  width: 100%;
   font-size: 11px;
   color: var(--mp-fg-muted);
   white-space: nowrap;
@@ -918,6 +933,14 @@ html, body, #root {
 
   .h-card {
     flex: 0 0 118px;
+    width: 118px;
+    min-width: 118px;
+    max-width: 118px;
+  }
+
+  .h-card .cover-lg {
+    width: 118px;
+    height: 118px;
   }
 
   .nav-btn {

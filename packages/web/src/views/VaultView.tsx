@@ -62,7 +62,7 @@ export function VaultView({
             ref={inputRef}
             className="glass"
             type="text"
-            placeholder="搜索歌名、歌手、专辑..."
+            placeholder="搜索歌名、歌手或专辑"
             value={searchInput}
             onCompositionStart={() => {
               isComposingRef.current = true;

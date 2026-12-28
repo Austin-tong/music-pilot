@@ -117,21 +117,79 @@ export function ConnectionsView({
     if (importing) return;
     setImporting(true);
     setImportHint(null);
+    const MAX_IMPORT_PAGES = 20;
+    const rangeLabel = formatImportRangeLabel(importRange);
+    let page = 1;
+    let cursor: string | null = null;
+    let totalImported = 0;
+    let totalFailed = 0;
+    let totalUnavailable = 0;
+    let usedFallback = false;
+    let hasMoreRemaining = false;
+    const seenCursors = new Set<string>();
+
     try {
-      const res = await api.importQishuiHistory({ range: importRange });
-      const rangeLabel = formatImportRangeLabel(importRange);
-      if (res.filterMode === 'recent_fallback') {
-        setImportHint(`平台未提供点赞时间戳，已按最近收藏顺序导入 ${res.importedCount} 首`);
-      } else {
-        setImportHint(`已按「${rangeLabel}」导入 ${res.importedCount} 首`);
+      for (let i = 0; i < MAX_IMPORT_PAGES; i += 1) {
+        const res = await api.importQishuiHistory({
+          range: importRange,
+          page,
+          pageSize: 50,
+          cursor
+        });
+        totalImported += res.importedCount;
+        totalFailed += res.batch?.failed ?? 0;
+        totalUnavailable += res.batch?.unavailable ?? 0;
+        if (res.filterMode === 'recent_fallback') {
+          usedFallback = true;
+        }
+        if (res.batch?.abortedByAuthExpired) {
+          const msg = `导入中途授权过期：已拉取 ${totalImported} 首，失败 ${totalFailed} 首，请重新连接后继续`;
+          setImportHint(msg);
+          onToast(msg, 'error');
+          return;
+        }
+        if (!res.hasMore) {
+          hasMoreRemaining = false;
+          break;
+        }
+        if (res.nextCursor && seenCursors.has(res.nextCursor)) {
+          hasMoreRemaining = false;
+          break;
+        }
+        hasMoreRemaining = true;
+        if (res.nextCursor) {
+          seenCursors.add(res.nextCursor);
+          cursor = res.nextCursor;
+        } else {
+          page += 1;
+        }
       }
-      onToast(`已完成「${rangeLabel}」历史批次导入`);
+
+      if (totalFailed > 0) {
+        const msg = `「${rangeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史）' : ''}`;
+        setImportHint(msg);
+        onToast(msg, 'error');
+      } else if (hasMoreRemaining) {
+        const msg = `已导入 ${totalImported} 首（达到单次上限），仍有剩余历史可再次点击继续`;
+        setImportHint(msg);
+        onToast(msg);
+      } else if (usedFallback) {
+        const msg = `平台未提供点赞时间戳，已按最近收藏顺序导入 ${totalImported} 首`;
+        setImportHint(msg);
+        onToast(`已完成「${rangeLabel}」历史导入（${totalImported} 首）`);
+      } else {
+        const msg = `已按「${rangeLabel}」导入 ${totalImported} 首`;
+        setImportHint(msg);
+        onToast(`已完成「${rangeLabel}」历史导入（${totalImported} 首）`);
+      }
     } catch (err) {
       const msg =
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '历史导入未完成，请稍后重试')
           : '历史导入未完成，请稍后重试';
-      onToast(msg, 'error');
+      const prefix = totalImported > 0 ? `已拉取 ${totalImported} 首后中断：` : '';
+      setImportHint(`${prefix}${msg}`);
+      onToast(`${prefix}${msg}`, 'error');
     } finally {
       setImporting(false);
     }

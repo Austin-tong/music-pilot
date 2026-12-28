@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mapAppleMusicSongToCatalogTrack } from '../../../adapters/apple-music/src/index.js';
+import { mapSpotifyTrackToCatalogTrack } from '../../../adapters/spotify/src/index.js';
 import { QishuiSourceAdapter, serializeQishuiCredentials } from '../../../adapters/qishui/src/index.js';
 import {
   AesGcmSecretCipher,
@@ -86,6 +87,31 @@ describe('PR-5 后端轻量能力补齐', () => {
         }
       });
       expect(amTrack?.artworkUrl).toBe('https://is1-ssl.mzstatic.com/image/300x300bb.jpg');
+
+      // Spotify album.images 封面提取（优先接近 300px，缺省 null）
+      const spotifyTrack = mapSpotifyTrackToCatalogTrack({
+        id: 'sp-1',
+        name: '晴天',
+        artists: [{ name: '周杰伦' }],
+        album: {
+          name: '叶惠美',
+          release_date: '2003-07-31',
+          images: [
+            { url: 'https://i.scdn.co/image/640.jpg', width: 640, height: 640 },
+            { url: 'https://i.scdn.co/image/300.jpg', width: 300, height: 300 }
+          ]
+        },
+        external_ids: { isrc: 'TWA530300403' },
+        external_urls: { spotify: 'https://open.spotify.com/track/sp-1' }
+      });
+      expect(spotifyTrack?.artworkUrl).toBe('https://i.scdn.co/image/300.jpg');
+      const spotifyNoCover = mapSpotifyTrackToCatalogTrack({
+        id: 'sp-2',
+        name: '无图曲目',
+        artists: [{ name: '歌手B' }],
+        album: { name: '专辑B' }
+      });
+      expect(spotifyNoCover?.artworkUrl).toBeNull();
 
       // 汽水提取封面与缺省 null
       const qishuiCreds = serializeQishuiCredentials({
@@ -333,6 +359,35 @@ describe('PR-5 后端轻量能力补齐', () => {
         { targetPlatform: 'apple_music' }
       );
       expect(syncRes.unavailable).toBe(1);
+      expect(completeWithTools).not.toHaveBeenCalled();
+
+      // 回归测试（P1 #1）：重新开启 autoSyncEnabled 但保持 aiFallbackEnabled=false，
+      // SyncScheduler 后台巡检同样必须遵循持久化偏好、零模型调用
+      await app.inject({
+        method: 'PATCH',
+        url: '/v1/settings',
+        payload: { autoSyncEnabled: true, aiFallbackEnabled: false }
+      });
+      scheduler.resumeSource('qishui');
+      fetchLikesSince.mockResolvedValueOnce({
+        items: [
+          {
+            platform: 'qishui',
+            platformTrackId: 'unmatched-sched-1',
+            title: '后台巡检冷门翻唱',
+            artist: '路人乙',
+            album: null,
+            isrc: null,
+            durationMs: 180_000,
+            url: null
+          }
+        ],
+        nextCursor: 'cursor-1',
+        hasMore: false
+      });
+      const schedRes = await scheduler.tickSource('qishui');
+      expect(schedRes.status).toBe('completed');
+      expect(schedRes.batches[0]?.unavailable).toBe(1);
       expect(completeWithTools).not.toHaveBeenCalled();
     } finally {
       await scheduler.stop();
