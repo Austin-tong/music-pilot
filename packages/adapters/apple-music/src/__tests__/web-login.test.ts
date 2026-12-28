@@ -85,6 +85,7 @@ describe('AppleMusicWebLoginManager', () => {
       targetInfo: { type: 'page', url: 'https://music.apple.com/hk/listen-now' }
     });
     ws.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'req-hk-1',
       request: {
         url: 'https://amp-api.music.apple.com/v1/catalog/hk/songs/123',
         headers: {
@@ -93,6 +94,7 @@ describe('AppleMusicWebLoginManager', () => {
       }
     });
     ws.emitCdpEvent('Network.requestWillBeSentExtraInfo', {
+      requestId: 'req-hk-1',
       headers: {
         'Music-User-Token': 'media_user_secret_abc'
       }
@@ -627,5 +629,94 @@ describe('AppleMusicWebLoginManager', () => {
     });
 
     expect(confirmedSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 ExtraInfo 域名过滤 P1：evil.example.com 被忽略，amp-api-edge.music.apple.com（requestId 或 :authority）正常捕获', async () => {
+    const ws = new FakeCdpWebSocket();
+    const confirmedSpy = vi.fn();
+
+    const manager = new AppleMusicWebLoginManager({
+      detectBrowser: () => '/usr/bin/chromium',
+      launchBrowser: vi.fn(() =>
+        Promise.resolve({ pid: 7001, wsEndpoint: 'ws://127.0.0.1:7001/a', close: () => Promise.resolve() })
+      ),
+      createWebSocket: () => ws,
+      nudgeDelayMs: 0,
+      checkAuth: vi.fn(() =>
+        Promise.resolve({ valid: true, accountLabel: 'us', expiresAt: null })
+      ),
+      onConfirmed: confirmedSpy
+    });
+
+    const session = await manager.startSession('user-extrainfo');
+    ws.emit('open', {});
+
+    // 1) 非 Apple 域名的 ExtraInfo（即使带伪造 Authorization 与 Media-User-Token）必须被完全忽略
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'req-evil-1',
+      request: {
+        url: 'https://evil.example.com/collect',
+        headers: {}
+      }
+    });
+    ws.emitCdpEvent('Network.requestWillBeSentExtraInfo', {
+      requestId: 'req-evil-1',
+      headers: {
+        ':authority': 'evil.example.com',
+        Authorization: 'Bearer evil_dev_token',
+        'Media-User-Token': 'evil_mut_token',
+        cookie: 'media-user-token=evil_cookie_token'
+      }
+    });
+    ws.emitCdpEvent('Network.requestWillBeSentExtraInfo', {
+      requestId: 'req-unknown',
+      headers: {
+        host: 'tracker.evil.example.com:443',
+        Authorization: 'Bearer evil_dev_token_2',
+        'Media-User-Token': 'evil_mut_token_2'
+      }
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(confirmedSpy).not.toHaveBeenCalled();
+    expect(manager.getSession('user-extrainfo', session.sessionId)?.status).toBe('waiting');
+
+    // 2) 允许域名：通过已记录 requestId 捕获 Authorization，通过 :authority 捕获 Media-User-Token
+    ws.emitCdpEvent('Network.requestWillBeSent', {
+      requestId: 'req-edge-1',
+      request: {
+        url: 'https://amp-api-edge.music.apple.com/v1/me/storefront',
+        headers: {}
+      }
+    });
+    ws.emitCdpEvent('Network.requestWillBeSentExtraInfo', {
+      requestId: 'req-edge-1',
+      headers: {
+        Authorization: 'Bearer edge_real_dev_token'
+      }
+    });
+    ws.emitCdpEvent('Network.requestWillBeSentExtraInfo', {
+      requestId: 'req-edge-authority-only',
+      headers: {
+        ':authority': 'amp-api-edge.music.apple.com:443',
+        'Media-User-Token': 'edge_real_mut_token'
+      }
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('user-extrainfo', session.sessionId)?.status).toBe('confirmed');
+    });
+
+    expect(confirmedSpy).toHaveBeenCalledTimes(1);
+    expect(confirmedSpy).toHaveBeenCalledWith(
+      'user-extrainfo',
+      expect.objectContaining({
+        developerToken: 'edge_real_dev_token',
+        mediaUserToken: 'edge_real_mut_token',
+        storefront: 'us'
+      }),
+      expect.anything(),
+      expect.anything()
+    );
   });
 });

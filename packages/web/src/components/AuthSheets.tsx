@@ -471,7 +471,7 @@ export function AppleMusicAuthSheet({
 /* =========================================================
    汽水音乐 双端扫码认证 Sheet
    ========================================================= */
-type QrUiState = 'waiting' | 'scanned' | 'expired' | 'cooldown' | 'done';
+type QrUiState = 'waiting' | 'scanned' | 'expired' | 'failed' | 'cooldown' | 'done';
 
 interface QishuiAuthSheetProps {
   open: boolean;
@@ -530,8 +530,8 @@ export function QishuiAuthSheet({
         }
         if (res.status === 'failed') {
           stopPolling();
-          setQrState('expired');
-          setStatusMessage(sanitizeErrorMessage(res.message, '扫码未能完成，请刷新后重试'));
+          setQrState('failed');
+          setStatusMessage(sanitizeErrorMessage(res.message, '扫码未能完成，请重新生成二维码再试'));
           return;
         }
         if (res.cooling) {
@@ -547,7 +547,7 @@ export function QishuiAuthSheet({
         setQrState('expired');
         setStatusMessage('扫码状态暂未确认，请刷新二维码重试');
       }
-    }, 3000);
+    }, 5000);
   };
 
   const startQr = async (showToast = false) => {
@@ -621,7 +621,7 @@ export function QishuiAuthSheet({
       fg: '#B83214',
       desc: isMobile
         ? '保存二维码到相册后，在汽水 App 扫一扫选图即可'
-        : '打开手机「汽水音乐」App 扫一扫，每 3 秒自动检测'
+        : '打开手机「汽水音乐」App 扫一扫，每 5 秒自动检测'
     },
     scanned: {
       pill: '已扫码 · 请确认',
@@ -634,6 +634,12 @@ export function QishuiAuthSheet({
       bg: 'rgba(28,25,23,0.08)',
       fg: '#44403C',
       desc: '为保障账号安全，二维码会定时失效，请刷新后重试'
+    },
+    failed: {
+      pill: '扫码未完成',
+      bg: 'rgba(239,68,68,0.12)',
+      fg: '#B91C1C',
+      desc: '扫码未能完成，请重新生成二维码再试'
     },
     cooldown: {
       pill: '操作稍快 · 请稍等',
@@ -702,6 +708,20 @@ export function QishuiAuthSheet({
               </div>
             ) : null}
 
+            {qrState === 'failed' ? (
+              <div className="qr-mask">
+                <span>扫码未完成</span>
+                <button
+                  type="button"
+                  className="btn-pri btn-sm"
+                  disabled={busy}
+                  onClick={() => void startQr(true)}
+                >
+                  重新生成二维码
+                </button>
+              </div>
+            ) : null}
+
             {qrState === 'scanned' ? (
               <div className="qr-mask">
                 <span style={{ color: '#047857' }}>
@@ -743,7 +763,7 @@ export function QishuiAuthSheet({
 
             {isMobile ? (
               <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {qrState === 'expired' ? (
+                {qrState === 'expired' || qrState === 'failed' ? (
                   <button
                     type="button"
                     className="btn-pri"
@@ -751,7 +771,7 @@ export function QishuiAuthSheet({
                     disabled={busy}
                     onClick={() => void startQr(true)}
                   >
-                    刷新二维码
+                    {qrState === 'failed' ? '重新生成二维码' : '刷新二维码'}
                   </button>
                 ) : (
                   <button
@@ -788,7 +808,11 @@ export function QishuiAuthSheet({
                   disabled={qrState === 'cooldown' || busy}
                   onClick={() => void startQr(true)}
                 >
-                  {qrState === 'cooldown' ? '冷却中，请稍候' : '刷新二维码'}
+                  {qrState === 'cooldown'
+                    ? '冷却中，请稍候'
+                    : qrState === 'failed'
+                      ? '重新生成二维码'
+                      : '刷新二维码'}
                 </button>
               </div>
             )}

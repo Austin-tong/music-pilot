@@ -1,7 +1,16 @@
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 
 /** 滚动锚点窗口大小：保存最近 Top 20 首曲目 ID，取消最新第 1 首仍可命中第 2..20 首不误导历史 */
 export const DEFAULT_ANCHOR_WINDOW_SIZE = 20;
+export const DEFAULT_QISHUI_DEVICE_FILE_NAME = 'qishui-device.json';
+
+const DEVICE_ID_RE = /^[1-9]\d{15}$/;
+const INSTALL_ID_RE = /^[1-9]\d{14}$/;
+const MS_TOKEN_RE = /^[0-9a-f]{88}==$/;
+const VERIFY_PORTRAIT_ID_RE = /^[1-9]\d{7}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{3}-[1-9]\d{10}\.login$/;
 
 /**
  * 汽水音乐持久化凭据结构（加密存储于 platform_accounts.encrypted_credentials）。
@@ -10,7 +19,21 @@ export const DEFAULT_ANCHOR_WINDOW_SIZE = 20;
 export const qishuiDeviceIdentitySchema = z.object({
   deviceId: z.string().trim().min(1),
   installId: z.string().trim().min(1),
-  aid: z.string().trim().min(1).default('386088')
+  aid: z.string().trim().min(1).default('386088'),
+  msToken: z.string().trim().regex(MS_TOKEN_RE).optional(),
+  verifyPortraitId: z.string().trim().regex(VERIFY_PORTRAIT_ID_RE).optional()
+});
+
+/**
+ * 严格本机设备指纹持久化 Schema：用于校验 `<dataDir>/qishui-device.json`。
+ * 任一字段缺失或格式非法时整份重建。
+ */
+export const strictQishuiDeviceIdentitySchema = z.object({
+  deviceId: z.string().trim().regex(DEVICE_ID_RE),
+  installId: z.string().trim().regex(INSTALL_ID_RE),
+  aid: z.literal('386088'),
+  msToken: z.string().trim().regex(MS_TOKEN_RE),
+  verifyPortraitId: z.string().trim().regex(VERIFY_PORTRAIT_ID_RE)
 });
 
 export type QishuiDeviceIdentity = z.infer<typeof qishuiDeviceIdentitySchema>;
@@ -40,16 +63,55 @@ export const qishuiBaselineCursorSchema = z.object({
 export type QishuiBaselineCursor = z.infer<typeof qishuiBaselineCursorSchema>;
 
 /**
- * 生成安全的设备身份标识（仅包含随机数字串，不含任何敏感信息）。
+ * 生成安全的设备身份标识（含 PC 护照风控指纹：16 位 deviceId、15 位 installId、
+ * 88 位十六进制+== 的 msToken、以及 *.login 格式的 verifyPortraitId）。
  */
 export function generateDeviceIdentity(
-  randomDigits: (len: number) => string = defaultRandomDigits
+  randomDigits: (len: number) => string = defaultRandomDigits,
+  randomHex: (byteLen: number) => string = defaultRandomHex
 ): QishuiDeviceIdentity {
+  const verifyPortraitId = `${randomDigits(8)}-${randomDigits(4)}-${randomDigits(4)}-${randomDigits(4)}-${randomDigits(11)}.login`;
   return {
-    deviceId: randomDigits(19),
-    installId: randomDigits(19),
-    aid: '386088'
+    deviceId: randomDigits(16),
+    installId: randomDigits(15),
+    aid: '386088',
+    msToken: `${randomHex(44)}==`,
+    verifyPortraitId
   };
+}
+
+/**
+ * 读取或重建持久化本机汽水设备身份（`<dataDir>/qishui-device.json`，权限 0600）。
+ * 读入时严格正则校验全部字段，格式无效或缺失则整份重建覆盖。
+ */
+export function loadOrCreateQishuiDeviceIdentity(dataDir: string): QishuiDeviceIdentity {
+  const filePath = join(dataDir, DEFAULT_QISHUI_DEVICE_FILE_NAME);
+  if (existsSync(filePath)) {
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      const parsedJson: unknown = JSON.parse(raw);
+      const validated = strictQishuiDeviceIdentitySchema.safeParse(parsedJson);
+      if (validated.success) {
+        return validated.data;
+      }
+    } catch {
+      // 文件损坏或不可解析时整份重建
+    }
+  }
+
+  const created = generateDeviceIdentity();
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(filePath, JSON.stringify(created, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {
+    // 非 POSIX 文件系统忽略 chmod
+  }
+  return created;
+}
+
+function defaultRandomHex(byteLen: number): string {
+  return randomBytes(byteLen).toString('hex');
 }
 
 function defaultRandomDigits(length: number): string {

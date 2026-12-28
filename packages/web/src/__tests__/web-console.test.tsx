@@ -993,4 +993,108 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       window.matchMedia = originalMatchMedia;
     }
   });
+
+  it('回归：汽水扫码返回 failed（如 2046）时显示「扫码未完成」而非「二维码已过期」，桌面提示每 5 秒自动检测', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-sess-2046',
+              qrUrl: 'https://api.qishui.com/qr/2046',
+              qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              expiresAt: Date.now() + 180_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/qs-sess-2046') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'failed',
+              message: '汽水触发了风控二次验证（2046），已固定本机设备指纹，请等待约 1 分钟后点击重新生成二维码再试'
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      const api = new MusicPilotApi({ fetchImpl });
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      const initialDialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+      expect(initialDialog).toContain('每 5 秒自动检测');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_100);
+      });
+
+      const failedDialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+      expect(failedDialog).toContain('扫码未完成');
+      expect(failedDialog).toContain('2046');
+      expect(failedDialog).not.toContain('二维码已过期');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

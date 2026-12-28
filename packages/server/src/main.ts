@@ -1,3 +1,4 @@
+import { dirname, resolve } from 'node:path';
 import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
 import { SpotifyTargetAdapter } from '../../adapters/spotify/src/index.js';
 import {
@@ -9,7 +10,7 @@ import {
   SyncScheduler
 } from '../../core/src/index.js';
 import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
-import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
+import { QishuiQrLoginClient, QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
 import { QqMusicSourceAdapter } from '../../adapters/qq/src/index.js';
 import { validateAuthStartupConfig } from './auth.js';
 import { createHotReloadLlmGateway } from './llm-config.js';
@@ -19,6 +20,7 @@ function start(): void {
   const host = process.env['HOST'] ?? '127.0.0.1';
   const port = Number(process.env['PORT'] ?? '8730');
   const dbPath = process.env['MUSICPILOT_DB_PATH'] ?? './state/vault.db';
+  const dataDir = process.env['MUSICPILOT_DATA_DIR']?.trim() || dirname(resolve(dbPath));
   const masterKey = process.env['MUSICPILOT_MASTER_KEY'];
   const adminPassword = process.env['MUSICPILOT_ADMIN_PASSWORD'];
   const allowInsecureRemote = process.env['MUSICPILOT_ALLOW_INSECURE_REMOTE'] === 'true';
@@ -94,6 +96,7 @@ function start(): void {
     targetAdapters
   });
 
+  const qishuiQrClient = new QishuiQrLoginClient({ dataDir });
   const qishuiSourceAdapter = new QishuiSourceAdapter();
   const qqSourceAdapter = new QqMusicSourceAdapter();
   const neteaseSourceAdapter = new NeteaseSourceAdapter();
@@ -114,7 +117,9 @@ function start(): void {
     syncPipeline,
     sourceAdapters,
     targetAdapters,
+    qishuiQrClient,
     qishuiSourceAdapter,
+    dataDir,
     qqSourceAdapter,
     neteaseSourceAdapter,
     syncScheduler,

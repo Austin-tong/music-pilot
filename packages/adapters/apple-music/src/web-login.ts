@@ -37,6 +37,7 @@ const COOKIE_POLL_URLS = [
   'https://amp-api-edge.music.apple.com'
 ];
 const COOKIE_POLL_INTERVAL_MS = 1_500;
+const MAX_ALLOWED_REQUEST_IDS = 512;
 const WEB_LOGIN_TIMEOUT_MESSAGE = '网页登录等待超时，请重新点击「一键打开网页登录」';
 const ATTACHABLE_NETWORK_TARGET_TYPES = new Set(['page', 'iframe', 'worker', 'service_worker']);
 const EXTRACT_DEV_TOKEN_EXPRESSION = `(() => {
@@ -463,6 +464,7 @@ interface InternalWebLoginSession {
   capturedStorefront: string | null;
   attachedPageSessionIds: Set<string>;
   attachedTargetIds: Set<string>;
+  allowedRequestIds: Set<string>;
 }
 
 /**
@@ -559,7 +561,8 @@ export class AppleMusicWebLoginManager {
       capturedMediaUserToken: null,
       capturedStorefront: null,
       attachedPageSessionIds: new Set(),
-      attachedTargetIds: new Set()
+      attachedTargetIds: new Set(),
+      allowedRequestIds: new Set()
     };
 
     this.sessions.set(sessionId, session);
@@ -929,12 +932,16 @@ export class AppleMusicWebLoginManager {
       }
 
       if (method === 'Network.requestWillBeSent') {
+        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
         const req =
           params['request'] && typeof params['request'] === 'object'
             ? (params['request'] as Record<string, unknown>)
             : null;
         const reqUrl = typeof req?.['url'] === 'string' ? req['url'] : '';
         if (reqUrl && this.isAllowedApiRequestUrl(reqUrl)) {
+          if (requestId) {
+            this.recordAllowedRequestId(session, requestId);
+          }
           const sf = extractStorefrontFromUrl(reqUrl);
           if (sf && !session.capturedStorefront) {
             session.capturedStorefront = sf;
@@ -951,11 +958,20 @@ export class AppleMusicWebLoginManager {
       }
 
       if (method === 'Network.requestWillBeSentExtraInfo') {
+        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
         const headers =
           params['headers'] && typeof params['headers'] === 'object'
             ? (params['headers'] as Record<string, unknown>)
             : null;
-        if (headers) {
+        if (!headers) {
+          return;
+        }
+        const authority =
+          readHeaderCaseInsensitive(headers, ':authority') ??
+          readHeaderCaseInsensitive(headers, 'host');
+        const allowedByRequestId = requestId.length > 0 && session.allowedRequestIds.has(requestId);
+        const allowedByHost = authority !== null && this.isAllowedApiHost(authority);
+        if (allowedByRequestId || allowedByHost) {
           this.captureHeaders(session, headers);
         }
       }
@@ -978,11 +994,36 @@ export class AppleMusicWebLoginManager {
     });
   }
 
+  private recordAllowedRequestId(session: InternalWebLoginSession, requestId: string): void {
+    session.allowedRequestIds.delete(requestId);
+    session.allowedRequestIds.add(requestId);
+    while (session.allowedRequestIds.size > MAX_ALLOWED_REQUEST_IDS) {
+      const oldest = session.allowedRequestIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      session.allowedRequestIds.delete(oldest);
+    }
+  }
+
+  private isAllowedApiHost(rawHost: string): boolean {
+    const trimmed = rawHost.trim().toLowerCase();
+    if (!trimmed) {
+      return false;
+    }
+    const hostname = trimmed.startsWith('[')
+      ? trimmed.slice(0, trimmed.indexOf(']') + 1)
+      : (trimmed.split(':')[0] ?? '');
+    if (!hostname) {
+      return false;
+    }
+    return this.allowedApiHosts.has(hostname) || EDGE_API_HOST_RE.test(hostname);
+  }
+
   private isAllowedApiRequestUrl(rawUrl: string): boolean {
     try {
       const parsed = new URL(rawUrl);
-      const hostname = parsed.hostname.toLowerCase();
-      return this.allowedApiHosts.has(hostname) || EDGE_API_HOST_RE.test(hostname);
+      return this.isAllowedApiHost(parsed.hostname);
     } catch {
       return false;
     }
@@ -1144,6 +1185,7 @@ export class AppleMusicWebLoginManager {
         clearInterval(session.cookiePollTimer);
         session.cookiePollTimer = null;
       }
+      session.allowedRequestIds.clear();
 
       if (session.ws) {
         try {

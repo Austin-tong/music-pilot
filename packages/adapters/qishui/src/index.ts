@@ -18,10 +18,12 @@ export {
   type QishuiSourceAdapterOptions
 } from './qishui-source-adapter.js';
 export {
+  DEFAULT_QISHUI_DEVICE_FILE_NAME,
   applySetCookieHeaders,
   extractSessionIdFromCookie,
   formatCookieJar,
   generateDeviceIdentity,
+  loadOrCreateQishuiDeviceIdentity,
   parseBaselineCursor,
   parseQishuiCredentials,
   parseRetryAfterMs,
@@ -30,6 +32,7 @@ export {
   qishuiDeviceIdentitySchema,
   serializeBaselineCursor,
   serializeQishuiCredentials,
+  strictQishuiDeviceIdentitySchema,
   type QishuiBaselineCursor,
   type QishuiCredentials,
   type QishuiDeviceIdentity
