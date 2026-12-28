@@ -6,7 +6,9 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
-  readFileSync
+  readFileSync,
+  rmSync,
+  statSync
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -56,6 +58,10 @@ const STOREFRONT_CODE_RE = /^[a-z]{2}$/;
 const CATALOG_PATH_RE = /\/v1\/catalog\/([a-z]{2})(?:\/|$|\?)/i;
 const PAGE_STOREFRONT_RE = /^https?:\/\/music\.apple\.com\/([a-z]{2})(?:\/|$|\?)/i;
 const DEVTOOLS_WS_RE = /DevTools listening on (ws:\/\/[^\s]+)/i;
+const DEVTOOLS_PORT_MTIME_TOLERANCE_MS = 10;
+const WS_RETRY_WINDOW_MS = 3_000;
+const WS_RETRY_DELAY_MS = 200;
+const MAX_WS_CONNECT_RETRIES = 5;
 
 export type WebLoginSessionStatus = 'waiting' | 'confirmed' | 'expired' | 'failed';
 
@@ -71,6 +77,7 @@ export interface AppleMusicWebLoginPublicState {
 export interface SpawnedBrowserHandle {
   pid: number | null;
   wsEndpoint: string;
+  isAlive?: () => boolean;
   close(): Promise<void>;
 }
 
@@ -201,10 +208,21 @@ export function detectChromiumExecutable(
   return null;
 }
 
-function readDevToolsActivePort(userDataDir: string): string | null {
+function removeDevToolsActivePort(userDataDir: string): void {
+  try {
+    rmSync(join(userDataDir, 'DevToolsActivePort'), { force: true });
+  } catch {
+    // 忽略删除异常，严禁清理 userDataDir 中其他登录态文件
+  }
+}
+
+function readDevToolsActivePort(userDataDir: string, minMtimeMs?: number): string | null {
   const portFile = join(userDataDir, 'DevToolsActivePort');
   try {
     if (!existsSync(portFile)) {
+      return null;
+    }
+    if (minMtimeMs !== undefined && statSync(portFile).mtimeMs < minMtimeMs - DEVTOOLS_PORT_MTIME_TOLERANCE_MS) {
       return null;
     }
     const content = readFileSync(portFile, 'utf8');
@@ -265,8 +283,10 @@ async function closeChildProcess(child: ChildProcess): Promise<void> {
   });
 }
 
-async function defaultLaunchBrowser(input: LaunchBrowserInput): Promise<SpawnedBrowserHandle> {
+export async function defaultLaunchBrowser(input: LaunchBrowserInput): Promise<SpawnedBrowserHandle> {
   mkdirSync(input.userDataDir, { recursive: true });
+  removeDevToolsActivePort(input.userDataDir);
+  const launchStartedAtMs = Date.now();
   const args = [
     `--user-data-dir=${input.userDataDir}`,
     '--remote-debugging-port=0',
@@ -333,7 +353,7 @@ async function defaultLaunchBrowser(input: LaunchBrowserInput): Promise<SpawnedB
     });
 
     const pollId = setInterval(() => {
-      const fromFile = readDevToolsActivePort(input.userDataDir);
+      const fromFile = readDevToolsActivePort(input.userDataDir, launchStartedAtMs);
       if (fromFile) {
         succeed(fromFile);
       }
@@ -350,7 +370,14 @@ async function defaultLaunchBrowser(input: LaunchBrowserInput): Promise<SpawnedB
   return {
     pid: child.pid ?? null,
     wsEndpoint,
-    close: () => closeChildProcess(child)
+    isAlive: () => child.exitCode === null && child.signalCode === null,
+    close: async () => {
+      try {
+        await closeChildProcess(child);
+      } finally {
+        removeDevToolsActivePort(input.userDataDir);
+      }
+    }
   };
 }
 
@@ -456,6 +483,7 @@ interface InternalWebLoginSession {
   timer: ReturnType<typeof setTimeout> | null;
   nudgeTimer: ReturnType<typeof setTimeout> | null;
   cookiePollTimer: ReturnType<typeof setInterval> | null;
+  wsRetryTimer: ReturnType<typeof setTimeout> | null;
   cleanupStarted: boolean;
   cleanupPromise: Promise<void> | null;
   finalizing: boolean;
@@ -554,6 +582,7 @@ export class AppleMusicWebLoginManager {
       timer: null,
       nudgeTimer: null,
       cookiePollTimer: null,
+      wsRetryTimer: null,
       cleanupStarted: false,
       cleanupPromise: null,
       finalizing: false,
@@ -677,321 +706,380 @@ export class AppleMusicWebLoginManager {
   }
 
   private attachCdpListener(session: InternalWebLoginSession, wsEndpoint: string): void {
-    const ws = this.createWebSocket(wsEndpoint);
-    session.ws = ws;
+    const connectStartedAt = this.now();
 
-    let nextCmdId = 1;
-    const pendingCommands = new Map<number, 'getTargets' | 'getCookies' | 'extractDevToken'>();
-
-    const sendCdp = (
-      method: string,
-      params: Record<string, unknown> = {},
-      cdpSessionId?: string,
-      trackAs?: 'getTargets' | 'getCookies' | 'extractDevToken'
-    ) => {
-      if (session.cleanupStarted || session.status !== 'waiting') {
+    const connectWs = (attempt: number): void => {
+      if (!this.isSessionActive(session) || session.finalizing) {
         return;
       }
-      try {
-        const id = nextCmdId++;
-        if (trackAs) {
-          pendingCommands.set(id, trackAs);
+
+      const ws = this.createWebSocket(wsEndpoint);
+      session.ws = ws;
+      let opened = false;
+      let retrying = false;
+
+      let nextCmdId = 1;
+      const pendingCommands = new Map<number, 'getTargets' | 'getCookies' | 'extractDevToken'>();
+
+      const sendCdp = (
+        method: string,
+        params: Record<string, unknown> = {},
+        cdpSessionId?: string,
+        trackAs?: 'getTargets' | 'getCookies' | 'extractDevToken'
+      ) => {
+        if (session.ws !== ws || session.cleanupStarted || session.status !== 'waiting') {
+          return;
         }
-        const payload: Record<string, unknown> = {
-          id,
-          method,
-          params
-        };
-        if (cdpSessionId) {
-          payload['sessionId'] = cdpSessionId;
+        try {
+          const id = nextCmdId++;
+          if (trackAs) {
+            pendingCommands.set(id, trackAs);
+          }
+          const payload: Record<string, unknown> = {
+            id,
+            method,
+            params
+          };
+          if (cdpSessionId) {
+            payload['sessionId'] = cdpSessionId;
+          }
+          ws.send(JSON.stringify(payload));
+        } catch {
+          // 连接已关闭时忽略
         }
-        ws.send(JSON.stringify(payload));
-      } catch {
-        // 连接已关闭时忽略
-      }
-    };
+      };
 
-    const requestCookies = (cdpSessionId?: string) => {
-      if (session.capturedMediaUserToken || !this.isSessionActive(session) || session.finalizing) {
-        return;
-      }
-      sendCdp('Network.getCookies', { urls: COOKIE_POLL_URLS }, cdpSessionId, 'getCookies');
-    };
+      const requestCookies = (cdpSessionId?: string) => {
+        if (session.capturedMediaUserToken || !this.isSessionActive(session) || session.finalizing) {
+          return;
+        }
+        sendCdp('Network.getCookies', { urls: COOKIE_POLL_URLS }, cdpSessionId, 'getCookies');
+      };
 
-    const requestDevTokenFallback = (cdpSessionId: string) => {
-      if (session.capturedDeveloperToken || !this.isSessionActive(session) || session.finalizing) {
-        return;
-      }
-      sendCdp(
-        'Runtime.evaluate',
-        {
-          expression: EXTRACT_DEV_TOKEN_EXPRESSION,
-          returnByValue: true
-        },
-        cdpSessionId,
-        'extractDevToken'
-      );
-    };
+      const requestDevTokenFallback = (cdpSessionId: string) => {
+        if (session.capturedDeveloperToken || !this.isSessionActive(session) || session.finalizing) {
+          return;
+        }
+        sendCdp(
+          'Runtime.evaluate',
+          {
+            expression: EXTRACT_DEV_TOKEN_EXPRESSION,
+            returnByValue: true
+          },
+          cdpSessionId,
+          'extractDevToken'
+        );
+      };
 
-    const enableOnTarget = (cdpSessionId: string, targetType: string) => {
-      sendCdp('Network.enable', {}, cdpSessionId);
-      if (targetType === '' || targetType === 'page') {
-        session.attachedPageSessionIds.add(cdpSessionId);
-        sendCdp('Page.enable', {}, cdpSessionId);
-        requestCookies(cdpSessionId);
-        requestDevTokenFallback(cdpSessionId);
-      }
-    };
+      const enableOnTarget = (cdpSessionId: string, targetType: string) => {
+        sendCdp('Network.enable', {}, cdpSessionId);
+        if (targetType === '' || targetType === 'page') {
+          session.attachedPageSessionIds.add(cdpSessionId);
+          sendCdp('Page.enable', {}, cdpSessionId);
+          requestCookies(cdpSessionId);
+          requestDevTokenFallback(cdpSessionId);
+        }
+      };
 
-    ws.addEventListener('open', () => {
-      if (this.expireIfPastDeadline(session)) {
-        return;
-      }
-      sendCdp('Target.setAutoAttach', {
-        autoAttach: true,
-        waitForDebuggerOnStart: false,
-        flatten: true
-      });
-      sendCdp('Target.getTargets', {}, undefined, 'getTargets');
-      sendCdp('Network.enable', {});
-      requestCookies();
-
-      // 主动轮询已登录 Cookie，避免持久化 Profile 已处于登录态时长时间空等
-      session.cookiePollTimer = setInterval(() => {
+      ws.addEventListener('open', () => {
+        if (session.ws !== ws) {
+          return;
+        }
+        opened = true;
         if (this.expireIfPastDeadline(session)) {
           return;
         }
-        if (session.status !== 'waiting' || session.finalizing) {
-          return;
-        }
-        if (!session.capturedMediaUserToken) {
-          if (session.attachedPageSessionIds.size > 0) {
-            for (const pageSessionId of session.attachedPageSessionIds) {
-              requestCookies(pageSessionId);
-            }
-          } else {
-            requestCookies();
-          }
-        }
-        if (!session.capturedDeveloperToken) {
-          for (const pageSessionId of session.attachedPageSessionIds) {
-            requestDevTokenFallback(pageSessionId);
-          }
-        }
-      }, COOKIE_POLL_INTERVAL_MS);
-      session.cookiePollTimer.unref?.();
+        sendCdp('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true
+        });
+        sendCdp('Target.getTargets', {}, undefined, 'getTargets');
+        sendCdp('Network.enable', {});
+        requestCookies();
 
-      // 若使用持久化目录且用户已登录但未触发 amp-api 请求，短暂等待后温和导航到资料库页以唤醒请求
-      if (this.nudgeDelayMs > 0) {
-        session.nudgeTimer = setTimeout(() => {
+        // 主动轮询已登录 Cookie，避免持久化 Profile 已处于登录态时长时间空等
+        session.cookiePollTimer = setInterval(() => {
           if (this.expireIfPastDeadline(session)) {
             return;
           }
           if (session.status !== 'waiting' || session.finalizing) {
             return;
           }
-          if (!session.capturedDeveloperToken || !session.capturedMediaUserToken) {
+          if (!session.capturedMediaUserToken) {
+            if (session.attachedPageSessionIds.size > 0) {
+              for (const pageSessionId of session.attachedPageSessionIds) {
+                requestCookies(pageSessionId);
+              }
+            } else {
+              requestCookies();
+            }
+          }
+          if (!session.capturedDeveloperToken) {
             for (const pageSessionId of session.attachedPageSessionIds) {
-              sendCdp('Page.navigate', { url: `${this.targetUrl}/library/songs` }, pageSessionId);
+              requestDevTokenFallback(pageSessionId);
             }
           }
-        }, this.nudgeDelayMs);
-        session.nudgeTimer.unref?.();
-      }
-    });
+        }, COOKIE_POLL_INTERVAL_MS);
+        session.cookiePollTimer.unref?.();
 
-    ws.addEventListener('message', (event) => {
-      if (this.expireIfPastDeadline(session)) {
-        return;
-      }
-      if (session.status !== 'waiting' || session.finalizing) {
-        return;
-      }
-      const raw = typeof event.data === 'string' ? event.data : '';
-      if (!raw) {
-        return;
-      }
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-
-      if (typeof msg['id'] === 'number') {
-        const commandKind = pendingCommands.get(msg['id']);
-        pendingCommands.delete(msg['id']);
-        const result =
-          msg['result'] && typeof msg['result'] === 'object' && !Array.isArray(msg['result'])
-            ? (msg['result'] as Record<string, unknown>)
-            : null;
-        if (!commandKind || !result) {
-          return;
-        }
-        if (commandKind === 'getTargets') {
-          const targetInfos = Array.isArray(result['targetInfos']) ? result['targetInfos'] : [];
-          for (const entry of targetInfos) {
-            if (!entry || typeof entry !== 'object') {
-              continue;
+        // 若使用持久化目录且用户已登录但未触发 amp-api 请求，短暂等待后温和导航到资料库页以唤醒请求
+        if (this.nudgeDelayMs > 0) {
+          session.nudgeTimer = setTimeout(() => {
+            if (this.expireIfPastDeadline(session)) {
+              return;
             }
-            const info = entry as Record<string, unknown>;
-            const targetId = typeof info['targetId'] === 'string' ? info['targetId'] : '';
-            const targetType = typeof info['type'] === 'string' ? info['type'] : '';
-            if (targetType === 'page' && targetId && !session.attachedTargetIds.has(targetId)) {
-              session.attachedTargetIds.add(targetId);
-              sendCdp('Target.attachToTarget', { targetId, flatten: true });
+            if (session.status !== 'waiting' || session.finalizing) {
+              return;
             }
-          }
-          return;
-        }
-        if (commandKind === 'getCookies') {
-          const cookies = Array.isArray(result['cookies']) ? result['cookies'] : [];
-          for (const entry of cookies) {
-            if (!entry || typeof entry !== 'object') {
-              continue;
-            }
-            const cookie = entry as Record<string, unknown>;
-            const name = typeof cookie['name'] === 'string' ? cookie['name'].toLowerCase() : '';
-            const value = typeof cookie['value'] === 'string' ? cookie['value'].trim() : '';
-            if (name === 'media-user-token' && value.length > 0) {
-              const decoded = safeDecodeUriComponent(value).trim();
-              if (decoded.length > 0) {
-                session.capturedMediaUserToken = decoded;
-                this.maybeFinalizeCredentials(session);
-                break;
+            if (!session.capturedDeveloperToken || !session.capturedMediaUserToken) {
+              for (const pageSessionId of session.attachedPageSessionIds) {
+                sendCdp('Page.navigate', { url: `${this.targetUrl}/library/songs` }, pageSessionId);
               }
             }
-          }
+          }, this.nudgeDelayMs);
+          session.nudgeTimer.unref?.();
+        }
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (session.ws !== ws) {
           return;
         }
-        if (commandKind === 'extractDevToken') {
-          const evalResult =
-            result['result'] && typeof result['result'] === 'object'
-              ? (result['result'] as Record<string, unknown>)
+        if (this.expireIfPastDeadline(session)) {
+          return;
+        }
+        if (session.status !== 'waiting' || session.finalizing) {
+          return;
+        }
+        const raw = typeof event.data === 'string' ? event.data : '';
+        if (!raw) {
+          return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (typeof msg['id'] === 'number') {
+          const commandKind = pendingCommands.get(msg['id']);
+          pendingCommands.delete(msg['id']);
+          const result =
+            msg['result'] && typeof msg['result'] === 'object' && !Array.isArray(msg['result'])
+              ? (msg['result'] as Record<string, unknown>)
               : null;
-          const value = typeof evalResult?.['value'] === 'string' ? evalResult['value'].trim() : '';
-          if (value.length > 0 && !session.capturedDeveloperToken) {
-            session.capturedDeveloperToken = value;
-            this.maybeFinalizeCredentials(session);
+          if (!commandKind || !result) {
+            return;
+          }
+          if (commandKind === 'getTargets') {
+            const targetInfos = Array.isArray(result['targetInfos']) ? result['targetInfos'] : [];
+            for (const entry of targetInfos) {
+              if (!entry || typeof entry !== 'object') {
+                continue;
+              }
+              const info = entry as Record<string, unknown>;
+              const targetId = typeof info['targetId'] === 'string' ? info['targetId'] : '';
+              const targetType = typeof info['type'] === 'string' ? info['type'] : '';
+              if (targetType === 'page' && targetId && !session.attachedTargetIds.has(targetId)) {
+                session.attachedTargetIds.add(targetId);
+                sendCdp('Target.attachToTarget', { targetId, flatten: true });
+              }
+            }
+            return;
+          }
+          if (commandKind === 'getCookies') {
+            const cookies = Array.isArray(result['cookies']) ? result['cookies'] : [];
+            for (const entry of cookies) {
+              if (!entry || typeof entry !== 'object') {
+                continue;
+              }
+              const cookie = entry as Record<string, unknown>;
+              const name = typeof cookie['name'] === 'string' ? cookie['name'].toLowerCase() : '';
+              const value = typeof cookie['value'] === 'string' ? cookie['value'].trim() : '';
+              if (name === 'media-user-token' && value.length > 0) {
+                const decoded = safeDecodeUriComponent(value).trim();
+                if (decoded.length > 0) {
+                  session.capturedMediaUserToken = decoded;
+                  this.maybeFinalizeCredentials(session);
+                  break;
+                }
+              }
+            }
+            return;
+          }
+          if (commandKind === 'extractDevToken') {
+            const evalResult =
+              result['result'] && typeof result['result'] === 'object'
+                ? (result['result'] as Record<string, unknown>)
+                : null;
+            const value = typeof evalResult?.['value'] === 'string' ? evalResult['value'].trim() : '';
+            if (value.length > 0 && !session.capturedDeveloperToken) {
+              session.capturedDeveloperToken = value;
+              this.maybeFinalizeCredentials(session);
+            }
+            return;
           }
           return;
         }
-        return;
-      }
 
-      const method = typeof msg['method'] === 'string' ? msg['method'] : '';
-      const params =
-        msg['params'] && typeof msg['params'] === 'object' && !Array.isArray(msg['params'])
-          ? (msg['params'] as Record<string, unknown>)
-          : null;
-
-      if (!method || !params) {
-        return;
-      }
-
-      if (method === 'Target.attachedToTarget') {
-        const attachedSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
-        const targetInfo =
-          params['targetInfo'] && typeof params['targetInfo'] === 'object'
-            ? (params['targetInfo'] as Record<string, unknown>)
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        const params =
+          msg['params'] && typeof msg['params'] === 'object' && !Array.isArray(msg['params'])
+            ? (msg['params'] as Record<string, unknown>)
             : null;
-        const targetId = typeof targetInfo?.['targetId'] === 'string' ? targetInfo['targetId'] : '';
-        const targetType = typeof targetInfo?.['type'] === 'string' ? targetInfo['type'] : '';
-        const targetUrl = typeof targetInfo?.['url'] === 'string' ? targetInfo['url'] : '';
-        if (targetId) {
-          session.attachedTargetIds.add(targetId);
-        }
-        if (targetUrl) {
-          const sf = extractStorefrontFromUrl(targetUrl);
-          if (sf && !session.capturedStorefront) {
-            session.capturedStorefront = sf;
-          }
-        }
-        if (
-          attachedSessionId &&
-          (targetType === '' || ATTACHABLE_NETWORK_TARGET_TYPES.has(targetType))
-        ) {
-          enableOnTarget(attachedSessionId, targetType);
-        }
-        return;
-      }
 
-      if (method === 'Page.frameNavigated') {
-        const frame =
-          params['frame'] && typeof params['frame'] === 'object'
-            ? (params['frame'] as Record<string, unknown>)
-            : null;
-        const url = typeof frame?.['url'] === 'string' ? frame['url'] : '';
-        if (url) {
-          const sf = extractStorefrontFromUrl(url);
-          if (sf && !session.capturedStorefront) {
-            session.capturedStorefront = sf;
-          }
+        if (!method || !params) {
+          return;
         }
-        return;
-      }
 
-      if (method === 'Network.requestWillBeSent') {
-        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
-        const req =
-          params['request'] && typeof params['request'] === 'object'
-            ? (params['request'] as Record<string, unknown>)
-            : null;
-        const reqUrl = typeof req?.['url'] === 'string' ? req['url'] : '';
-        if (reqUrl && this.isAllowedApiRequestUrl(reqUrl)) {
-          if (requestId) {
-            this.recordAllowedRequestId(session, requestId);
+        if (method === 'Target.attachedToTarget') {
+          const attachedSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+          const targetInfo =
+            params['targetInfo'] && typeof params['targetInfo'] === 'object'
+              ? (params['targetInfo'] as Record<string, unknown>)
+              : null;
+          const targetId = typeof targetInfo?.['targetId'] === 'string' ? targetInfo['targetId'] : '';
+          const targetType = typeof targetInfo?.['type'] === 'string' ? targetInfo['type'] : '';
+          const targetUrl = typeof targetInfo?.['url'] === 'string' ? targetInfo['url'] : '';
+          if (targetId) {
+            session.attachedTargetIds.add(targetId);
           }
-          const sf = extractStorefrontFromUrl(reqUrl);
-          if (sf && !session.capturedStorefront) {
-            session.capturedStorefront = sf;
+          if (targetUrl) {
+            const sf = extractStorefrontFromUrl(targetUrl);
+            if (sf && !session.capturedStorefront) {
+              session.capturedStorefront = sf;
+            }
           }
+          if (
+            attachedSessionId &&
+            (targetType === '' || ATTACHABLE_NETWORK_TARGET_TYPES.has(targetType))
+          ) {
+            enableOnTarget(attachedSessionId, targetType);
+          }
+          return;
+        }
+
+        if (method === 'Page.frameNavigated') {
+          const frame =
+            params['frame'] && typeof params['frame'] === 'object'
+              ? (params['frame'] as Record<string, unknown>)
+              : null;
+          const url = typeof frame?.['url'] === 'string' ? frame['url'] : '';
+          if (url) {
+            const sf = extractStorefrontFromUrl(url);
+            if (sf && !session.capturedStorefront) {
+              session.capturedStorefront = sf;
+            }
+          }
+          return;
+        }
+
+        if (method === 'Network.requestWillBeSent') {
+          const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
+          const req =
+            params['request'] && typeof params['request'] === 'object'
+              ? (params['request'] as Record<string, unknown>)
+              : null;
+          const reqUrl = typeof req?.['url'] === 'string' ? req['url'] : '';
+          if (reqUrl && this.isAllowedApiRequestUrl(reqUrl)) {
+            if (requestId) {
+              this.recordAllowedRequestId(session, requestId);
+            }
+            const sf = extractStorefrontFromUrl(reqUrl);
+            if (sf && !session.capturedStorefront) {
+              session.capturedStorefront = sf;
+            }
+            const headers =
+              req?.['headers'] && typeof req['headers'] === 'object'
+                ? (req['headers'] as Record<string, unknown>)
+                : null;
+            if (headers) {
+              this.captureHeaders(session, headers);
+            }
+          }
+          return;
+        }
+
+        if (method === 'Network.requestWillBeSentExtraInfo') {
+          const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
           const headers =
-            req?.['headers'] && typeof req['headers'] === 'object'
-              ? (req['headers'] as Record<string, unknown>)
+            params['headers'] && typeof params['headers'] === 'object'
+              ? (params['headers'] as Record<string, unknown>)
               : null;
-          if (headers) {
+          if (!headers) {
+            return;
+          }
+          const authority =
+            readHeaderCaseInsensitive(headers, ':authority') ??
+            readHeaderCaseInsensitive(headers, 'host');
+          const allowedByRequestId = requestId.length > 0 && session.allowedRequestIds.has(requestId);
+          const allowedByHost = authority !== null && this.isAllowedApiHost(authority);
+          if (allowedByRequestId || allowedByHost) {
             this.captureHeaders(session, headers);
           }
         }
-        return;
-      }
+      });
 
-      if (method === 'Network.requestWillBeSentExtraInfo') {
-        const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';
-        const headers =
-          params['headers'] && typeof params['headers'] === 'object'
-            ? (params['headers'] as Record<string, unknown>)
-            : null;
-        if (!headers) {
+      ws.addEventListener('error', () => {
+        if (
+          session.ws !== ws ||
+          session.status !== 'waiting' ||
+          session.finalizing ||
+          session.cleanupStarted ||
+          retrying
+        ) {
           return;
         }
-        const authority =
-          readHeaderCaseInsensitive(headers, ':authority') ??
-          readHeaderCaseInsensitive(headers, 'host');
-        const allowedByRequestId = requestId.length > 0 && session.allowedRequestIds.has(requestId);
-        const allowedByHost = authority !== null && this.isAllowedApiHost(authority);
-        if (allowedByRequestId || allowedByHost) {
-          this.captureHeaders(session, headers);
+        const elapsedMs = this.now() - connectStartedAt;
+        const processAlive = session.browserHandle?.isAlive?.() ?? true;
+        if (
+          !opened &&
+          attempt < MAX_WS_CONNECT_RETRIES &&
+          elapsedMs < WS_RETRY_WINDOW_MS &&
+          processAlive
+        ) {
+          retrying = true;
+          try {
+            ws.close();
+          } catch {
+            // 忽略关闭异常
+          }
+          if (session.ws === ws) {
+            session.ws = null;
+          }
+          if (session.wsRetryTimer !== null) {
+            clearTimeout(session.wsRetryTimer);
+          }
+          session.wsRetryTimer = setTimeout(() => {
+            session.wsRetryTimer = null;
+            if (!this.isSessionActive(session) || session.finalizing) {
+              return;
+            }
+            connectWs(attempt + 1);
+          }, WS_RETRY_DELAY_MS);
+          session.wsRetryTimer.unref?.();
+          return;
         }
-      }
-    });
-
-    ws.addEventListener('error', () => {
-      if (session.status === 'waiting' && !session.finalizing) {
         session.status = 'failed';
         session.message = '浏览器调试连接异常中断，请重试';
         void this.cleanupSessionResources(session);
-      }
-    });
+      });
 
-    ws.addEventListener('close', () => {
-      if (session.status === 'waiting' && !session.finalizing) {
-        session.status = 'expired';
-        session.message = '浏览器窗口已关闭，登录尚未完成';
-        void this.cleanupSessionResources(session);
-      }
-    });
+      ws.addEventListener('close', () => {
+        if (retrying || session.ws !== ws) {
+          return;
+        }
+        if (session.status === 'waiting' && !session.finalizing) {
+          session.status = 'expired';
+          session.message = '浏览器窗口已关闭，登录尚未完成';
+          void this.cleanupSessionResources(session);
+        }
+      });
+    };
+
+    connectWs(0);
   }
 
   private recordAllowedRequestId(session: InternalWebLoginSession, requestId: string): void {
@@ -1184,6 +1272,10 @@ export class AppleMusicWebLoginManager {
       if (session.cookiePollTimer !== null) {
         clearInterval(session.cookiePollTimer);
         session.cookiePollTimer = null;
+      }
+      if (session.wsRetryTimer !== null) {
+        clearTimeout(session.wsRetryTimer);
+        session.wsRetryTimer = null;
       }
       session.allowedRequestIds.clear();
 
