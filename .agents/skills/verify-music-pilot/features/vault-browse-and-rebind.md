@@ -22,7 +22,8 @@ Preconditions:
 - 已通过 `launch.mjs` 启动默认预置演示数据的实例，`doctor.mjs` 退出码为 `0`。
 - 演示数据包含 `晴天`（synced）、`稻香`（synced）、`夜曲`（failed）、`七里香`（unavailable）。
 
-- **一键脚本驱动.** 运行 `/Users/tonry/.local/share/uv/tools/playwright/bin/python .agents/skills/verify-music-pilot/scripts/drive-vault.py --url "$INSTANCE_URL" --evidence-dir "$EVIDENCE_DIR"`。脚本自动执行桌面端浏览、搜索 `夜曲` 并验证 `晴天` 被过滤、清空搜索、切换 `需留意`、打开 `夜曲` 详情 Sheet、点击 `不对？挑一首替代`、点击首个候选 `选这首`，最后切换 `390×844` 校验无横向溢出。
+- **Orca 浏览器驱动（默认优先）.** 在 Orca 环境中用 `orca browser tab create --url "$INSTANCE_URL" --json` 打开标签页，通过 `wait`、`snapshot`、`fill`、`click` 依次完成浏览、搜索 `夜曲`、切换 `需留意`、打开 `夜曲` 详情 Sheet、点击 `不对？挑一首替代` 与 `选这首`，用 `orca browser screenshot --page "$PAGE_ID"` 留存截图，完成后执行 `orca browser tab close --page "$PAGE_ID"` 关闭新建标签页。
+- **Playwright 回落驱动（脱离 Orca / 无头 CI）.** 运行 `/Users/tonry/.local/share/uv/tools/playwright/bin/python .agents/skills/verify-music-pilot/scripts/drive-vault.py --url "$INSTANCE_URL" --evidence-dir "$EVIDENCE_DIR"`。脚本自动执行桌面端浏览、搜索 `夜曲` 并验证 `晴天` 被过滤、清空搜索、切换 `需留意`、打开 `夜曲` 详情 Sheet、点击 `不对？挑一首替代`、点击首个候选 `选这首`，最后切换 `390×844` 校验无横向溢出。
 - **HTTP 与 SQLite 核对.** 观察 `drive-report.json` 中 `GET /v1/targets/apple-music/search` 与 `POST /v1/vault/tracks/:id/rebind` 均为 `200`；只读查询 `platform_items` 中 `11111111-1111-4111-8111-111111111103` 新增了 `platform='apple_music'`、`role='target'`、`sync_status='synced'` 的记录。
 - **证据文件.** 确认 `$EVIDENCE_DIR` 下存在 `01-vault-desktop.png`、`01-vault-aria.txt`、`02-attention-filter.png`、`03-track-sheet.png`、`04-rebind-candidates.png`、`05-after-rebind.png`、`06-mobile-vault.png`、`drive-report.json`。
 

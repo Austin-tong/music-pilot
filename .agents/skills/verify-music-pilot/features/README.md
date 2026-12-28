@@ -11,6 +11,7 @@
 
 ## Driving conventions
 
+- 在 Orca 环境中（`orca browser tab list` 可用时）默认优先使用 `orca browser`（打开独立新标签页并在结束后关闭），脱离 Orca 或无头 CI 时回落到 `scripts/drive-vault.py`（Playwright Chromium）。
 - 桌面视口默认 `1280×800`，移动端视口 `390×844`。
 - 优先使用 ARIA role、`aria-label`、按钮文案与真实 HTTP 路由，不使用脆弱坐标。
 - 每次验证后通过 `cleanup.mjs --data-dir <dir>` 按记录 PID 精准停止进程并清理临时数据，严禁删除 `--evidence-dir` 内的证据文件。

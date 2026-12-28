@@ -58,15 +58,40 @@ node .agents/skills/verify-music-pilot/scripts/doctor.mjs --data-dir "$DATA_DIR"
 
 优先使用稳定语义句柄（ARIA role、`aria-label`、按钮文案、真实 HTTP 路由），不要依赖脆弱坐标。
 
-### 1. Playwright Chromium 驱动核心页面
+### 1. 默认优先：`orca browser`（Orca 内置浏览器）
 
-本机 Playwright Python 环境路径：`/Users/tonry/.local/share/uv/tools/playwright/bin/python`（或已安装 `playwright` 的 `python3`）。
-
-- 一键运行「音乐库浏览 + 搜索 + 需留意筛选 + 详情替代 + 移动端视口」验证脚本：
+在 Orca 环境中（`orca browser tab list` 可正常执行时），**默认优先使用 `orca browser`**——可实时可视化操作、读取无障碍快照、交互、截屏，且完成后必须关闭自己新建的标签页：
 
 ```bash
 INSTANCE_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$DATA_DIR/verify-instance.json','utf8')).url)")
 
+# 1) 打开新标签页并记录 browserPageId（并发安全）
+TAB_JSON=$(orca browser tab create --url "$INSTANCE_URL" --json)
+PAGE_ID=$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.result?.browserPageId ?? d.browserPageId ?? '');" "$TAB_JSON")
+
+# 2) 等待主界面就绪并抓取无障碍快照与截图
+orca browser wait --page "$PAGE_ID" --text "音乐库" --timeout 10000
+orca browser snapshot --page "$PAGE_ID" > "$EVIDENCE_DIR/orca-vault-snapshot.txt"
+SHOT_JSON=$(orca browser screenshot --page "$PAGE_ID" --json)
+SHOT_PATH=$(node -e "const d = JSON.parse(process.argv[1]); console.log(d.result?.path ?? d.path ?? '');" "$SHOT_JSON")
+cp "$SHOT_PATH" "$EVIDENCE_DIR/orca-vault-desktop.png"
+
+# 3) 交互示例（使用快照中的 @eN 引用）
+# orca browser fill --page "$PAGE_ID" --element @e3 --value "夜曲"
+# orca browser click --page "$PAGE_ID" --element @e5
+
+# 4) 验证结束后务必关闭自己创建的标签页
+orca browser tab close --page "$PAGE_ID"
+```
+
+- 切换移动端视口：`orca browser viewport --page "$PAGE_ID" --width 390 --height 844`（核对结束后可 `--reset` 或直接关闭标签页）。
+- 完整截图：`orca browser full-screenshot --page "$PAGE_ID"`。
+
+### 2. 回落方案：Playwright Chromium（脱离 Orca 或无头 CI 环境）
+
+当 `orca browser` 不可用（脱离 Orca 或无头 CI）时，使用 `drive-vault.py` 驱动本机 Playwright Chromium：
+
+```bash
 /Users/tonry/.local/share/uv/tools/playwright/bin/python \
   .agents/skills/verify-music-pilot/scripts/drive-vault.py \
   --url "$INSTANCE_URL" \
@@ -81,7 +106,7 @@ INSTANCE_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$DATA
   - 同步偏好开关：`role="switch" aria-label="自动静默同步"`、`role="switch" aria-label="AI 兜底识别"`。
   - 解锁浮层：`role="dialog"` 标题 `解锁音乐库控制台`、`aria-label="管理员口令"`、`解锁并进入`。
 
-### 2. HTTP API 核查配方
+### 3. HTTP API 核查配方
 
 ```bash
 curl -fsS "$INSTANCE_URL/health"
@@ -140,5 +165,5 @@ node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir "$DATA_DIR
 | `path-safety.mjs` | 规范化真实路径、拦截根目录/主目录/`~/.music-pilot`/重叠目录与托管标记校验 | 由 `launch.mjs` 与 `cleanup.mjs` 内部共用 |
 | `verify-server.mjs` | 由 `launch.mjs` 托管运行的编译后服务端（挂载回环 mock adapter） | 由 `launch.mjs` 自动拉起，无需手动调用 |
 | `doctor.mjs` | 只读健康检查（PID、`/health`、`/`、`/v1/auth/status`、SQLite 迁移） | `node .agents/skills/verify-music-pilot/scripts/doctor.mjs --data-dir <dir>` |
-| `drive-vault.py` | Playwright Chromium 端到端驱动「音乐库浏览与一键替代」 | `/Users/tonry/.local/share/uv/tools/playwright/bin/python .agents/skills/verify-music-pilot/scripts/drive-vault.py --url <url> --evidence-dir <dir>` |
+| `drive-vault.py` | 脱离 Orca / 无头 CI 时的 Playwright Chromium 回落驱动脚本（「音乐库浏览与一键替代」） | `/Users/tonry/.local/share/uv/tools/playwright/bin/python .agents/skills/verify-music-pilot/scripts/drive-vault.py --url <url> --evidence-dir <dir>` |
 | `cleanup.mjs` | 按记录 PID 停止进程、删除临时目录并保留证据目录 | `node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir <dir>` |

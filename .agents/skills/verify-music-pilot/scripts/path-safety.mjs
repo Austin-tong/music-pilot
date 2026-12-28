@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
 export const MANAGED_MARKER_FILE = '.verify-music-pilot-managed';
 
@@ -41,7 +41,8 @@ export function isSameOrNested(parentPath, childPath) {
   if (rel === '') {
     return true;
   }
-  return !rel.startsWith('..') && !isAbsolute(rel);
+  const isOutsideParent = rel === '..' || rel.startsWith(`..${sep}`);
+  return !isOutsideParent && !isAbsolute(rel);
 }
 
 /**

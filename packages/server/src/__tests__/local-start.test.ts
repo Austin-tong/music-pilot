@@ -201,6 +201,30 @@ describe('verify-music-pilot path safety', () => {
     expect(readFileSync(sentinel, 'utf8')).toBe('proof-bytes');
   });
 
+  it('launch.mjs 同样拒绝形如 <dataDir>/..proof 的双点前缀嵌套目录（Issue #47）', () => {
+    const dataDir = createTempDir();
+    const dotDotProof = join(dataDir, '..proof');
+    mkdirSync(dotDotProof, { recursive: true });
+    const sentinel = join(dotDotProof, 'proof.png');
+    writeFileSync(sentinel, 'dotdot-proof-bytes', 'utf8');
+
+    const res = spawnSync(
+      process.execPath,
+      [
+        join(VERIFY_SCRIPTS_DIR, 'launch.mjs'),
+        '--data-dir',
+        dataDir,
+        '--evidence-dir',
+        dotDotProof
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000 }
+    );
+
+    expect(res.status).toBe(1);
+    expect(existsSync(sentinel)).toBe(true);
+    expect(readFileSync(sentinel, 'utf8')).toBe('dotdot-proof-bytes');
+  });
+
   it('launch.mjs 拒绝临时 HOME 下已含文件的 ~/.music-pilot 且原文件完好', () => {
     const fakeHome = createTempDir();
     const fakeVault = join(fakeHome, '.music-pilot');

@@ -77,4 +77,4 @@ npm test
 
 数据库手动迁移：`npm run db:migrate`。
 
-端到端 UI 与 API 隔离验证（使用独立临时 SQLite 目录、随机空闲端口与回环 mock，不接触真实音乐账号）请参阅 [`.agents/skills/verify-music-pilot/SKILL.md`](.agents/skills/verify-music-pilot/SKILL.md) 及其 [功能地图](.agents/skills/verify-music-pilot/features/README.md)。
+端到端 UI 与 API 隔离验证（默认优先使用 `orca browser`，脱离 Orca / 无头 CI 时回落 Playwright；使用独立临时 SQLite 目录、随机空闲端口与回环 mock，不接触真实音乐账号）请参阅 [`.agents/skills/verify-music-pilot/SKILL.md`](.agents/skills/verify-music-pilot/SKILL.md) 及其 [功能地图](.agents/skills/verify-music-pilot/features/README.md)。
