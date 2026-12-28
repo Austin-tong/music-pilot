@@ -303,13 +303,18 @@ export class DefaultTrackResolver implements TrackResolver {
       };
     }
 
-    // 未允许 Agent 降级或未配置 LlmGateway，直接返回 unavailable（0 token）
-    if (!context.allowAgentFallback || !this.llmGateway) {
+    // 未允许 Agent 降级或当前用户未配置可用 LlmGateway，直接返回 unavailable（0 token，不报 Agent 调用失败）
+    const llmConfiguredForUser =
+      this.llmGateway !== undefined &&
+      (typeof this.llmGateway.isConfiguredForUser === 'function'
+        ? this.llmGateway.isConfiguredForUser(context.userId)
+        : true);
+    if (!context.allowAgentFallback || !llmConfiguredForUser) {
       return {
         kind: 'unavailable',
         resolutionStage: 'deterministic',
         sourceVariantKind,
-        reason: this.llmGateway
+        reason: llmConfiguredForUser
           ? '确定性匹配未命中且当前禁用 Agent 深度分辨'
           : '确定性匹配未命中且未配置 LlmGateway',
         triedQueries,
@@ -534,6 +539,7 @@ export class DefaultTrackResolver implements TrackResolver {
       let response;
       try {
         response = await gateway.completeWithTools({
+          userId: params.context.userId,
           messages,
           tools: AGENT_TOOLS,
           temperature: 0

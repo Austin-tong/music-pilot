@@ -4,7 +4,7 @@ export type SyncStatus = 'pending' | 'synced' | 'unavailable' | 'failed' | 'supp
 export type ResolutionStage = 'cache' | 'deterministic' | 'agent';
 export type AccountStatus = 'connected' | 'expired' | 'error' | 'disconnected';
 export type TabKey = 'vault' | 'activity' | 'connections';
-export type ImportRange = '3m' | '1y' | 'all';
+export type ImportRange = '3m' | '1y' | 'all' | 'since';
 
 export interface CanonicalTrack {
   id: string;
@@ -89,10 +89,46 @@ export interface PublicConnectionView {
   updatedAt: number;
 }
 
+export interface LlmPresetView {
+  id: string;
+  name: string;
+  sub: string;
+  model: string;
+  baseUrl: string;
+  needKey: boolean;
+}
+
+export interface LlmConfigView {
+  provider: string | null;
+  baseUrl: string | null;
+  modelId: string | null;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  source: 'ui' | 'database' | 'env' | 'none';
+}
+
 export interface UserSettingsView {
   autoSyncEnabled: boolean;
   aiFallbackEnabled: boolean;
   aiConfigured: boolean;
+  llmConfig?: LlmConfigView;
+  presets?: LlmPresetView[];
+}
+
+export interface AppleMusicWebLoginResponse {
+  sessionId: string;
+  status: 'waiting' | 'confirmed' | 'expired' | 'failed';
+  message: string;
+  storefront: string | null;
+  accountLabel: string | null;
+  expiresAt: number;
+  account?: PublicConnectionView | null;
+}
+
+export interface LlmTestResponse {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
 }
 
 export interface TargetSearchCandidate {

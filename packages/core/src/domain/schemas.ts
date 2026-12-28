@@ -151,5 +151,10 @@ export const updateUserSettingsInputSchema = z.object({
   userId: nonEmptyText,
   autoSyncEnabled: z.boolean().optional(),
   aiFallbackEnabled: z.boolean().optional(),
+  llmProvider: z.string().trim().nullable().optional(),
+  llmBaseUrl: z.string().trim().nullable().optional(),
+  llmModelId: z.string().trim().nullable().optional(),
+  llmApiKey: z.string().nullable().optional(),
+  clearLlmApiKey: z.boolean().optional(),
   now: z.number().int().nonnegative().optional()
 });

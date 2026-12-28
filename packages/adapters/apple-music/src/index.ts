@@ -27,3 +27,20 @@ export {
   type AppleMusicKitAdapterOptions,
   type MusicKitDeveloperTokenProvider
 } from './musickit-adapter.js';
+export {
+  AppleMusicWebLoginManager,
+  DEFAULT_APPLE_MUSIC_DATA_DIR,
+  DEFAULT_APPLE_MUSIC_LOGIN_URL,
+  DEFAULT_WEB_LOGIN_TIMEOUT_MS,
+  detectChromiumExecutable,
+  type AccountVersionSnapshot,
+  type AppleMusicWebLoginManagerOptions,
+  type AppleMusicWebLoginPublicState,
+  type BrowserDetector,
+  type BrowserLauncher,
+  type CdpWebSocketFactory,
+  type CdpWebSocketLike,
+  type LaunchBrowserInput,
+  type SpawnedBrowserHandle,
+  type WebLoginSessionStatus
+} from './web-login.js';

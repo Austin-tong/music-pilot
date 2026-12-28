@@ -13,6 +13,7 @@ export {
   type QrPollResult
 } from './qr-login.js';
 export {
+  QISHUI_PC_USER_AGENT,
   QishuiSourceAdapter,
   type QishuiSourceAdapterOptions
 } from './qishui-source-adapter.js';

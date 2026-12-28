@@ -1,16 +1,22 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { ApiError, type MusicPilotApi } from '../lib/api';
+import { useState } from 'react';
 import {
-  formatAccountStatusLabel,
-  formatImportRangeLabel,
-  sanitizeErrorMessage
-} from '../lib/copy';
-import type {
-  ImportRange,
-  PublicConnectionView,
-  QrStartResponse,
-  UserSettingsView
-} from '../lib/types';
+  AppleMusicAuthSheet,
+  QishuiAuthSheet,
+  useIsMobileViewport
+} from '../components/AuthSheets';
+import {
+  ChevronRightIcon,
+  GlobeIcon,
+  QrIcon,
+  SparkIcon
+} from '../components/Icons';
+import {
+  LlmConfigSheet,
+  resolvePresetLabel
+} from '../components/LlmConfigSheet';
+import { ApiError, type MusicPilotApi } from '../lib/api';
+import { formatAccountStatusLabel, sanitizeErrorMessage } from '../lib/copy';
+import type { PublicConnectionView, UserSettingsView } from '../lib/types';
 
 interface ConnectionsViewProps {
   api: MusicPilotApi;
@@ -21,6 +27,9 @@ interface ConnectionsViewProps {
   onToast: (message: string, tone?: 'info' | 'error') => void;
 }
 
+type SyncScope = 'now' | 'since_date' | 'all';
+type ActiveSheet = '' | 'llm' | 'am' | 'qs';
+
 export function ConnectionsView({
   api,
   connections,
@@ -29,96 +38,92 @@ export function ConnectionsView({
   onToggleSetting,
   onToast
 }: ConnectionsViewProps) {
-  const [importRange, setImportRange] = useState<ImportRange>('1y');
-  const [importing, setImporting] = useState(false);
+  const isMobile = useIsMobileViewport(640);
+
+  const [syncScope, setSyncScope] = useState<SyncScope>('now');
+  const [sinceDate, setSinceDate] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-01-01`;
+  });
+  const [importing, setImporting] = useState<boolean>(false);
   const [importHint, setImportHint] = useState<string | null>(null);
 
-  const [qrOpen, setQrOpen] = useState(false);
-  const [qrSession, setQrSession] = useState<QrStartResponse | null>(null);
-  const [qrMessage, setQrMessage] = useState<string>('点击启动扫码会话');
-  const [qrBusy, setQrBusy] = useState(false);
-  const qrTimerRef = useRef<number | null>(null);
-
-  const [amManualOpen, setAmManualOpen] = useState(false);
-  const [amGuideOpen, setAmGuideOpen] = useState(false);
-  const [developerToken, setDeveloperToken] = useState('');
-  const [mediaUserToken, setMediaUserToken] = useState('');
-  const [storefront, setStorefront] = useState('cn');
-  const [amBusy, setAmBusy] = useState(false);
+  const [advOpen, setAdvOpen] = useState<boolean>(false);
+  const [activeSheet, setActiveSheet] = useState<ActiveSheet>('');
+  const [verifyingPlatform, setVerifyingPlatform] = useState<'qishui' | 'apple_music' | null>(null);
 
   const qishui = connections.find((item) => item.platform === 'qishui');
   const appleMusic = connections.find((item) => item.platform === 'apple_music');
 
-  useEffect(() => {
-    return () => {
-      if (qrTimerRef.current !== null) {
-        window.clearTimeout(qrTimerRef.current);
-      }
-    };
-  }, []);
+  const llmConfig = settings.llmConfig;
+  const llmConfigured = settings.aiConfigured || (llmConfig !== undefined && llmConfig.source !== 'none');
+  const llmSummaryText =
+    llmConfigured && llmConfig?.modelId
+      ? `${resolvePresetLabel(llmConfig.provider, settings.presets)} · ${llmConfig.modelId}`
+      : llmConfigured
+        ? '已检测到可用模型配置'
+        : '尚未配置 · 选一个常用服务商或本机 Ollama 即可开启';
 
-  const stopQrPolling = () => {
-    if (qrTimerRef.current !== null) {
-      window.clearTimeout(qrTimerRef.current);
-      qrTimerRef.current = null;
-    }
-  };
-
-  const pollQr = (sessionId: string) => {
-    stopQrPolling();
-    qrTimerRef.current = window.setTimeout(async () => {
-      try {
-        const res = await api.pollQishuiQr(sessionId);
-        setQrMessage(res.message);
-        if (res.status === 'confirmed') {
-          setQrOpen(false);
-          setQrSession(null);
-          onToast('汽水音乐续期成功');
-          await onRefreshConnections();
-          return;
-        }
-        if (res.status === 'cancelled' || res.status === 'expired' || res.status === 'failed') {
-          setQrSession(null);
-          return;
-        }
-        pollQr(sessionId);
-      } catch {
-        setQrMessage('扫码状态暂未确认，请稍后重试');
-      }
-    }, 2000);
-  };
-
-  const handleStartQr = async () => {
-    if (qrOpen) {
-      stopQrPolling();
-      setQrOpen(false);
-      return;
-    }
-    setQrOpen(true);
-    setQrBusy(true);
-    setQrMessage('正在获取汽水音乐登录二维码...');
+  const handleVerifyQishui = async () => {
+    if (verifyingPlatform) return;
+    setVerifyingPlatform('qishui');
     try {
-      const session = await api.startQishuiQr();
-      setQrSession(session);
-      setQrMessage('请打开汽水音乐 App 扫码确认');
-      pollQr(session.sessionId);
+      const res = await api.verifyQishui();
+      if (res.valid) {
+        const latency = typeof res.latencyMs === 'number' ? ` (${res.latencyMs}ms)` : '';
+        onToast(`汽水音乐连通正常 · 账号状态有效${latency}`);
+      } else {
+        onToast(sanitizeErrorMessage(res.reason, '汽水音乐需要重新扫码续期'), 'error');
+      }
+      await onRefreshConnections();
     } catch (err) {
-      setQrMessage(
+      onToast(
         err instanceof ApiError
-          ? sanitizeErrorMessage(err.message, '未能获取二维码，请稍后重试')
-          : '未能获取二维码，请稍后重试'
+          ? sanitizeErrorMessage(err.message, '连通测试未完成')
+          : '连通测试未完成',
+        'error'
       );
     } finally {
-      setQrBusy(false);
+      setVerifyingPlatform(null);
     }
   };
 
-  const handleImportHistory = async () => {
+  const handleVerifyAppleMusic = async () => {
+    if (verifyingPlatform) return;
+    setVerifyingPlatform('apple_music');
+    try {
+      const res = await api.verifyAppleMusic();
+      if (res.valid) {
+        const latency = typeof res.latencyMs === 'number' ? ` (${res.latencyMs}ms)` : '';
+        onToast(`Apple Music 连通正常${latency}`);
+      } else {
+        onToast(sanitizeErrorMessage(res.reason, 'Apple Music 需要重新登录续期'), 'error');
+      }
+      await onRefreshConnections();
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '连通测试未完成')
+          : '连通测试未完成',
+        'error'
+      );
+    } finally {
+      setVerifyingPlatform(null);
+    }
+  };
+
+  const handleImportHistory = async (mode: 'since_date' | 'all') => {
     if (importing) return;
+    if (mode === 'since_date' && !/^\d{4}-\d{2}-\d{2}$/.test(sinceDate)) {
+      onToast('请先选择有效的起始日期', 'error');
+      return;
+    }
+
     setImporting(true);
     setImportHint(null);
     const MAX_IMPORT_PAGES = 20;
-    const rangeLabel = formatImportRangeLabel(importRange);
+    const rangeParam = mode === 'since_date' ? 'since' : 'all';
+    const scopeLabel = mode === 'since_date' ? `${sinceDate} 起` : '全部历史';
     let page = 1;
     let cursor: string | null = null;
     let totalImported = 0;
@@ -131,7 +136,8 @@ export function ConnectionsView({
     try {
       for (let i = 0; i < MAX_IMPORT_PAGES; i += 1) {
         const res = await api.importQishuiHistory({
-          range: importRange,
+          range: rangeParam,
+          since: mode === 'since_date' ? sinceDate : undefined,
           page,
           pageSize: 50,
           cursor
@@ -166,7 +172,7 @@ export function ConnectionsView({
       }
 
       if (totalFailed > 0) {
-        const msg = `「${rangeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史）' : ''}`;
+        const msg = `「${scopeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史）' : ''}`;
         setImportHint(msg);
         onToast(msg, 'error');
       } else if (hasMoreRemaining) {
@@ -174,13 +180,13 @@ export function ConnectionsView({
         setImportHint(msg);
         onToast(msg);
       } else if (usedFallback) {
-        const msg = `平台未提供点赞时间戳，已按最近收藏顺序导入 ${totalImported} 首`;
+        const msg = `平台未提供精确点赞日期，已按最近收藏顺序导入 ${totalImported} 首`;
         setImportHint(msg);
-        onToast(`已完成「${rangeLabel}」历史导入（${totalImported} 首）`);
+        onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       } else {
-        const msg = `已按「${rangeLabel}」导入 ${totalImported} 首`;
+        const msg = `已按「${scopeLabel}」导入 ${totalImported} 首`;
         setImportHint(msg);
-        onToast(`已完成「${rangeLabel}」历史导入（${totalImported} 首）`);
+        onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       }
     } catch (err) {
       const msg =
@@ -195,53 +201,11 @@ export function ConnectionsView({
     }
   };
 
-  const handleVerifyAppleMusic = async () => {
-    if (amBusy) return;
-    setAmBusy(true);
-    try {
-      const res = await api.verifyAppleMusic();
-      if (res.valid) {
-        onToast('Apple Music 连通正常');
-      } else {
-        onToast(sanitizeErrorMessage(res.reason, 'Apple Music 需要重新登录续期'), 'error');
-      }
-      await onRefreshConnections();
-    } catch (err) {
-      onToast(
-        err instanceof ApiError
-          ? sanitizeErrorMessage(err.message, '连通测试未完成')
-          : '连通测试未完成',
-        'error'
-      );
-    } finally {
-      setAmBusy(false);
-    }
-  };
-
-  const handleSaveManualAppleMusic = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (amBusy || !developerToken.trim() || !mediaUserToken.trim()) return;
-    setAmBusy(true);
-    try {
-      await api.connectAppleMusic({
-        developerToken: developerToken.trim(),
-        mediaUserToken: mediaUserToken.trim(),
-        storefront: storefront.trim().toLowerCase() || 'cn'
-      });
-      setDeveloperToken('');
-      setMediaUserToken('');
-      setAmManualOpen(false);
-      onToast('Apple Music 凭证已加密保存');
-      await onRefreshConnections();
-    } catch (err) {
-      onToast(
-        err instanceof ApiError
-          ? sanitizeErrorMessage(err.message, '凭证验证未通过，请检查后重试')
-          : '凭证验证未通过，请检查后重试',
-        'error'
-      );
-    } finally {
-      setAmBusy(false);
+  const handleToggleAiFallback = async () => {
+    const turningOn = !settings.aiFallbackEnabled;
+    await onToggleSetting('aiFallbackEnabled');
+    if (turningOn && !llmConfigured) {
+      setActiveSheet('llm');
     }
   };
 
@@ -255,281 +219,405 @@ export function ConnectionsView({
   return (
     <section>
       <div className="page-head">
-        <h1 className="page-title">平台连接与同步偏好</h1>
-        <div className="page-subtitle">管理你的音乐来源、目标库与自动同步策略</div>
+        <h1 className="page-title">平台连接与设置</h1>
+        <div className="sub-txt" style={{ marginTop: 2 }}>
+          管理已连接的音乐账号、历史同步起点与 AI 翻唱识别
+        </div>
       </div>
 
-      <div className="card-grid">
-        {/* 汽水音乐（来源） */}
+      {/* 1. 对称平等的平台连接卡片 */}
+      <div className="grid-2" style={{ marginBottom: 12 }}>
         <article className="glass card">
           <div
             style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: 8,
               marginBottom: 4
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-              <strong style={{ fontSize: 14.5 }}>汽水音乐</strong>
-              <span className="role-tag source">来源</span>
-            </div>
+            <strong style={{ fontSize: 14.5 }}>汽水音乐</strong>
             <span className={`q-pill ${pillClass(qishui?.status)}`}>
               <span className="dot" />
               {formatAccountStatusLabel(qishui?.status)}
             </span>
           </div>
 
-          <div style={{ fontSize: 12, color: 'var(--mp-fg-muted)', marginBottom: 12 }}>
-            每 2 分钟巡检新红心 · {qishui?.status === 'connected' ? '登录状态正常' : '扫码后开启静默巡检'}
+          <div className="sub-txt" style={{ marginBottom: 12 }}>
+            {qishui?.status === 'connected'
+              ? '每 2 分钟自动巡检 · 登录状态正常'
+              : '连接后自动每 2 分钟巡检新红心'}
           </div>
 
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 7,
-              alignItems: 'center',
-              marginBottom: 8
-            }}
-          >
-            <select
-              className="select-pill"
-              aria-label="历史导入时间范围"
-              value={importRange}
-              onChange={(event) => setImportRange(event.target.value as ImportRange)}
-            >
-              <option value="3m">最近 3 个月</option>
-              <option value="1y">最近 1 年</option>
-              <option value="all">全部历史</option>
-            </select>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <button
               type="button"
-              className="btn-pri btn-pri-main"
-              disabled={importing}
-              onClick={() => void handleImportHistory()}
+              className={qishui?.status === 'connected' ? 'btn-sec' : 'btn-pri'}
+              onClick={() => setActiveSheet('qs')}
             >
-              {importing ? '导入中...' : '导入历史我喜欢'}
+              <QrIcon />
+              <span>
+                {qishui?.status === 'connected'
+                  ? isMobile
+                    ? '相册存码续期'
+                    : '扫码续期'
+                  : isMobile
+                    ? '相册存码连接'
+                    : '扫码连接'}
+              </span>
             </button>
             <button
               type="button"
               className="btn-sec"
-              disabled={qrBusy}
-              onClick={() => void handleStartQr()}
+              disabled={verifyingPlatform !== null || !qishui}
+              onClick={() => void handleVerifyQishui()}
             >
-              {qrOpen ? '收起二维码' : '扫码续期'}
+              {verifyingPlatform === 'qishui' ? '测试中...' : '测试连通'}
             </button>
           </div>
-
-          <div style={{ fontSize: 11, color: 'var(--mp-fg-subtle)' }}>
-            {importHint ?? '若平台未提供点赞时间，将按最近收藏顺序分批导入'}
-          </div>
-
-          {qrOpen ? (
-            <div
-              style={{
-                marginTop: 10,
-                padding: 12,
-                borderRadius: 12,
-                border: '1px dashed rgba(28,25,23,0.2)',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: 8
-              }}
-            >
-              {qrSession?.qrImageDataUrl ? (
-                <img
-                  src={qrSession.qrImageDataUrl}
-                  alt="汽水音乐登录二维码"
-                  style={{ width: 148, height: 148, borderRadius: 10 }}
-                />
-              ) : null}
-              <div style={{ fontSize: 12, color: 'var(--mp-fg-secondary)', textAlign: 'center' }}>
-                {qrMessage}
-              </div>
-            </div>
-          ) : null}
         </article>
 
-        {/* Apple Music（目标） */}
         <article className="glass card">
           <div
             style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: 8,
               marginBottom: 4
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-              <strong style={{ fontSize: 14.5 }}>Apple Music</strong>
-              <span className="role-tag target">目标</span>
-            </div>
+            <strong style={{ fontSize: 14.5 }}>Apple Music</strong>
             <span className={`q-pill ${pillClass(appleMusic?.status)}`}>
               <span className="dot" />
               {formatAccountStatusLabel(appleMusic?.status)}
             </span>
           </div>
 
-          <div style={{ fontSize: 12, color: 'var(--mp-fg-muted)', marginBottom: 12 }}>
+          <div className="sub-txt" style={{ marginBottom: 12 }}>
             {appleMusic?.status === 'connected'
-              ? '连通正常 · 未来支持反向同步'
+              ? '曲库连接良好 · 支持自动写入'
               : '连接后即可将红心歌曲静默写入曲库'}
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, alignItems: 'center' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <button
               type="button"
-              className="btn-pri btn-pri-main"
-              onClick={() => setAmGuideOpen((prev) => !prev)}
+              className={appleMusic?.status === 'connected' ? 'btn-sec' : 'btn-pri'}
+              onClick={() => setActiveSheet('am')}
             >
-              一键网页登录续期
+              <GlobeIcon />
+              <span>
+                {isMobile
+                  ? '查看登录方式'
+                  : appleMusic?.status === 'connected'
+                    ? '重新登录'
+                    : '一键打开网页登录'}
+              </span>
             </button>
             <button
               type="button"
               className="btn-sec"
-              disabled={amBusy || !appleMusic}
+              disabled={verifyingPlatform !== null || !appleMusic}
               onClick={() => void handleVerifyAppleMusic()}
             >
-              测试连通
+              {verifyingPlatform === 'apple_music' ? '测试中...' : '测试连通'}
             </button>
           </div>
-
-          {amGuideOpen ? (
-            <div className="src-card" style={{ marginTop: 10 }}>
-              <div className="inline-note">
-                1. 在浏览器打开{' '}
-                <a
-                  href="https://music.apple.com"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: 'var(--mp-accent)' }}
-                >
-                  music.apple.com
-                </a>{' '}
-                并完成登录。
-                <br />
-                2. 复制会话凭证后，展开下方「高级：手动粘贴凭证」加密保存。
-              </div>
-            </div>
-          ) : null}
-
-          <button
-            type="button"
-            className="btn-link"
-            style={{ marginTop: 8 }}
-            onClick={() => setAmManualOpen((prev) => !prev)}
-          >
-            高级：手动粘贴凭证 {amManualOpen ? '▴' : '▾'}
-          </button>
-
-          {amManualOpen ? (
-            <form
-              onSubmit={(event) => void handleSaveManualAppleMusic(event)}
-              style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 7 }}
-            >
-              <input
-                type="password"
-                className="input-pill"
-                placeholder="Developer Token"
-                value={developerToken}
-                onChange={(event) => setDeveloperToken(event.target.value)}
-              />
-              <input
-                type="password"
-                className="input-pill"
-                placeholder="Media User Token"
-                value={mediaUserToken}
-                onChange={(event) => setMediaUserToken(event.target.value)}
-              />
-              <div style={{ display: 'flex', gap: 7 }}>
-                <input
-                  type="text"
-                  className="input-pill"
-                  style={{ width: 92 }}
-                  placeholder="cn"
-                  aria-label="区域码"
-                  value={storefront}
-                  onChange={(event) => setStorefront(event.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn-pri btn-sm"
-                  disabled={amBusy || !developerToken.trim() || !mediaUserToken.trim()}
-                >
-                  保存
-                </button>
-              </div>
-            </form>
-          ) : null}
         </article>
       </div>
 
-      {/* 同步偏好设置 */}
+      {/* 2. 历史红心同步起点 */}
       <article className="glass card" style={{ marginBottom: 12 }}>
-        <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 10 }}>同步偏好设置</div>
-
         <div
           style={{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            gap: 12,
-            padding: '7px 0',
-            borderBottom: '1px solid rgba(28,25,23,0.07)'
+            flexWrap: 'wrap',
+            gap: 8,
+            marginBottom: 10
           }}
         >
           <div>
-            <div style={{ fontWeight: 600, fontSize: 12.5 }}>自动静默同步</div>
-            <div style={{ fontSize: 11.5, color: 'var(--mp-fg-muted)' }}>
-              发现新红心后自动写入目标库，关闭后仅保留手动「立即同步」
-            </div>
+            <div style={{ fontWeight: 600, fontSize: 13.5 }}>历史红心同步起点</div>
+            <div className="sub-txt">决定是否补同步你以前点过的「我喜欢」</div>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.autoSyncEnabled}
-            aria-label="自动静默同步"
-            className={`ios-switch ${settings.autoSyncEnabled ? 'on' : ''}`}
-            onClick={() => void onToggleSetting('autoSyncEnabled')}
-          />
+          <div className="seg-row" role="radiogroup" aria-label="同步起点">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={syncScope === 'now'}
+              className={`seg-opt ${syncScope === 'now' ? 'active' : ''}`}
+              onClick={() => {
+                setSyncScope('now');
+                setImportHint(null);
+              }}
+            >
+              仅从现在开始
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={syncScope === 'since_date'}
+              className={`seg-opt ${syncScope === 'since_date' ? 'active' : ''}`}
+              onClick={() => {
+                setSyncScope('since_date');
+                setImportHint(null);
+              }}
+            >
+              从指定日期起
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={syncScope === 'all'}
+              className={`seg-opt ${syncScope === 'all' ? 'active' : ''}`}
+              onClick={() => {
+                setSyncScope('all');
+                setImportHint(null);
+              }}
+            >
+              全部历史
+            </button>
+          </div>
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 12,
-            padding: '9px 0 2px'
-          }}
-        >
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 12.5 }}>AI 兜底识别</div>
-            <div style={{ fontSize: 11.5, color: 'var(--mp-fg-muted)' }}>
-              遇到抖音翻唱、改名或现场剪辑时调用 AI 找正版；关闭则仅走复用记忆与精确直配
+        {syncScope === 'now' ? (
+          <div className="sub-txt">只自动同步今后新点的红心，不导入过往历史收藏。</div>
+        ) : syncScope === 'since_date' ? (
+          <>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                paddingTop: 4
+              }}
+            >
+              <label htmlFor="since-date" className="sub-txt" style={{ fontWeight: 500 }}>
+                起始日期：
+              </label>
+              <input
+                id="since-date"
+                className="date-inp mono"
+                type="date"
+                aria-label="起始日期"
+                value={sinceDate}
+                onChange={(event) => setSinceDate(event.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-sec"
+                disabled={importing}
+                onClick={() => void handleImportHistory('since_date')}
+              >
+                {importing ? '导入中...' : '立即补同步'}
+              </button>
             </div>
-            {!settings.aiConfigured ? (
-              <div style={{ fontSize: 11, color: 'var(--mp-status-warn-fg)', marginTop: 3 }}>
-                当前服务端尚未配置模型密钥，开启后会在配置模型时自动生效
-              </div>
-            ) : null}
+            <div className="sub-txt" style={{ marginTop: 6 }}>
+              {importHint ?? '若来源平台未提供精确点赞日期，将按最近收藏顺序分批导入。'}
+            </div>
+          </>
+        ) : (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              paddingTop: 4
+            }}
+          >
+            <span className="sub-txt">
+              {importHint ?? '分批导入过往全部「我喜欢」，已在库中的歌曲会自动跳过。'}
+            </span>
+            <button
+              type="button"
+              className="btn-sec"
+              disabled={importing}
+              onClick={() => void handleImportHistory('all')}
+            >
+              {importing ? '导入中...' : '开始导入全部历史'}
+            </button>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={settings.aiFallbackEnabled}
-            aria-label="AI 兜底识别"
-            className={`ios-switch ${settings.aiFallbackEnabled ? 'on' : ''}`}
-            onClick={() => void onToggleSetting('aiFallbackEnabled')}
-          />
-        </div>
+        )}
       </article>
 
-      <div style={{ fontSize: 11.5, color: 'var(--mp-fg-muted)', padding: '0 4px' }}>
-        即将支持：Spotify（目标/未来双向）· 网易云音乐（来源）· QQ 音乐（来源）
+      {/* 3. AI 疑难翻唱识别（开关与模型服务摘要强联动） */}
+      <article className="glass card" style={{ marginBottom: 12 }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12
+          }}
+        >
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13.5 }}>AI 疑难翻唱识别</div>
+            <div className="sub-txt">
+              遇到抖音翻唱、改名或现场剪辑时请 AI 帮找正版；关闭则仅走基础精确匹配
+            </div>
+          </div>
+          <button
+            type="button"
+            className="switch-hit"
+            role="switch"
+            aria-checked={settings.aiFallbackEnabled}
+            aria-label="AI 疑难翻唱识别"
+            onClick={() => void handleToggleAiFallback()}
+          >
+            <span className="ios-track" />
+          </button>
+        </div>
+
+        {settings.aiFallbackEnabled ? (
+          <div
+            className="inline-panel"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 10
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+              <span
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 11,
+                  background: llmConfigured ? 'rgba(232,74,39,0.12)' : 'rgba(28,25,23,0.07)',
+                  color: llmConfigured ? '#E84A27' : '#57534E',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0
+                }}
+              >
+                <SparkIcon />
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 12.5,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span>AI 模型服务</span>
+                  {llmConfigured ? (
+                    <span
+                      className="q-pill"
+                      style={{ background: 'rgba(16,185,129,0.12)', color: '#047857' }}
+                    >
+                      <span className="dot" style={{ background: '#10B981' }} />
+                      就绪
+                    </span>
+                  ) : (
+                    <span
+                      className="q-pill"
+                      style={{ background: 'rgba(245,158,11,0.15)', color: '#92400E' }}
+                    >
+                      待配置
+                    </span>
+                  )}
+                </div>
+                <div className="sub-txt" style={{ marginTop: 1 }}>
+                  {llmSummaryText}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className={llmConfigured ? 'btn-sec' : 'btn-pri'}
+              onClick={() => setActiveSheet('llm')}
+            >
+              <span>{llmConfigured ? '更换或测试模型' : '去配置 AI 模型'}</span>
+              <ChevronRightIcon />
+            </button>
+          </div>
+        ) : null}
+      </article>
+
+      {/* 4. 底部低调折叠项：高级同步设置 */}
+      <div style={{ padding: '2px 4px' }}>
+        <button
+          type="button"
+          className="btn-ghost"
+          style={{ paddingLeft: 2 }}
+          onClick={() => setAdvOpen((prev) => !prev)}
+        >
+          高级同步设置 {advOpen ? '▴' : '▾'}
+        </button>
+
+        {advOpen ? (
+          <div className="glass card" style={{ marginTop: 6, padding: '12px 16px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 12.5 }}>后台自动静默同步</div>
+                <div className="sub-txt">
+                  默认开启：每 2 分钟自动发现新红心并静默同步，一般无需关闭
+                </div>
+              </div>
+              <button
+                type="button"
+                className="switch-hit"
+                role="switch"
+                aria-checked={settings.autoSyncEnabled}
+                aria-label="后台自动静默同步"
+                onClick={() => void onToggleSetting('autoSyncEnabled')}
+              >
+                <span className="ios-track" />
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
+
+      {/* 浮层 Sheets */}
+      <LlmConfigSheet
+        open={activeSheet === 'llm'}
+        api={api}
+        config={llmConfig}
+        presets={settings.presets}
+        onClose={() => setActiveSheet('')}
+        onSaved={onRefreshConnections}
+        onToast={onToast}
+      />
+
+      <AppleMusicAuthSheet
+        open={activeSheet === 'am'}
+        api={api}
+        isMobile={isMobile}
+        onClose={() => setActiveSheet('')}
+        onConnected={onRefreshConnections}
+        onToast={onToast}
+      />
+
+      <QishuiAuthSheet
+        open={activeSheet === 'qs'}
+        api={api}
+        isMobile={isMobile}
+        onClose={() => setActiveSheet('')}
+        onConnected={onRefreshConnections}
+        onToast={onToast}
+      />
     </section>
   );
 }

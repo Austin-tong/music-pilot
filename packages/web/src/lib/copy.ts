@@ -92,8 +92,31 @@ export function formatImportRangeLabel(range: ImportRange): string {
       return '最近 3 个月';
     case '1y':
       return '最近 1 年';
+    case 'since':
+      return '指定日期起';
     case 'all':
       return '全部历史';
+  }
+}
+
+export function formatStorefrontLabel(storefront: string | null | undefined): string {
+  const code = (storefront ?? '').trim().toLowerCase();
+  switch (code) {
+    case 'cn':
+      return '中国区';
+    case 'us':
+      return '美区';
+    case 'hk':
+      return '港区';
+    case 'tw':
+      return '台区';
+    case 'jp':
+      return '日区';
+    case 'gb':
+    case 'uk':
+      return '英区';
+    default:
+      return code ? code.toUpperCase() : '已连接';
   }
 }
 

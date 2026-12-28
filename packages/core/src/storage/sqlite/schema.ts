@@ -149,5 +149,9 @@ export const userSettings = sqliteTable('user_settings', {
   userId: text('user_id').primaryKey(),
   autoSyncEnabled: integer('auto_sync_enabled').notNull().default(1),
   aiFallbackEnabled: integer('ai_fallback_enabled').notNull().default(1),
+  llmProvider: text('llm_provider'),
+  llmBaseUrl: text('llm_base_url'),
+  llmModelId: text('llm_model_id'),
+  llmEncryptedApiKey: text('llm_encrypted_api_key'),
   updatedAt: integer('updated_at').notNull()
 });

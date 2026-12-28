@@ -558,7 +558,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     expect(container.querySelector('[role="dialog"]')).toBeNull();
 
-    // 4) 历史导入跟随 hasMore + nextCursor 自动翻页直至完成
+    // 4) 历史导入切换至「全部历史」并跟随 hasMore + nextCursor 自动翻页直至完成
     const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
       b.textContent?.includes('平台连接')
     ) as HTMLButtonElement;
@@ -566,8 +566,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       connTab.click();
     });
     await flushPromises();
+    const allRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.includes('全部历史')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allRadio.click();
+    });
+    await flushPromises();
     const importBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('导入历史我喜欢')
+      b.textContent?.includes('开始导入全部历史')
     ) as HTMLButtonElement;
     await act(async () => {
       importBtn.click();
@@ -576,5 +583,414 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(importCalls).toHaveLength(2);
     expect(importCalls[1]?.cursor).toBe('cur-page-2');
     expect(container.textContent).toContain('3 首');
+  });
+
+  it('L1 扩展定稿：对称平台卡双端 verify、无占位卡、指定日期同步、AI 开关强联动、密钥保密防串台与 Apple 无浏览器降级', async () => {
+    const verifyCalls: string[] = [];
+    const importPayloads: Array<Record<string, unknown>> = [];
+    const savedLlmPayloads: Array<Record<string, unknown>> = [];
+    let currentSettings = {
+      autoSyncEnabled: true,
+      aiFallbackEnabled: false,
+      aiConfigured: false,
+      llmConfig: {
+        provider: null as string | null,
+        baseUrl: null as string | null,
+        modelId: null as string | null,
+        hasApiKey: false,
+        apiKeyHint: null as string | null,
+        source: 'none' as 'ui' | 'database' | 'env' | 'none'
+      }
+    };
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'c-qs',
+                  platform: 'qishui',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: Date.now(),
+                  hasCredentials: true,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now()
+                },
+                {
+                  id: 'c-am',
+                  platform: 'apple_music',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: Date.now(),
+                  hasCredentials: true,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now()
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/verify') {
+        verifyCalls.push('qishui');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ valid: true, accountLabel: 'qs-user', latencyMs: 112, connection: null }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/apple-music/verify') {
+        verifyCalls.push('apple_music');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ valid: true, accountLabel: 'cn', latencyMs: 138, connection: null }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/import-history') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        importPayloads.push(body);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              page: 1,
+              pageSize: 50,
+              importedCount: 2,
+              filterMode: 'timestamp',
+              nextCursor: null,
+              hasMore: false,
+              total: 2,
+              batch: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings' && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(new Response(JSON.stringify(currentSettings), { status: 200 }));
+      }
+      if (url === '/v1/settings' && init?.method === 'PATCH') {
+        const patch = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (typeof patch['aiFallbackEnabled'] === 'boolean') {
+          currentSettings = { ...currentSettings, aiFallbackEnabled: patch['aiFallbackEnabled'] };
+        }
+        if (typeof patch['autoSyncEnabled'] === 'boolean') {
+          currentSettings = { ...currentSettings, autoSyncEnabled: patch['autoSyncEnabled'] };
+        }
+        return Promise.resolve(new Response(JSON.stringify(currentSettings), { status: 200 }));
+      }
+      if (url === '/v1/settings/llm/test') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ok: true, latencyMs: 94, message: '本机 Ollama 响应正常' }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings/llm') {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        savedLlmPayloads.push(payload);
+        const clear = payload['clearApiKey'] === true;
+        currentSettings = {
+          ...currentSettings,
+          aiConfigured: true,
+          llmConfig: {
+            provider: String(payload['provider'] ?? 'deepseek'),
+            baseUrl: payload['baseUrl'] ? String(payload['baseUrl']) : null,
+            modelId: String(payload['modelId'] ?? 'deepseek-chat'),
+            hasApiKey: !clear && payload['provider'] !== 'ollama',
+            apiKeyHint: !clear && payload['provider'] !== 'ollama' ? 'sk-...1234' : null,
+            source: 'ui'
+          }
+        };
+        return Promise.resolve(new Response(JSON.stringify(currentSettings), { status: 200 }));
+      }
+      if (url === '/v1/connections/apple-music/web-login/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'BROWSER_UNAVAILABLE',
+                message: '当前环境未检测到可用的图形浏览器'
+              }
+            }),
+            { status: 503 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 切到平台连接页
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    // 1) 无占位平台卡（彻底移除 Spotify / 网易云 / QQ 即将支持）
+    expect(container.textContent).not.toContain('即将支持');
+    expect(container.textContent).not.toContain('Spotify');
+
+    // 2) 对称平台卡：汽水音乐 + Apple Music 均提供「测试连通」并各自调用 verify
+    const verifyBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.trim() === '测试连通'
+    ) as HTMLButtonElement[];
+    expect(verifyBtns).toHaveLength(2);
+    await act(async () => {
+      verifyBtns[0]?.click();
+    });
+    await flushPromises();
+    await act(async () => {
+      verifyBtns[1]?.click();
+    });
+    await flushPromises();
+    expect(verifyCalls).toEqual(['qishui', 'apple_music']);
+
+    // 3) 历史红心同步起点：「从指定日期起」传递 range: 'since' 与 since: YYYY-MM-DD
+    const sinceRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.includes('从指定日期起')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sinceRadio.click();
+    });
+    await flushPromises();
+    const dateInput = container.querySelector('input[type="date"]') as HTMLInputElement;
+    expect(dateInput).not.toBeNull();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      nativeSetter?.call(dateInput, '2026-06-01');
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const backfillBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('立即补同步')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      backfillBtn.click();
+    });
+    await flushPromises();
+    expect(importPayloads[0]).toMatchObject({ range: 'since', since: '2026-06-01' });
+
+    // 4) AI 开关关闭态：隐藏 AI 模型服务摘要行；未配置首次打开自动弹出 Sheet
+    expect(container.textContent).not.toContain('AI 模型服务');
+    const aiSwitch = container.querySelector('button[role="switch"][aria-label="AI 疑难翻唱识别"]') as HTMLButtonElement;
+    await act(async () => {
+      aiSwitch.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('配置 AI 智能匹配模型');
+
+    // 选择 DeepSeek -> 校验必填密钥失败保留输入 -> 填入密钥并保存
+    const modelInput = container.querySelector('input[aria-label="模型名称 (Model ID)"]') as HTMLInputElement;
+    await act(async () => {
+      nativeSetter?.call(modelInput, 'deepseek-chat');
+      modelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveBtn = Array.from(container.querySelectorAll('[role="dialog"] button[type="submit"]'))[0] as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('访问密钥');
+    expect(modelInput.value).toBe('deepseek-chat');
+
+    const keyInput = container.querySelector('input[aria-label="API Key"]') as HTMLInputElement;
+    await act(async () => {
+      nativeSetter?.call(keyInput, 'sk-deepseek-1234');
+      keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushPromises();
+    expect(savedLlmPayloads[0]).toMatchObject({
+      provider: 'deepseek',
+      modelId: 'deepseek-chat',
+      apiKey: 'sk-deepseek-1234'
+    });
+    expect(container.textContent).toContain('DeepSeek · deepseek-chat');
+
+    // 再次打开 AI Sheet：显示绿色已加密锁；切换到 OpenAI 时绝不复用锁态（防串台）
+    const editModelBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('更换或测试模型')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      editModelBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('已加密保存（安全隐藏）');
+
+    const openaiRadio = Array.from(container.querySelectorAll('[role="dialog"] button[role="radio"]')).find((b) =>
+      b.textContent?.includes('OpenAI')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      openaiRadio.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain('已加密保存（安全隐藏）');
+    expect(container.querySelector('[role="dialog"] input[aria-label="API Key"]')).not.toBeNull();
+
+    // 切回 DeepSeek -> 点「清除」 -> 点「撤销清除」恢复锁态 -> 关闭
+    const deepseekRadio = Array.from(container.querySelectorAll('[role="dialog"] button[role="radio"]')).find((b) =>
+      b.textContent?.includes('DeepSeek')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      deepseekRadio.click();
+    });
+    await flushPromises();
+    const clearBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.trim() === '清除'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      clearBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('撤销清除');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+
+    // 5) Apple Music Sheet（已连接状态主按钮文案为「重新登录」）：BROWSER_UNAVAILABLE 自动展开手动配置
+    const amOpenBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重新登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      amOpenBtn.click();
+    });
+    await flushPromises();
+    const amStartBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      amStartBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('当前服务器无法弹出浏览器');
+    expect(container.querySelector('[role="dialog"] input[placeholder="Developer Token"]')).not.toBeNull();
+  });
+
+  it('手机端 390px：Apple Music 引导复制链接到电脑，汽水提供「保存二维码到相册」与 3 步指引', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('640px'),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }));
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qr-mob-1',
+              qrUrl: 'https://api.qishui.com/qr/1',
+              qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              expiresAt: Date.now() + 120_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      const api = new MusicPilotApi({ fetchImpl });
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await flushPromises();
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await flushPromises();
+
+      // Apple Music 手机端 Sheet 显示「复制本页链接到电脑」
+      const amBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('查看登录方式')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        amBtn.click();
+      });
+      await flushPromises();
+      expect(container.querySelector('[role="dialog"]')?.textContent).toContain('复制本页链接到电脑');
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      });
+      await flushPromises();
+
+      // 汽水手机端 Sheet（未连接状态文案为「相册存码连接」）显示「保存二维码到相册」与 3 步指引
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('相册存码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+      });
+      await flushPromises();
+      const qsDialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+      expect(qsDialog).toContain('保存二维码到相册');
+      expect(qsDialog).toContain('点右下角「相册」选刚存的图完成确认');
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

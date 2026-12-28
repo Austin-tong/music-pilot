@@ -49,6 +49,10 @@ import {
   type NeteaseQrLoginSession
 } from '../../adapters/netease/src/index.js';
 import {
+  AppleMusicWebLoginManager,
+  type AppleMusicWebCredentials
+} from '../../adapters/apple-music/src/index.js';
+import {
   DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
   SpotifyTargetAdapter,
   buildSpotifyAuthUrl,
@@ -63,6 +67,13 @@ import {
   type ServerAuthOptions
 } from './auth.js';
 import {
+  LLM_PRESETS,
+  createHotReloadLlmGateway,
+  redactSecretText,
+  shouldPreserveExistingApiKey,
+  type HotReloadLlmGatewayController
+} from './llm-config.js';
+import {
   appleMusicConnectRequestSchema,
   authLoginRequestSchema,
   ingestRequestSchema,
@@ -70,6 +81,7 @@ import {
   neteaseImportHistorySchema,
   neteaseQrStartRequestSchema,
   paginationQuerySchema,
+  patchLlmSettingsRequestSchema,
   patchSettingsRequestSchema,
   qishuiImportHistorySchema,
   qqConnectRequestSchema,
@@ -83,6 +95,7 @@ import {
   syncRunRequestSchema,
   targetSearchParamsSchema,
   targetSearchQuerySchema,
+  testLlmSettingsRequestSchema,
   trackIdParamsSchema,
   tracksQueryParamsSchema
 } from './schemas.js';
@@ -99,6 +112,8 @@ export interface ServerDependencies {
   neteaseQrClient?: NeteaseQrLoginClient;
   neteaseSourceAdapter?: NeteaseSourceAdapter;
   spotifyOauthFetch?: SpotifyFetch;
+  appleMusicWebLoginManager?: AppleMusicWebLoginManager;
+  llmGatewayController?: HotReloadLlmGatewayController;
   syncScheduler?: SyncScheduler;
   defaultUserId?: string;
   logger?: boolean;
@@ -333,6 +348,77 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const neteaseQrSessions = new Map<string, { userId: string; session: NeteaseQrLoginSession }>();
   const neteaseQrPollInFlight = new Map<string, Promise<unknown>>();
   const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
+  const llmGatewayController =
+    deps.llmGatewayController ??
+    createHotReloadLlmGateway({
+      vaultStore: deps.vaultStore,
+      defaultUserId
+    });
+  const appleMusicWebLoginManager =
+    deps.appleMusicWebLoginManager ??
+    new AppleMusicWebLoginManager({
+      checkAuth: async (credentials: AppleMusicWebCredentials) => {
+        const appleMusicAdapter = targetAdapters.get('apple_music');
+        if (!appleMusicAdapter) {
+          throw new DomainError(
+            'TARGET_ADAPTER_UNAVAILABLE',
+            '当前未注册 Apple Music 目标适配器'
+          );
+        }
+        const now = Date.now();
+        return appleMusicAdapter.checkAuth({
+          id: 'probe',
+          userId: defaultUserId,
+          platform: 'apple_music',
+          status: 'disconnected',
+          credentials: JSON.stringify(credentials),
+          cursor: null,
+          lastVerifiedAt: null,
+          createdAt: now,
+          updatedAt: now
+        });
+      },
+      getAccountSnapshot: (userId) => {
+        const existing = deps.vaultStore.getAccount(userId, 'apple_music');
+        if (!existing) {
+          return null;
+        }
+        return {
+          id: existing.id,
+          updatedAt: existing.updatedAt,
+          credentials: existing.credentials
+        };
+      },
+      onConfirmed: (userId, credentials, _checkResult, context) => {
+        if (!context.isStillActive()) {
+          return false;
+        }
+        const latest = deps.vaultStore.getAccount(userId, 'apple_music');
+        const initial = context.initialSnapshot;
+        const unchanged =
+          initial === null
+            ? latest === null
+            : latest !== null &&
+              latest.id === initial.id &&
+              latest.updatedAt === initial.updatedAt &&
+              latest.credentials === initial.credentials;
+        if (!unchanged) {
+          return false;
+        }
+        const now = Date.now();
+        deps.vaultStore.saveAccount({
+          id: latest?.id,
+          userId,
+          platform: 'apple_music',
+          status: 'connected',
+          plaintextCredentials: JSON.stringify(credentials),
+          cursor: latest?.cursor ?? null,
+          lastVerifiedAt: now,
+          now
+        });
+        return true;
+      }
+    });
   const auth = createAuthController(deps.auth);
   const staticRoot =
     deps.staticDir === undefined
@@ -341,6 +427,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         ? resolve(deps.staticDir)
         : null;
   const app = Fastify({ logger: deps.logger ?? false });
+
+  app.addHook('onClose', async () => {
+    await appleMusicWebLoginManager.closeAll();
+  });
 
   // 自托管鉴权拦截：在 onRequest 阶段（请求体解析前）执行，
   // 路径前缀归一化小写比较，确保空 JSON 请求体与 /V1/* 均优先返回 401 UNAUTHORIZED
@@ -380,7 +470,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       const status =
         error.code === 'ENTITLEMENT_DENIED'
           ? 403
-          : error.code === 'TARGET_ADAPTER_UNAVAILABLE'
+          : error.code === 'TARGET_ADAPTER_UNAVAILABLE' || error.code === 'BROWSER_UNAVAILABLE'
             ? 503
             : error.code === 'UPSTREAM_TIMEOUT'
               ? 504
@@ -399,6 +489,12 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
   app.setNotFoundHandler((request, reply) => {
     const pathname = getRequestPathname(request.url);
+    if (
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      pathname === '/favicon.ico'
+    ) {
+      return reply.code(204).send();
+    }
     if (
       staticRoot &&
       (request.method === 'GET' || request.method === 'HEAD') &&
@@ -601,15 +697,31 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send(events);
   });
 
-  // 同步偏好真实配置读取
+  const resolveAiConfigured = (userId: string, llmConfigSource: 'ui' | 'env' | 'none'): boolean => {
+    if (llmConfigSource === 'ui') {
+      return true;
+    }
+    if (deps.aiConfigured !== undefined) {
+      return deps.aiConfigured;
+    }
+    if (deps.llmGatewayController) {
+      return deps.llmGatewayController.hasConfiguredGateway(userId);
+    }
+    return deps.syncPipeline.hasLlmGateway();
+  };
+
+  // 同步偏好真实配置读取（含脱敏 LLM 模型配置）
   app.get('/v1/settings', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const settings = deps.vaultStore.getUserSettings(userId);
-    const aiConfigured = deps.aiConfigured ?? deps.syncPipeline.hasLlmGateway();
+    const llmConfig = llmGatewayController.getPublicConfig(userId);
+    const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
     return reply.send({
       autoSyncEnabled: settings.autoSyncEnabled,
       aiFallbackEnabled: settings.aiFallbackEnabled,
-      aiConfigured
+      aiConfigured,
+      llmConfig,
+      presets: LLM_PRESETS
     });
   });
 
@@ -622,11 +734,144 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       autoSyncEnabled: body.autoSyncEnabled,
       aiFallbackEnabled: body.aiFallbackEnabled
     });
-    const aiConfigured = deps.aiConfigured ?? deps.syncPipeline.hasLlmGateway();
+    const llmConfig = llmGatewayController.getPublicConfig(userId);
+    const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
     return reply.send({
       autoSyncEnabled: updated.autoSyncEnabled,
       aiFallbackEnabled: updated.aiFallbackEnabled,
-      aiConfigured
+      aiConfigured,
+      llmConfig,
+      presets: LLM_PRESETS
+    });
+  });
+
+  // 读取当前用户的 AI 模型安全视图（绝不返回明文密钥）
+  app.get('/v1/settings/llm', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const settings = deps.vaultStore.getUserSettings(userId);
+    const llmConfig = llmGatewayController.getPublicConfig(userId);
+    return reply.send({
+      ...llmConfig,
+      updatedAt: settings.updatedAt,
+      presets: LLM_PRESETS
+    });
+  });
+
+  // 保存并热生效 AI 模型配置（API Key 加密落库，响应绝不回显明文；切换 provider/baseUrl 或 ollama 时严格清理旧密钥）
+  app.patch('/v1/settings/llm', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(patchLlmSettingsRequestSchema.safeParse(request.body ?? {}));
+    const existing = deps.vaultStore.getDecryptedLlmSettings?.(userId);
+    const targetProvider = body.provider.trim().toLowerCase();
+    const normalizedBaseUrl =
+      body.baseUrl === undefined
+        ? undefined
+        : body.baseUrl === null || body.baseUrl.trim() === ''
+          ? null
+          : body.baseUrl.trim();
+    const effectiveTargetBaseUrl =
+      normalizedBaseUrl === undefined ? existing?.baseUrl ?? null : normalizedBaseUrl;
+    const shouldClearKey = body.clearApiKey === true;
+    const trimmedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+
+    const preserveExisting =
+      trimmedKey.length === 0 &&
+      shouldPreserveExistingApiKey({
+        existingProvider: existing?.provider,
+        existingBaseUrl: existing?.baseUrl,
+        targetProvider,
+        targetBaseUrl: effectiveTargetBaseUrl,
+        clearApiKey: shouldClearKey
+      });
+
+    const llmApiKeyInput =
+      trimmedKey.length > 0 && targetProvider !== 'ollama'
+        ? trimmedKey
+        : preserveExisting
+          ? undefined
+          : null;
+
+    const updated = deps.vaultStore.updateUserSettings({
+      userId,
+      llmProvider: targetProvider,
+      llmBaseUrl: normalizedBaseUrl,
+      llmModelId: body.modelId.trim(),
+      llmApiKey: llmApiKeyInput,
+      clearLlmApiKey: llmApiKeyInput === null
+    });
+
+    llmGatewayController.invalidate(userId);
+    const llmConfig = llmGatewayController.getPublicConfig(userId);
+    const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
+    return reply.send({
+      autoSyncEnabled: updated.autoSyncEnabled,
+      aiFallbackEnabled: updated.aiFallbackEnabled,
+      aiConfigured,
+      llmConfig,
+      presets: LLM_PRESETS
+    });
+  });
+
+  // AI 模型低 token 连通测活（绝不回显任何密钥；严禁跨 provider/baseUrl 复用旧密钥）
+  app.post('/v1/settings/llm/test', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(testLlmSettingsRequestSchema.safeParse(request.body ?? {}));
+    const current = llmGatewayController.resolveRuntimeConfig(userId).config;
+    const provider = body.provider?.trim().toLowerCase() || current?.provider || 'openai-compatible';
+    const modelId = body.modelId?.trim() || current?.modelId || '';
+    if (!modelId) {
+      return sendError(reply, 400, 'VALIDATION_ERROR', '请先填写模型名称 (Model ID)');
+    }
+    const baseUrl =
+      body.baseUrl === undefined
+        ? current?.baseUrl ?? null
+        : body.baseUrl === null || body.baseUrl.trim() === ''
+          ? null
+          : body.baseUrl.trim();
+    const trimmedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+
+    const canReuseSavedKey =
+      trimmedKey.length === 0 &&
+      shouldPreserveExistingApiKey({
+        existingProvider: current?.provider,
+        existingBaseUrl: current?.baseUrl,
+        targetProvider: provider,
+        targetBaseUrl: baseUrl
+      });
+
+    const apiKey =
+      provider === 'ollama'
+        ? null
+        : trimmedKey.length > 0
+          ? trimmedKey
+          : canReuseSavedKey
+            ? current?.apiKey ?? null
+            : null;
+
+    if (
+      provider !== 'ollama' &&
+      !apiKey &&
+      (provider === 'openai' || provider === 'anthropic' || provider === 'deepseek' || provider === 'gemini')
+    ) {
+      return sendError(
+        reply,
+        400,
+        'VALIDATION_ERROR',
+        '切换服务商或接口地址后请填入对应的访问密钥再测试'
+      );
+    }
+
+    const result = await llmGatewayController.testConfig({
+      provider,
+      baseUrl,
+      modelId,
+      apiKey
+    });
+
+    return reply.send({
+      ok: result.ok,
+      latencyMs: result.latencyMs,
+      message: redactSecretText(result.message, apiKey)
     });
   });
 
@@ -738,6 +983,12 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
       if (poll.status === 'cancelled' || poll.status === 'expired' || poll.status === 'failed') {
         qrSessions.delete(params.sessionId);
+        if (poll.status === 'failed') {
+          request.log.warn(
+            { platform: 'qishui', stage: 'qr_poll', reason: poll.message },
+            '汽水扫码登录失败'
+          );
+        }
         return {
           status: poll.status,
           message: poll.message
@@ -759,6 +1010,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       });
 
       let baselineEstablished = false;
+      let baselineWarning: string | null = null;
       try {
         const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
         if (decrypted) {
@@ -775,16 +1027,24 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           });
           baselineEstablished = true;
         }
-      } catch {
-        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      } catch (error) {
+        const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';
+        const safeMsg =
+          error instanceof DomainError ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
+        baselineWarning = safeMsg;
+        request.log.warn(
+          { platform: 'qishui', stage: 'establish_baseline', errorCode: safeCode, reason: safeMsg },
+          '汽水扫码确认后建立基线失败'
+        );
       }
 
       deps.syncScheduler?.resumeSource('qishui');
 
       return {
         status: 'confirmed',
-        message: poll.message,
+        message: baselineWarning ? `登录成功（${baselineWarning}）` : poll.message,
         baselineEstablished,
+        baselineWarning,
         account: toPublicConnection(account)
       };
     })();
@@ -796,6 +1056,89 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     } finally {
       qrPollInFlight.delete(params.sessionId);
     }
+  });
+
+  // 重测已保存的汽水音乐凭据健康状态（防迟到 401 覆盖并发重连的新凭据）
+  app.post('/v1/connections/qishui/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!account) {
+      throw new NotFoundError('汽水音乐账号未连接');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+    const startedAt = performance.now();
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await qishuiSourceAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+    const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+    const latest = deps.vaultStore.getAccount(userId, 'qishui');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          latencyMs,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        latencyMs,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        latencyMs,
+        reason: '汽水音乐授权已过期，请重新扫码连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      latencyMs,
+      connection: toPublicConnection(updated)
+    });
   });
 
   // 显式分批导入汽水历史「我喜欢」
@@ -825,6 +1168,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       );
     }
 
+    let parsedSinceDateMs: number | null = null;
+    if (body.since) {
+      const candidate = Date.parse(`${body.since}T00:00:00.000Z`);
+      if (!Number.isFinite(candidate)) {
+        throw new ValidationError('起始日期无效，请重新选择');
+      }
+      parsedSinceDateMs = candidate;
+    }
+
     const batch = await qishuiSourceAdapter.fetchHistoryBatch(
       account,
       body.page,
@@ -836,9 +1188,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const effectiveSinceMs =
       body.sinceTimestamp !== undefined && body.sinceTimestamp !== null
         ? body.sinceTimestamp
-        : body.range && body.range !== 'all'
-          ? now - RANGE_TO_MS[body.range]
-          : null;
+        : parsedSinceDateMs !== null
+          ? parsedSinceDateMs
+          : body.range === '3m' || body.range === '1y'
+            ? now - RANGE_TO_MS[body.range]
+            : null;
 
     let selectedItems = batch.items;
     let filterMode: 'timestamp' | 'recent_fallback' | 'all' = 'all';
@@ -1565,6 +1919,45 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
+  // 启动 Apple Music 一键网页登录（自动拉起本机浏览器并监听 CDP 捕获凭证）
+  app.post('/v1/connections/apple-music/web-login/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const state = await appleMusicWebLoginManager.startSession(userId);
+    return reply.send(state);
+  });
+
+  // 查询 Apple Music 一键网页登录状态（绝不回传任何 Token 原文）
+  app.get('/v1/connections/apple-music/web-login/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = appleMusicWebLoginManager.getSession(userId, params.sessionId);
+    if (!state) {
+      throw new NotFoundError('Apple Music 网页登录会话不存在或已失效');
+    }
+    const account =
+      state.status === 'confirmed'
+        ? deps.vaultStore.getAccount(userId, 'apple_music')
+        : null;
+    return reply.send({
+      ...state,
+      account: account ? toPublicConnection(account) : null
+    });
+  });
+
+  // 取消并关闭 Apple Music 一键网页登录窗口
+  app.post('/v1/connections/apple-music/web-login/:sessionId/cancel', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = await appleMusicWebLoginManager.cancelSession(userId, params.sessionId);
+    if (!state) {
+      throw new NotFoundError('Apple Music 网页登录会话不存在或已失效');
+    }
+    return reply.send({
+      ok: true,
+      ...state
+    });
+  });
+
   // Apple Music 凭据校验联通并加密落盘（响应绝不回显任何 Token）
   app.post('/v1/connections/apple-music', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -1653,6 +2046,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startedAt = performance.now();
 
     let valid = false;
     let accountLabel: string | null = null;
@@ -1666,6 +2060,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
       valid = false;
     }
+    const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
 
     const latest = deps.vaultStore.getAccount(userId, 'apple_music');
     if (
@@ -1679,6 +2074,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           valid: false,
           stale: true,
           accountLabel: null,
+          latencyMs,
           reason: '账号状态已变更，已忽略过期的校验结果',
           connection: null
         });
@@ -1687,6 +2083,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         valid: latest.status === 'connected',
         stale: true,
         accountLabel: null,
+        latencyMs,
         connection: toPublicConnection(latest)
       });
     }
@@ -1707,6 +2104,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return reply.send({
         valid: false,
         accountLabel: null,
+        latencyMs,
         reason: 'Apple Music 授权已过期，请重新连接',
         connection: toPublicConnection(updated)
       });
@@ -1715,6 +2113,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send({
       valid: true,
       accountLabel,
+      latencyMs,
       connection: toPublicConnection(updated)
     });
   });

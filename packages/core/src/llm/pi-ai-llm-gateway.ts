@@ -225,6 +225,13 @@ function sanitizeProfile(profile: LlmProfileConfig): LlmModelProfile {
 }
 
 function isCompatProfile(profile: LlmProfileConfig): boolean {
+  if (
+    profile.provider === 'anthropic' &&
+    (!profile.baseUrl || /^https:\/\/api\.anthropic\.com\/?$/i.test(profile.baseUrl)) &&
+    profile.api !== 'openai-completions'
+  ) {
+    return false;
+  }
   return profile.isLocal || Boolean(profile.baseUrl) || profile.api === 'openai-completions';
 }
 

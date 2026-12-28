@@ -12,8 +12,18 @@ export {
   type ServerAuthOptions
 } from './auth.js';
 export {
+  LLM_PRESETS,
+  buildLlmGatewayFromConfig,
+  createHotReloadLlmGateway,
+  normalizeBaseUrlKey,
+  redactSecretText,
   resolveLlmGatewayFromEnv,
-  type ByokEnvInput
+  shouldPreserveExistingApiKey,
+  type ByokEnvInput,
+  type HotReloadLlmGatewayController,
+  type HotReloadLlmGatewayOptions,
+  type LlmPresetDefinition,
+  type LlmRuntimeConfig
 } from './llm-config.js';
 export {
   createServer,

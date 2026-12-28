@@ -81,18 +81,72 @@ export const qrSessionIdParamsSchema = z.object({
   sessionId: nonEmptyText
 });
 
-export const qishuiImportHistorySchema = z.object({
-  page: z.number().int().min(1).max(500).default(1),
-  pageSize: z.number().int().min(1).max(100).default(50),
-  cursor: z.string().trim().min(1).nullable().optional(),
-  targetPlatform: platformIdSchema.optional(),
-  range: z.enum(['3m', '1y', 'all']).optional(),
-  sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
-  limit: z.number().int().min(1).max(200).optional(),
-  dryRun: z.boolean().optional(),
-  allowAgentFallback: z.boolean().optional(),
-  maxAgentTurns: z.number().int().min(1).max(10).optional()
-});
+function isValidRealPastOrTodayDate(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  return dateStr <= todayUtc;
+}
+
+export const qishuiImportHistorySchema = z
+  .object({
+    page: z.number().int().min(1).max(500).default(1),
+    pageSize: z.number().int().min(1).max(100).default(50),
+    cursor: z.string().trim().min(1).nullable().optional(),
+    targetPlatform: platformIdSchema.optional(),
+    range: z.enum(['3m', '1y', 'all', 'since']).optional(),
+    since: z
+      .string()
+      .trim()
+      .refine(
+        (val) => /^\d{4}-\d{2}-\d{2}$/.test(val),
+        '起始日期格式应为 YYYY-MM-DD'
+      )
+      .refine(
+        (val) => isValidRealPastOrTodayDate(val),
+        '起始日期不存在或晚于今天，请重新选择'
+      )
+      .optional(),
+    sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    dryRun: z.boolean().optional(),
+    allowAgentFallback: z.boolean().optional(),
+    maxAgentTurns: z.number().int().min(1).max(10).optional()
+  })
+  .refine(
+    (data) =>
+      data.range !== 'since' ||
+      Boolean(data.since) ||
+      (data.sinceTimestamp !== undefined && data.sinceTimestamp !== null),
+    {
+      message: '选择从指定日期起时必须提供起始日期',
+      path: ['since']
+    }
+  );
 
 export const targetSearchParamsSchema = z.object({
   platform: nonEmptyText
@@ -106,6 +160,37 @@ export const targetSearchQuerySchema = z.object({
 export const patchSettingsRequestSchema = z.object({
   autoSyncEnabled: z.boolean().optional(),
   aiFallbackEnabled: z.boolean().optional()
+});
+
+export const patchLlmSettingsRequestSchema = z.object({
+  provider: z.string().trim().min(1, '请选择服务类型'),
+  baseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '接口地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional(),
+  modelId: z.string().trim().min(1, '模型名称不能为空'),
+  apiKey: z.string().optional(),
+  clearApiKey: z.boolean().optional()
+});
+
+export const testLlmSettingsRequestSchema = z.object({
+  provider: z.string().trim().min(1).optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '接口地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional(),
+  modelId: z.string().trim().min(1).optional(),
+  apiKey: z.string().optional()
 });
 
 const httpUrlSchema = z

@@ -17,6 +17,7 @@ import {
 import type {
   AccountStatus,
   CanonicalTrack,
+  DecryptedLlmSettings,
   PagedResult,
   PlatformAccount,
   PlatformId,
@@ -157,6 +158,31 @@ function computeAggregateStatus(
     return 'suppressed';
   }
   return 'pending';
+}
+
+function formatApiKeyHint(apiKey: string | null): string | null {
+  if (!apiKey) {
+    return null;
+  }
+  const trimmed = apiKey.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.length >= 10) {
+    return `${trimmed.slice(0, 3)}...${trimmed.slice(-4)}`;
+  }
+  if (trimmed.length >= 5) {
+    return `...${trimmed.slice(-3)}`;
+  }
+  return '****';
+}
+
+function normalizeNullableSetting(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function escapeLikeAsciiLower(keyword: string): string {
@@ -1135,13 +1161,67 @@ export class SqliteVaultStore implements VaultStore {
         userId,
         autoSyncEnabled: true,
         aiFallbackEnabled: true,
+        llmProvider: null,
+        llmBaseUrl: null,
+        llmModelId: null,
+        hasLlmApiKey: false,
+        llmApiKeyHint: null,
         updatedAt: 0
       };
+    }
+    let apiKeyHint: string | null = null;
+    if (row.llmEncryptedApiKey) {
+      try {
+        apiKeyHint = formatApiKeyHint(this.cipher.decrypt(row.llmEncryptedApiKey));
+      } catch {
+        apiKeyHint = null;
+      }
     }
     return {
       userId: row.userId,
       autoSyncEnabled: row.autoSyncEnabled !== 0,
       aiFallbackEnabled: row.aiFallbackEnabled !== 0,
+      llmProvider: row.llmProvider ?? null,
+      llmBaseUrl: row.llmBaseUrl ?? null,
+      llmModelId: row.llmModelId ?? null,
+      hasLlmApiKey: Boolean(row.llmEncryptedApiKey),
+      llmApiKeyHint: apiKeyHint,
+      updatedAt: row.updatedAt
+    };
+  }
+
+  getDecryptedLlmSettings(userId: string): DecryptedLlmSettings {
+    const row = this.db
+      .select()
+      .from(userSettings)
+      .where(eq(userSettings.userId, userId))
+      .get();
+    if (!row) {
+      return {
+        provider: null,
+        baseUrl: null,
+        modelId: null,
+        apiKey: null,
+        hasApiKey: false,
+        apiKeyHint: null,
+        updatedAt: 0
+      };
+    }
+    let apiKey: string | null = null;
+    if (row.llmEncryptedApiKey) {
+      try {
+        apiKey = this.cipher.decrypt(row.llmEncryptedApiKey);
+      } catch {
+        apiKey = null;
+      }
+    }
+    return {
+      provider: row.llmProvider ?? null,
+      baseUrl: row.llmBaseUrl ?? null,
+      modelId: row.llmModelId ?? null,
+      apiKey,
+      hasApiKey: Boolean(apiKey),
+      apiKeyHint: formatApiKeyHint(apiKey),
       updatedAt: row.updatedAt
     };
   }
@@ -1169,6 +1249,34 @@ export class SqliteVaultStore implements VaultStore {
           : existing
             ? existing.aiFallbackEnabled !== 0
             : true;
+      const llmProvider =
+        parsed.llmProvider !== undefined
+          ? normalizeNullableSetting(parsed.llmProvider)
+          : (existing?.llmProvider ?? null);
+      const llmBaseUrl =
+        parsed.llmBaseUrl !== undefined
+          ? normalizeNullableSetting(parsed.llmBaseUrl)
+          : (existing?.llmBaseUrl ?? null);
+      const llmModelId =
+        parsed.llmModelId !== undefined
+          ? normalizeNullableSetting(parsed.llmModelId)
+          : (existing?.llmModelId ?? null);
+
+      let llmEncryptedApiKey: string | null = existing?.llmEncryptedApiKey ?? null;
+      let plaintextKeyForHint: string | null = null;
+      if (parsed.clearLlmApiKey === true || parsed.llmApiKey === null) {
+        llmEncryptedApiKey = null;
+      } else if (typeof parsed.llmApiKey === 'string' && parsed.llmApiKey.trim().length > 0) {
+        const trimmedKey = parsed.llmApiKey.trim();
+        llmEncryptedApiKey = this.cipher.encrypt(trimmedKey);
+        plaintextKeyForHint = trimmedKey;
+      } else if (llmEncryptedApiKey) {
+        try {
+          plaintextKeyForHint = this.cipher.decrypt(llmEncryptedApiKey);
+        } catch {
+          plaintextKeyForHint = null;
+        }
+      }
 
       if (existing) {
         this.db
@@ -1176,6 +1284,10 @@ export class SqliteVaultStore implements VaultStore {
           .set({
             autoSyncEnabled: autoSyncEnabled ? 1 : 0,
             aiFallbackEnabled: aiFallbackEnabled ? 1 : 0,
+            llmProvider,
+            llmBaseUrl,
+            llmModelId,
+            llmEncryptedApiKey,
             updatedAt: now
           })
           .where(eq(userSettings.userId, parsed.userId))
@@ -1187,6 +1299,10 @@ export class SqliteVaultStore implements VaultStore {
             userId: parsed.userId,
             autoSyncEnabled: autoSyncEnabled ? 1 : 0,
             aiFallbackEnabled: aiFallbackEnabled ? 1 : 0,
+            llmProvider,
+            llmBaseUrl,
+            llmModelId,
+            llmEncryptedApiKey,
             updatedAt: now
           })
           .run();
@@ -1196,6 +1312,11 @@ export class SqliteVaultStore implements VaultStore {
         userId: parsed.userId,
         autoSyncEnabled,
         aiFallbackEnabled,
+        llmProvider,
+        llmBaseUrl,
+        llmModelId,
+        hasLlmApiKey: Boolean(llmEncryptedApiKey),
+        llmApiKeyHint: formatApiKeyHint(plaintextKeyForHint),
         updatedAt: now
       };
     });

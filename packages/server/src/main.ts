@@ -12,7 +12,7 @@ import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
 import { QqMusicSourceAdapter } from '../../adapters/qq/src/index.js';
 import { validateAuthStartupConfig } from './auth.js';
-import { resolveLlmGatewayFromEnv } from './llm-config.js';
+import { createHotReloadLlmGateway } from './llm-config.js';
 import { createServer } from './server.js';
 
 function start(): void {
@@ -42,13 +42,20 @@ function start(): void {
 
   const cipher = AesGcmSecretCipher.fromBase64Key(masterKey);
   const vaultStore = new SqliteVaultStore({ dbPath, cipher });
-  const llmGateway = resolveLlmGatewayFromEnv({
-    MUSICPILOT_LLM_PROVIDER: process.env['MUSICPILOT_LLM_PROVIDER'],
-    MUSICPILOT_LLM_MODEL: process.env['MUSICPILOT_LLM_MODEL'],
-    MUSICPILOT_LLM_BASE_URL: process.env['MUSICPILOT_LLM_BASE_URL'],
-    MUSICPILOT_LLM_API_KEY: process.env['MUSICPILOT_LLM_API_KEY']
+  const llmGatewayController = createHotReloadLlmGateway({
+    vaultStore,
+    defaultUserId: 'local-user',
+    env: {
+      MUSICPILOT_LLM_PROVIDER: process.env['MUSICPILOT_LLM_PROVIDER'],
+      MUSICPILOT_LLM_MODEL: process.env['MUSICPILOT_LLM_MODEL'],
+      MUSICPILOT_LLM_BASE_URL: process.env['MUSICPILOT_LLM_BASE_URL'],
+      MUSICPILOT_LLM_API_KEY: process.env['MUSICPILOT_LLM_API_KEY']
+    }
   });
-  const trackResolver = new DefaultTrackResolver({ vaultStore, llmGateway });
+  const trackResolver = new DefaultTrackResolver({
+    vaultStore,
+    llmGateway: llmGatewayController
+  });
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
   const spotifyAdapter = new SpotifyTargetAdapter({
@@ -111,7 +118,7 @@ function start(): void {
     qqSourceAdapter,
     neteaseSourceAdapter,
     syncScheduler,
-    aiConfigured: Boolean(llmGateway),
+    llmGatewayController,
     logger: true,
     auth: {
       adminPassword,
