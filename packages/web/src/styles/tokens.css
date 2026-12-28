@@ -715,6 +715,7 @@ html, body, #root {
   background: #FFFFFF;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18);
   transition: transform 0.18s ease;
+  pointer-events: none;
 }
 
 .ios-switch.on::after {

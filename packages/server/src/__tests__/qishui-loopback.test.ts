@@ -480,4 +480,61 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       vaultStore.close();
     }
   });
+
+  it('回归 4031：上游 get_qrcode 返回 error_code=4031 时路由返回 502 UPSTREAM_ERROR 且不含敏感原文', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    const leakSecret = 'cookie_secret_should_never_leak_4031';
+    const qrFetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            message: 'error',
+            data: {
+              error_code: 4031,
+              description: `当前版本过低，需要 2.8.8 及以上版本 ${leakSecret}`
+            }
+          }),
+          { status: 200 }
+        )
+      )
+    ) as unknown as typeof fetch;
+
+    const qishuiQrClient = new QishuiQrLoginClient({
+      baseUrl: 'https://api.qishui.com',
+      fetchImpl: qrFetch
+    });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      qishuiQrClient
+    });
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/qr/start'
+      });
+      expect(res.statusCode).toBe(502);
+      const body = res.json<{ error: { code: string; message: string } }>();
+      expect(body.error.code).toBe('UPSTREAM_ERROR');
+      expect(body.error.message).toContain('4031');
+      expect(body.error.message).toContain('版本过低');
+      expect(res.body).not.toContain(leakSecret);
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
 });
