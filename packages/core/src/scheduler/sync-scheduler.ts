@@ -79,6 +79,7 @@ function isSameAccountVersion(
   }
   return (
     current.id === snapshot.id &&
+    current.status === snapshot.status &&
     current.updatedAt === snapshot.updatedAt &&
     current.credentials === snapshot.credentials &&
     current.cursor === snapshot.cursor
@@ -343,10 +344,26 @@ export class SyncScheduler {
     let cursorUpdated = false;
     let account = initialAccount;
     let cursor = initialAccount.cursor;
+    const discardStaleBatch = () => {
+      state.lastErrorCode = 'ACCOUNT_CHANGED_CONCURRENTLY';
+      state.nextRunAt = this.now() + this.intervalMs;
+      return this.emitTick({
+        platform,
+        status: 'completed',
+        fetchedCount,
+        batches,
+        cursorUpdated,
+        nextRunAt: state.nextRunAt
+      });
+    };
 
     try {
       for (let pageIndex = 0; pageIndex < this.maxPagesPerTick; pageIndex += 1) {
         const page = await adapter.fetchLikesSince(account, cursor);
+        // 等待上游期间可能发生换绑或同步，先丢弃过期批次，再考虑入库和投递。
+        if (!isSameAccountVersion(account, this.vaultStore.getAccount(this.userId, platform))) {
+          return discardStaleBatch();
+        }
         fetchedCount += page.items.length;
 
         if (page.items.length > 0) {
@@ -376,16 +393,7 @@ export class SyncScheduler {
           // 写回前重读账户版本，防止旧 tick 覆盖并发重连的新凭据或新游标
           const current = this.vaultStore.getAccount(this.userId, platform);
           if (!isSameAccountVersion(account, current) || !current) {
-            state.lastErrorCode = 'ACCOUNT_CHANGED_CONCURRENTLY';
-            state.nextRunAt = this.now() + this.intervalMs;
-            return this.emitTick({
-              platform,
-              status: 'completed',
-              fetchedCount,
-              batches,
-              cursorUpdated,
-              nextRunAt: state.nextRunAt
-            });
+            return discardStaleBatch();
           }
 
           const credentials = page.credentialsForStorage?.() ?? current.credentials;

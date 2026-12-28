@@ -594,7 +594,10 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
           }, { status: failing && mode === 'verify' ? 503 : 200 }));
         }
         return Promise.resolve(Response.json({
-          status_code: 0, mixed_collections: [], has_more: false
+          status_code: 0, has_more: false,
+          mixed_collections: race ? [
+            { playable: { id: 'X', name: '旧账号待同步', artists: [{ name: '歌手' }] } }
+          ] : []
         }, { status: failing ? 503 : 200 }));
       }
     });
@@ -602,6 +605,7 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       vaultStore, trackResolver: new DefaultTrackResolver({ vaultStore }),
       entitlementGate: new OpenSourceEntitlementGate()
     });
+    const ingest = vi.spyOn(syncPipeline, 'ingestAndSync');
     const sourceAdapters = { qishui: adapter };
     const app = createServer({ vaultStore, syncPipeline, sourceAdapters });
     const run = async () => {
@@ -636,6 +640,9 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       race = () => save('B', 'replacement');
       await run();
       expect(read()).toMatchObject({ credentials: 'replacement', cursor: 'B' });
+      expect(ingest).not.toHaveBeenCalled();
+      expect(vaultStore.listSyncEvents({ userId: 'local-user', limit: 10 }).total).toBe(0);
+      expect(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(0);
       race = undefined;
       save('B');
       await run();

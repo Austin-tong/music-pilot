@@ -178,6 +178,18 @@ function resolveUserId(request: FastifyRequest, fallback: string): string {
   return fallback;
 }
 
+function sameSourceVersion(
+  snapshot: DecryptedPlatformAccount,
+  current: DecryptedPlatformAccount | null
+): boolean {
+  return current !== null &&
+    current.id === snapshot.id &&
+    current.status === snapshot.status &&
+    current.updatedAt === snapshot.updatedAt &&
+    current.credentials === snapshot.credentials &&
+    current.cursor === snapshot.cursor;
+}
+
 function toPublicConnection(
   account: PlatformAccount | DecryptedPlatformAccount
 ): PublicConnectionView {
@@ -2642,6 +2654,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
+        // 上游返回时可能已经换绑或推进进度，旧批次不能进入入库与投递流水线。
+        const current = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+        if (!sameSourceVersion(account, current)) {
+          aborted = true;
+          lastNextCursor = current?.cursor ?? null;
+          break;
+        }
         const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
           targetPlatform,
           dryRun: body.dryRun,
@@ -2661,13 +2680,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (!body.dryRun && page.nextCursor !== null) {
           // 写回游标前重读当前账户快照，防止并发换绑时旧同步覆盖新账号凭据
           const latest = deps.vaultStore.getAccount(userId, sourceAdapter.id);
-          if (
-            !latest ||
-            latest.id !== account.id ||
-            latest.updatedAt !== account.updatedAt ||
-            latest.credentials !== account.credentials ||
-            latest.cursor !== cursor
-          ) {
+          if (!latest || !sameSourceVersion(account, latest)) {
             aborted = true;
             lastNextCursor = latest?.cursor ?? cursor;
             break;
