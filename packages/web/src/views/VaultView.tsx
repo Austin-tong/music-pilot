@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { CoverArt } from '../components/CoverArt';
 import { SearchIcon } from '../components/Icons';
 import { QuietListStatus } from '../components/StatusBadge';
@@ -42,7 +42,29 @@ export function VaultView({
 }: VaultViewProps) {
   const isComposingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const recentStripRef = useRef<HTMLDivElement | null>(null);
+  const prevFirstIdRef = useRef<string | null>(null);
   const showCarousel = filter === 'all' && searchInput.trim().length === 0 && recentTracks.length > 0;
+  const firstRecentId = showCarousel ? (recentTracks[0]?.canonical.id ?? null) : null;
+
+  useEffect(() => {
+    if (!firstRecentId) {
+      return;
+    }
+    const prevFirstId = prevFirstIdRef.current;
+    prevFirstIdRef.current = firstRecentId;
+    if (prevFirstId !== null && prevFirstId !== firstRecentId) {
+      const el = recentStripRef.current;
+      if (!el) {
+        return;
+      }
+      if (typeof el.scrollTo === 'function') {
+        el.scrollTo({ left: 0, behavior: 'smooth' });
+      } else {
+        el.scrollLeft = 0;
+      }
+    }
+  }, [firstRecentId]);
 
   return (
     <section>
@@ -113,7 +135,7 @@ export function VaultView({
       {showCarousel ? (
         <>
           <div className="section-label">最近红心入库</div>
-          <div className="h-strip">
+          <div ref={recentStripRef} className="h-strip">
             {recentTracks.slice(0, 6).map((item) => (
               <button
                 key={item.canonical.id}

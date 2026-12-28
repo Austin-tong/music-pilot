@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { VaultView } from '../views/VaultView';
 import { MusicPilotApi } from '../lib/api';
 import { formatStageLabel, sanitizeErrorMessage } from '../lib/copy';
 import type {
@@ -1096,5 +1097,103 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('最近红心入库横向滚动（正向）：头部插入新同步曲目时重置到最左侧（支持 scrollTo 与 scrollLeft 兜底）', async () => {
+    const initialTracks = [makeTrackSummary('t1', '晴天'), makeTrackSummary('t2', '悬溺')];
+    const nextTracks = [makeTrackSummary('t0', '七里香'), ...initialTracks];
+    const baseProps = {
+      total: 2,
+      attentionCount: 0,
+      loading: false,
+      loadingMore: false,
+      hasMore: false,
+      searchInput: '',
+      filter: 'all' as const,
+      onSearchInputChange: vi.fn(),
+      onClearSearch: vi.fn(),
+      onFilterChange: vi.fn(),
+      onSelectTrack: vi.fn(),
+      onLoadMore: vi.fn()
+    };
+
+    // 1) 环境提供 scrollTo 时优先平滑滚回最左侧
+    await act(async () => {
+      root.render(<VaultView {...baseProps} tracks={initialTracks} recentTracks={initialTracks} />);
+    });
+    const strip = container.querySelector('.h-strip') as HTMLDivElement;
+    expect(strip).not.toBeNull();
+    strip.scrollLeft = 180;
+    const scrollToSpy = vi.fn();
+    strip.scrollTo = scrollToSpy;
+
+    await act(async () => {
+      root.render(<VaultView {...baseProps} tracks={nextTracks} recentTracks={nextTracks} total={3} />);
+    });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ left: 0, behavior: 'smooth' });
+
+    // 2) 不支持 scrollTo 时（如默认 jsdom）兜底将 scrollLeft 归零
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<VaultView {...baseProps} tracks={initialTracks} recentTracks={initialTracks} />);
+    });
+    const fallbackStrip = container.querySelector('.h-strip') as HTMLDivElement;
+    fallbackStrip.scrollLeft = 180;
+    Reflect.set(fallbackStrip, 'scrollTo', undefined);
+
+    await act(async () => {
+      root.render(<VaultView {...baseProps} tracks={nextTracks} recentTracks={nextTracks} total={3} />);
+    });
+    expect(fallbackStrip.scrollLeft).toBe(0);
+  });
+
+  it('最近红心入库横向滚动（负向对照）：首曲 ID 未变时重渲染不重置用户横向滚动位置', async () => {
+    const initialTracks = [makeTrackSummary('t1', '晴天'), makeTrackSummary('t2', '悬溺')];
+    const clonedSameHead = [
+      makeTrackSummary('t1', '晴天'),
+      makeTrackSummary('t2', '悬溺'),
+      makeTrackSummary('t3', '稻香')
+    ];
+    const baseProps = {
+      total: 2,
+      attentionCount: 0,
+      loading: false,
+      loadingMore: false,
+      hasMore: false,
+      searchInput: '',
+      filter: 'all' as const,
+      onSearchInputChange: vi.fn(),
+      onClearSearch: vi.fn(),
+      onFilterChange: vi.fn(),
+      onSelectTrack: vi.fn(),
+      onLoadMore: vi.fn()
+    };
+
+    await act(async () => {
+      root.render(<VaultView {...baseProps} tracks={initialTracks} recentTracks={initialTracks} />);
+    });
+    const strip = container.querySelector('.h-strip') as HTMLDivElement;
+    strip.scrollLeft = 180;
+    const scrollToSpy = vi.fn();
+    strip.scrollTo = scrollToSpy;
+
+    // 模拟点击打开详情 Sheet / 轮询返回相同首曲 ID 的新数组引用
+    await act(async () => {
+      root.render(
+        <VaultView
+          {...baseProps}
+          tracks={clonedSameHead}
+          recentTracks={clonedSameHead}
+          total={3}
+          onSelectTrack={vi.fn()}
+        />
+      );
+    });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(strip.scrollLeft).toBe(180);
   });
 });
