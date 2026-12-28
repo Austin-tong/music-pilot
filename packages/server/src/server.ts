@@ -7,6 +7,8 @@ import type { ZodError } from 'zod';
 import {
   AuthExpiredError,
   ConflictError,
+  sameSourceVersion,
+  SourceChangedError,
   DomainError,
   EntitlementDeniedError,
   NotFoundError,
@@ -176,18 +178,6 @@ function resolveUserId(request: FastifyRequest, fallback: string): string {
     return header.trim();
   }
   return fallback;
-}
-
-function sameSourceVersion(
-  snapshot: DecryptedPlatformAccount,
-  current: DecryptedPlatformAccount | null
-): boolean {
-  return current !== null &&
-    current.id === snapshot.id &&
-    current.status === snapshot.status &&
-    current.updatedAt === snapshot.updatedAt &&
-    current.credentials === snapshot.credentials &&
-    current.cursor === snapshot.cursor;
 }
 
 function toPublicConnection(
@@ -2661,12 +2651,21 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           lastNextCursor = current?.cursor ?? null;
           break;
         }
-        const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
-          targetPlatform,
-          dryRun: body.dryRun,
-          allowAgentFallback: body.allowAgentFallback,
-          maxAgentTurns: body.maxAgentTurns
-        });
+        let batchResult;
+        try {
+          batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
+            sourceSnapshot: account,
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          });
+        } catch (error) {
+          if (!(error instanceof SourceChangedError)) throw error;
+          aborted = true;
+          lastNextCursor = deps.vaultStore.getAccount(userId, sourceAdapter.id)?.cursor ?? null;
+          break;
+        }
         batches.push(batchResult);
 
         // 发生 AuthExpiredError 熔断时严禁推进游标，并立即终止所有后续源拉取

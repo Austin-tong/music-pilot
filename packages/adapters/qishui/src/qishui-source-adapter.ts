@@ -394,11 +394,13 @@ export class QishuiSourceAdapter implements SourceAdapter {
     // 仅续扫字段用于翻页。旧版 serverCursor 只是建立基线时的分页信息。
     const scan = baseline.scan;
     const topAnchorIds = scan?.head ?? [];
+    const hadNewItems = topAnchorIds.length > 0;
     const seenIds = new Set([...topAnchorIds, ...(scan?.recentIds ?? [])]);
     let serverCursor = scan?.next ?? '';
     let hitAnchor = false;
     let reachedEnd = false;
     let lastServerCursor: string | null = null;
+    const firstCursors = new Set(scan?.firstCursors);
     const visitedCursors = new Set(scan?.recentCursors);
     let checkpoint = scan?.checkpoint ?? '';
     let distance = scan?.distance ?? 0;
@@ -432,12 +434,28 @@ export class QishuiSourceAdapter implements SourceAdapter {
         reachedEnd = true;
         break;
       }
+      // 旧版可能在第二圈持久化了检查点，修复后的必经页仍会命中它。
+      // 仅遇到这种旧断点时重建检测路径，不丢弃已投递窗口，也不增加本批请求预算。
+      if (scan && !scan.firstCursors && checkpoint && checkpoint === scan.checkpoint &&
+          page.serverCursor === checkpoint &&
+          !visitedCursors.has(checkpoint) && !firstCursors.has(checkpoint)) {
+        serverCursor = '';
+        checkpoint = '';
+        distance = 0;
+        interval = 1;
+        visitedCursors.clear();
+        firstCursors.clear();
+        break;
+      }
       if (!page.serverCursor || page.serverCursor === serverCursor ||
-          page.serverCursor === checkpoint || visitedCursors.has(page.serverCursor)) {
+          firstCursors.has(page.serverCursor) || page.serverCursor === checkpoint ||
+          visitedCursors.has(page.serverCursor)) {
         throw new DomainError('UPSTREAM_ERROR', '汽水增量分页游标无效或循环，请稍后重试');
       }
 
-      // 近邻窗口立即拦截短环，更长的跨批次循环用 Brent 倍增检查点检测。
+      // 首段入口跨批固定，回跳时在错误边停止，重试从错误边之前读取修复页。
+      // 近邻窗口拦截短环，其他跨批循环用 Brent 倍增检查点检测。
+      if (firstCursors.size < 20) firstCursors.add(page.serverCursor);
       if (++distance === interval) {
         checkpoint = page.serverCursor;
         distance = 0;
@@ -459,6 +477,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
             next: serverCursor,
             head: topAnchorIds,
             recentIds: Array.from(seenIds).slice(-100),
+            firstCursors: Array.from(firstCursors),
             recentCursors: Array.from(visitedCursors).slice(-20),
             checkpoint, distance, interval
           }
@@ -467,11 +486,10 @@ export class QishuiSourceAdapter implements SourceAdapter {
       };
     }
 
-    if (!newItems.length && !scan) {
-      return { ...identity, items: [], nextCursor: cursor, hasMore: false };
-    }
-    if (!topAnchorIds.length) {
-      return { ...identity, items: [], nextCursor: JSON.stringify({ ...baseline, scan: undefined }), hasMore: false };
+    // 命中旧锚点本身不算新增。仅翻过空页时完整保留旧窗口。
+    if (!newItems.length && !hadNewItems) {
+      const nextCursor = scan ? JSON.stringify({ ...baseline, scan: undefined }) : cursor;
+      return { ...identity, items: [], nextCursor, hasMore: false };
     }
 
     const newTopId = topAnchorIds[0] ?? null;

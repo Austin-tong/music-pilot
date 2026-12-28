@@ -1,6 +1,6 @@
 import { AuthExpiredError, RateLimitedError } from '../domain/errors.js';
 import type { PlatformId } from '../domain/types.js';
-import type { BatchSyncResult, SyncPipeline } from '../pipeline/sync-pipeline.js';
+import { sameSourceVersion, SourceChangedError, type BatchSyncResult, type SyncPipeline } from '../pipeline/sync-pipeline.js';
 import type { SourceAdapter } from '../seams/source-adapter.js';
 import type { DecryptedPlatformAccount, VaultStore } from '../seams/vault-store.js';
 
@@ -68,22 +68,6 @@ function toAdapterMap(
     map.set(adapter.id, adapter);
   }
   return map;
-}
-
-function isSameAccountVersion(
-  snapshot: DecryptedPlatformAccount,
-  current: DecryptedPlatformAccount | null
-): boolean {
-  if (!current) {
-    return false;
-  }
-  return (
-    current.id === snapshot.id &&
-    current.status === snapshot.status &&
-    current.updatedAt === snapshot.updatedAt &&
-    current.credentials === snapshot.credentials &&
-    current.cursor === snapshot.cursor
-  );
 }
 
 /**
@@ -361,13 +345,14 @@ export class SyncScheduler {
       for (let pageIndex = 0; pageIndex < this.maxPagesPerTick; pageIndex += 1) {
         const page = await adapter.fetchLikesSince(account, cursor);
         // 等待上游期间可能发生换绑或同步，先丢弃过期批次，再考虑入库和投递。
-        if (!isSameAccountVersion(account, this.vaultStore.getAccount(this.userId, platform))) {
+        if (!sameSourceVersion(account, this.vaultStore.getAccount(this.userId, platform))) {
           return discardStaleBatch();
         }
         fetchedCount += page.items.length;
 
         if (page.items.length > 0) {
           const batch = await this.syncPipeline.ingestAndSync(this.userId, page.items, {
+            sourceSnapshot: account,
             targetPlatform: this.targetPlatform,
             allowAgentFallback: this.allowAgentFallback,
             maxAgentTurns: this.maxAgentTurns
@@ -392,7 +377,7 @@ export class SyncScheduler {
         if (page.nextCursor !== null && (page.nextCursor !== cursor || page.credentialsForStorage)) {
           // 写回前重读账户版本，防止旧 tick 覆盖并发重连的新凭据或新游标
           const current = this.vaultStore.getAccount(this.userId, platform);
-          if (!isSameAccountVersion(account, current) || !current) {
+          if (!sameSourceVersion(account, current) || !current) {
             return discardStaleBatch();
           }
 
@@ -430,6 +415,7 @@ export class SyncScheduler {
         nextRunAt: state.nextRunAt
       });
     } catch (error) {
+      if (error instanceof SourceChangedError) return discardStaleBatch();
       if (error instanceof RateLimitedError) {
         state.consecutiveRateLimits += 1;
         state.lastErrorCode = error.code;
@@ -468,7 +454,7 @@ export class SyncScheduler {
           });
         }
 
-        if (!isSameAccountVersion(account, latestAccount) || !latestAccount) {
+        if (!sameSourceVersion(account, latestAccount) || !latestAccount) {
           state.paused = false;
           state.pauseReason = null;
           state.consecutiveRateLimits = 0;
