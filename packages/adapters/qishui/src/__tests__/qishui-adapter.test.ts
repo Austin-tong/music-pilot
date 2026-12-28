@@ -568,6 +568,31 @@ describe('QishuiSourceAdapter', () => {
     expect(page2.hasMore).toBe(false);
   });
 
+  function likes(ids: string[], next?: string) {
+    return Response.json({
+      status_code: 0, has_more: next !== undefined, next_cursor: next,
+      mixed_collections: ids.map(id => ({ playable: { id, name: id, artists: [{ name: '歌手' }] } }))
+    });
+  }
+
+  it.each(['', '2', '1'])('空页继续翻页，坏游标 %s 不越过尾页', async (bad) => {
+    let broken = true;
+    const adapter = new QishuiSourceAdapter({
+      fetchImpl: input => {
+        const key = new URL(input instanceof Request ? input.url : input).searchParams.get('cursor');
+        if (!key) return Promise.resolve(likes(['Z', 'Y'], '1'));
+        if (key === '1') return Promise.resolve(likes([], '2'));
+        return Promise.resolve(broken ? likes(['W'], bad) : likes(['X', 'A']));
+      }
+    });
+    const account = makeAccount(validCreds, 'A');
+    await expect(adapter.fetchLikesSince(account, 'A')).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+    broken = false;
+    const result = await adapter.fetchLikesSince(account, 'A');
+    expect(result.items.map(item => item.platformTrackId)).toEqual(['Z', 'Y', 'X']);
+    expect(parseBaselineCursor(result.nextCursor)?.anchorTrackId).toBe('Z');
+  });
+
   it('回归 #2：跨页新增 51 首不漏歌；触发 maxDeltaPages 上限时返回 hasMore=true 且保留原游标', async () => {
     const allTracks = Array.from({ length: 55 }, (_, i) => ({
       id: `new-${String(55 - i)}`,

@@ -423,20 +423,13 @@ export class QishuiSourceAdapter implements SourceAdapter {
         break;
       }
 
-      // 空页或游标未前进直接视为到达末尾，避免死循环
-      if (
-        !page.hasMore ||
-        !page.serverCursor ||
-        page.serverCursor === serverCursor ||
-        visitedCursors.has(page.serverCursor)
-      ) {
+      // 空页也可能指向有效的下一页。分页链损坏时整批重试，不能提交新锚点。
+      if (!page.hasMore) {
         reachedEnd = true;
         break;
       }
-
-      if (page.items.length === 0) {
-        reachedEnd = true;
-        break;
+      if (!page.serverCursor || page.serverCursor === serverCursor || visitedCursors.has(page.serverCursor)) {
+        throw new DomainError('UPSTREAM_ERROR', '汽水增量分页游标无效或循环，请稍后重试');
       }
 
       visitedCursors.add(page.serverCursor);
@@ -638,8 +631,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const rawNext = asText(payload.next_cursor ?? payload.cursor);
     const nextCursor = rawNext.length > 0 ? rawNext : null;
-    const hasMore =
-      payload.has_more === true && nextCursor !== null && nextCursor !== serverCursor;
+    const hasMore = payload.has_more === true;
     const rawTotal = payload.total_num ?? payload.total;
     const total =
       typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
