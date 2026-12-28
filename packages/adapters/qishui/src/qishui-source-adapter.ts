@@ -391,21 +391,25 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const anchorSet = getBaselineAnchorSet(baseline);
     const newItems: SourceTrackCandidate[] = [];
-    const seenIds = new Set<string>();
-    const topAnchorIds: string[] = [];
-
-    let serverCursor = '';
+    // 仅续扫字段用于翻页。旧版 serverCursor 只是建立基线时的分页信息。
+    const scan = baseline.scan;
+    const topAnchorIds = scan?.head ?? [];
+    const seenIds = new Set([...topAnchorIds, ...(scan?.recentIds ?? [])]);
+    let serverCursor = scan?.next ?? '';
     let hitAnchor = false;
     let reachedEnd = false;
     let lastServerCursor: string | null = null;
-    const visitedCursors = new Set<string>();
+    const visitedCursors = new Set(scan?.recentCursors);
+    let checkpoint = scan?.checkpoint ?? '';
+    let distance = scan?.distance ?? 0;
+    let interval = scan?.interval ?? 1;
 
     for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
       const page = await this.fetchLikesPage(credentials, platformUserId, serverCursor, this.pageSize);
       lastServerCursor = page.serverCursor;
 
       for (const item of page.items) {
-        if (topAnchorIds.length < DEFAULT_ANCHOR_WINDOW_SIZE) {
+        if (topAnchorIds.length < DEFAULT_ANCHOR_WINDOW_SIZE && !topAnchorIds.includes(item.platformTrackId)) {
           topAnchorIds.push(item.platformTrackId);
         }
         if (anchorSet.has(item.platformTrackId)) {
@@ -428,32 +432,46 @@ export class QishuiSourceAdapter implements SourceAdapter {
         reachedEnd = true;
         break;
       }
-      if (!page.serverCursor || page.serverCursor === serverCursor || visitedCursors.has(page.serverCursor)) {
+      if (!page.serverCursor || page.serverCursor === serverCursor ||
+          page.serverCursor === checkpoint || visitedCursors.has(page.serverCursor)) {
         throw new DomainError('UPSTREAM_ERROR', '汽水增量分页游标无效或循环，请稍后重试');
       }
 
+      // 近邻窗口立即拦截短环，更长的跨批次循环用 Brent 倍增检查点检测。
+      if (++distance === interval) {
+        checkpoint = page.serverCursor;
+        distance = 0;
+        interval *= 2;
+      }
       visitedCursors.add(page.serverCursor);
       serverCursor = page.serverCursor;
     }
 
-    // 无新增曲目时保持原游标不变，避免不必要的写入
-    if (newItems.length === 0) {
-      return {
-        ...identity,
-        items: [],
-        nextCursor: cursor,
-        hasMore: !reachedEnd
-      };
-    }
-
-    // 若触及单轮最大页数仍未命中旧锚点，准确标记 hasMore: true 且保留原游标避免丢失未扫描区间
     if (!reachedEnd) {
+      // 成功投递后由调用方一并提交续扫位置。保留扫描开始时的头部，
+      // 扫描期间插到首页的新歌在下一轮从首页读取。跨批去重窗口最多一页。
       return {
         ...identity,
         items: newItems,
-        nextCursor: cursor,
+        nextCursor: JSON.stringify({
+          ...baseline,
+          scan: {
+            next: serverCursor,
+            head: topAnchorIds,
+            recentIds: Array.from(seenIds).slice(-100),
+            recentCursors: Array.from(visitedCursors).slice(-20),
+            checkpoint, distance, interval
+          }
+        }),
         hasMore: true
       };
+    }
+
+    if (!newItems.length && !scan) {
+      return { ...identity, items: [], nextCursor: cursor, hasMore: false };
+    }
+    if (!topAnchorIds.length) {
+      return { ...identity, items: [], nextCursor: JSON.stringify({ ...baseline, scan: undefined }), hasMore: false };
     }
 
     const newTopId = topAnchorIds[0] ?? null;

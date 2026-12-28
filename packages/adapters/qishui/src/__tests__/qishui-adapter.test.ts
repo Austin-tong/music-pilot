@@ -593,7 +593,65 @@ describe('QishuiSourceAdapter', () => {
     expect(parseBaselineCursor(result.nextCursor)?.anchorTrackId).toBe('Z');
   });
 
-  it('回归 #2：跨页新增 51 首不漏歌；触发 maxDeltaPages 上限时返回 hasMore=true 且保留原游标', async () => {
+  it('跨批空页游标成环时保留断点，恢复后继续到旧锚点', async () => {
+    let broken = true;
+    const adapter = new QishuiSourceAdapter({
+      maxDeltaPages: 1,
+      fetchImpl: input => {
+        const key = new URL(input instanceof Request ? input.url : input).searchParams.get('cursor');
+        if (!key) return Promise.resolve(likes(['Z'], 'p1'));
+        if (key === 'p1') return Promise.resolve(likes([], 'p2'));
+        return Promise.resolve(broken ? likes([], 'p1') : likes(['X', 'A']));
+      }
+    });
+    const account = makeAccount(validCreds);
+    const first = await adapter.fetchLikesSince(account, 'A');
+    const empty = await adapter.fetchLikesSince(account, first.nextCursor);
+    expect(empty.hasMore).toBe(true);
+    await expect(adapter.fetchLikesSince(account, empty.nextCursor)).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR'
+    });
+    broken = false;
+    const tail = await adapter.fetchLikesSince(account, empty.nextCursor);
+    expect(tail.items.map(item => item.platformTrackId)).toEqual(['X']);
+    expect(parseBaselineCursor(tail.nextCursor)?.anchorTrackId).toBe('Z');
+  });
+
+  it.each([1, 10])('每批最多 %i 页，跨重启、失败与首页插入仍可到达尾页', async limit => {
+    const ids = [...Array.from({ length: 13 }, (_, i) => String(i)), 'A'];
+    const calls: number[] = [];
+    let fail = false;
+    const fetchImpl: typeof fetch = input => {
+      const offset = Number(new URL(input instanceof Request ? input.url : input).searchParams.get('cursor'));
+      calls.push(offset);
+      if (fail) return Promise.resolve(new Response('', { status: 503 }));
+      return Promise.resolve(likes(ids.slice(offset, offset + 1),
+        offset + 1 < ids.length ? String(offset + 1) : undefined));
+    };
+    const read = (cursor: string | null) => new QishuiSourceAdapter({
+      fetchImpl, pageSize: 1, ...(limit === 1 ? { maxDeltaPages: 1 } : {})
+    }).fetchLikesSince(makeAccount(validCreds, cursor), cursor);
+    let result = await read('A');
+    const received = result.items.map(item => item.platformTrackId);
+    expect(result.hasMore).toBe(true);
+    expect(calls).toHaveLength(limit);
+    expect(parseBaselineCursor(result.nextCursor)?.anchorTrackId).toBe('A');
+    ids.unshift('later');
+    fail = true;
+    await expect(read(result.nextCursor)).rejects.toMatchObject({ code: 'UPSTREAM_ERROR' });
+    fail = false;
+    for (let batch = 0; batch < 16 && result.hasMore; batch++) {
+      result = await read(result.nextCursor);
+      received.push(...result.items.map(item => item.platformTrackId));
+    }
+    expect(calls.slice(limit, limit + 2)).toEqual([limit, limit]);
+    expect(result.hasMore).toBe(false);
+    expect(received).toEqual(ids.slice(1, -1));
+    expect(parseBaselineCursor(result.nextCursor)?.anchorTrackId).toBe('0');
+    expect((await read(result.nextCursor)).items.map(item => item.platformTrackId)).toEqual(['later']);
+  });
+
+  it('回归 #2：跨页新增 51 首不漏歌；触发 maxDeltaPages 上限时返回 hasMore=true 且保留原锚点', async () => {
     const allTracks = Array.from({ length: 55 }, (_, i) => ({
       id: `new-${String(55 - i)}`,
       name: `Track ${String(55 - i)}`,
@@ -630,12 +688,15 @@ describe('QishuiSourceAdapter', () => {
     expect(delta.hasMore).toBe(false);
     expect(delta.nextCursor).not.toBe(baselineCursor);
 
-    // 限制 maxDeltaPages=1：尚未触及锚点，应准确返回 hasMore=true 并保留原游标
+    // 限制 maxDeltaPages=1：尚未触及锚点，应准确返回 hasMore=true 并保留原锚点
     const cappedAdapter = new QishuiSourceAdapter({ fetchImpl: makePagedFetch(), pageSize: 50, maxDeltaPages: 1 });
     const partial = await cappedAdapter.fetchLikesSince(makeAccount(validCreds, baselineCursor), baselineCursor);
     expect(partial.items).toHaveLength(50);
     expect(partial.hasMore).toBe(true);
-    expect(partial.nextCursor).toBe(baselineCursor);
+    expect(parseBaselineCursor(partial.nextCursor)?.anchorTrackId).toBe('new-4');
+    const tail = await cappedAdapter.fetchLikesSince(makeAccount(validCreds), partial.nextCursor);
+    expect(tail.items.map(item => item.platformTrackId)).toEqual(['new-5']);
+    expect(tail.hasMore).toBe(false);
   });
 
   it('回归 #3：取消最新第 1 首点赞后，滚动锚点窗口命中第 2..20 首，返回 0 首新增不误导历史', async () => {
