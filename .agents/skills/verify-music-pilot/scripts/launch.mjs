@@ -1,9 +1,23 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  MANAGED_MARKER_FILE,
+  canonicalizePath,
+  getOverlapReason,
+  getProtectedPathReason
+} from './path-safety.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
@@ -101,6 +115,41 @@ async function waitForReady(stateFile, expectedAuth, expectedSeeded, timeoutMs) 
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const realDataDir = canonicalizePath(opts.dataDir);
+const realEvidenceDir = opts.evidenceDir ? canonicalizePath(opts.evidenceDir) : '';
+
+const protectedReason = getProtectedPathReason(realDataDir);
+if (protectedReason) {
+  console.error(JSON.stringify({ ok: false, error: protectedReason }));
+  process.exit(1);
+}
+
+const overlapReason = getOverlapReason(realDataDir, realEvidenceDir);
+if (overlapReason) {
+  console.error(JSON.stringify({ ok: false, error: overlapReason }));
+  process.exit(1);
+}
+
+if (existsSync(realDataDir)) {
+  const stat = statSync(realDataDir);
+  if (!stat.isDirectory()) {
+    console.error(JSON.stringify({ ok: false, error: `dataDir is not a directory: ${realDataDir}` }));
+    process.exit(1);
+  }
+  const entries = readdirSync(realDataDir);
+  const nonMarkerEntries = entries.filter((entry) => entry !== MANAGED_MARKER_FILE);
+  if (nonMarkerEntries.length > 0) {
+    console.error(
+      JSON.stringify({
+        ok: false,
+        error: `refusing to use non-empty dataDir (may contain existing data): ${realDataDir}`,
+        entries: nonMarkerEntries.slice(0, 10)
+      })
+    );
+    process.exit(1);
+  }
+}
+
 const migrateEntry = join(REPO_ROOT, 'dist/packages/core/src/storage/sqlite/cli-migrate.js');
 const serverEntry = join(REPO_ROOT, 'dist/packages/server/src/server.js');
 const webIndex = join(REPO_ROOT, 'packages/web/dist/index.html');
@@ -110,15 +159,21 @@ if (!existsSync(migrateEntry) || !existsSync(serverEntry) || !existsSync(webInde
   process.exit(1);
 }
 
-mkdirSync(opts.dataDir, { recursive: true, mode: 0o700 });
-if (opts.evidenceDir) {
-  mkdirSync(opts.evidenceDir, { recursive: true });
+mkdirSync(realDataDir, { recursive: true, mode: 0o700 });
+writeFileSync(
+  join(realDataDir, MANAGED_MARKER_FILE),
+  JSON.stringify({ managedBy: 'verify-music-pilot', createdAt: Date.now() }) + '\n',
+  { encoding: 'utf8', mode: 0o600 }
+);
+
+if (realEvidenceDir) {
+  mkdirSync(realEvidenceDir, { recursive: true });
 }
 
-const dbPath = join(opts.dataDir, 'music-pilot.sqlite');
+const dbPath = join(realDataDir, 'music-pilot.sqlite');
 await runCommand(process.execPath, [migrateEntry, dbPath], { VAULT_DB_PATH: dbPath });
 
-const logPath = join(opts.dataDir, 'server.log');
+const logPath = join(realDataDir, 'server.log');
 const logFd = openSync(logPath, 'a');
 const serverArgs = [
   join(SCRIPT_DIR, 'verify-server.mjs'),
@@ -127,12 +182,12 @@ const serverArgs = [
   '--port',
   String(opts.port),
   '--data-dir',
-  opts.dataDir,
+  realDataDir,
   '--db-path',
   dbPath
 ];
-if (opts.evidenceDir) {
-  serverArgs.push('--evidence-dir', opts.evidenceDir);
+if (realEvidenceDir) {
+  serverArgs.push('--evidence-dir', realEvidenceDir);
 }
 if (opts.withAuth) {
   serverArgs.push('--with-auth');
@@ -151,7 +206,7 @@ const child = spawn(process.execPath, serverArgs, {
 });
 child.unref();
 
-const stateFile = join(opts.dataDir, 'verify-instance.json');
+const stateFile = join(realDataDir, 'verify-instance.json');
 try {
   const meta = await waitForReady(stateFile, opts.withAuth, opts.seedDemo, opts.timeoutMs);
   console.log(JSON.stringify({ ok: true, stateFile, logPath, ...meta }, null, 2));

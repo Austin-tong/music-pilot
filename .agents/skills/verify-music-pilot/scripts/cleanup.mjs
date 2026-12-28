@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import {
+  MANAGED_MARKER_FILE,
+  canonicalizePath,
+  getOverlapReason,
+  getProtectedPathReason
+} from './path-safety.mjs';
 
 function parseArgs(argv) {
   let stateFile = '';
@@ -69,20 +75,51 @@ if (!args.stateFile || !existsSync(args.stateFile)) {
 }
 
 const meta = JSON.parse(readFileSync(args.stateFile, 'utf8'));
-const targetDataDir = resolve(meta.dataDir);
 const stopResult = await stopPid(meta.pid);
 
-// 仅清理临时 dataDir，严禁删除 evidenceDir
-rmSync(targetDataDir, { recursive: true, force: true });
-const dataDirRemoved = !existsSync(targetDataDir);
+const realDataDir = canonicalizePath(meta.dataDir);
+const realEvidenceDir = meta.evidenceDir ? canonicalizePath(meta.evidenceDir) : '';
+
+const protectedReason = getProtectedPathReason(realDataDir);
+const overlapReason = getOverlapReason(realDataDir, realEvidenceDir);
+const markerPath = join(realDataDir, MANAGED_MARKER_FILE);
+const hasMarker = existsSync(markerPath);
+
+const refusalReason =
+  protectedReason ||
+  overlapReason ||
+  (!hasMarker ? `missing managed marker file (${MANAGED_MARKER_FILE}) in dataDir: ${realDataDir}` : null);
+
+if (refusalReason) {
+  console.error(
+    JSON.stringify(
+      {
+        ok: false,
+        pid: meta.pid,
+        stopResult,
+        refusedDeletion: true,
+        dataDirRemoved: false,
+        dataDir: realDataDir,
+        error: refusalReason
+      },
+      null,
+      2
+    )
+  );
+  process.exit(1);
+}
+
+// 仅清理已校验为专属管理的临时 dataDir，严禁删除 evidenceDir
+rmSync(realDataDir, { recursive: true, force: true });
+const dataDirRemoved = !existsSync(realDataDir);
 
 let evidenceSummary = null;
-if (meta.evidenceDir) {
-  const exists = existsSync(meta.evidenceDir);
+if (realEvidenceDir) {
+  const exists = existsSync(realEvidenceDir);
   evidenceSummary = {
-    path: meta.evidenceDir,
+    path: realEvidenceDir,
     exists,
-    files: exists ? readdirSync(meta.evidenceDir).sort() : []
+    files: exists ? readdirSync(realEvidenceDir).sort() : []
   };
 }
 
@@ -94,7 +131,7 @@ console.log(
       pid: meta.pid,
       stopResult,
       dataDirRemoved,
-      dataDir: targetDataDir,
+      dataDir: realDataDir,
       evidencePreserved: evidenceSummary
     },
     null,

@@ -251,27 +251,42 @@ async function main() {
   const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   const url = `http://${displayHost}:${port}`;
 
-  console.log(
-    formatStartupBanner({
-      url,
-      dataDir,
-      dbPath,
-      keySource: keyInfo.source,
-      keyCreated: keyInfo.created,
-      authEnabled,
-      aiConfigured
-    })
-  );
+  const banner = formatStartupBanner({
+    url,
+    dataDir,
+    dbPath,
+    keySource: keyInfo.source,
+    keyCreated: keyInfo.created,
+    authEnabled,
+    aiConfigured
+  });
 
   const serverProcess = spawn(process.execPath, [artifacts.serverEntry], {
     cwd: repoRoot,
-    stdio: 'inherit',
+    stdio: ['ignore', 'pipe', 'inherit'],
     env: {
       ...process.env,
       HOST: host,
       PORT: String(port),
       MUSICPILOT_DB_PATH: dbPath,
       MUSICPILOT_MASTER_KEY: keyInfo.masterKey
+    }
+  });
+
+  let bannerPrinted = false;
+  let stdoutBuffer = '';
+  serverProcess.stdout?.on('data', (chunk) => {
+    const text = String(chunk);
+    process.stdout.write(text);
+    if (!bannerPrinted) {
+      stdoutBuffer += text;
+      if (stdoutBuffer.includes('music-pilot server listening on')) {
+        bannerPrinted = true;
+        stdoutBuffer = '';
+        console.log(banner);
+      } else if (stdoutBuffer.length > 4096) {
+        stdoutBuffer = stdoutBuffer.slice(-1024);
+      }
     }
   });
 

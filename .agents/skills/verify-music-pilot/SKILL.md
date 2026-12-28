@@ -136,7 +136,8 @@ node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir "$DATA_DIR
 
 | 脚本 | 作用 | 调用示例 |
 | --- | --- | --- |
-| `launch.mjs` | 迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed]` |
+| `launch.mjs` | 校验路径安全、迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed]` |
+| `path-safety.mjs` | 规范化真实路径、拦截根目录/主目录/`~/.music-pilot`/重叠目录与托管标记校验 | 由 `launch.mjs` 与 `cleanup.mjs` 内部共用 |
 | `verify-server.mjs` | 由 `launch.mjs` 托管运行的编译后服务端（挂载回环 mock adapter） | 由 `launch.mjs` 自动拉起，无需手动调用 |
 | `doctor.mjs` | 只读健康检查（PID、`/health`、`/`、`/v1/auth/status`、SQLite 迁移） | `node .agents/skills/verify-music-pilot/scripts/doctor.mjs --data-dir <dir>` |
 | `drive-vault.py` | Playwright Chromium 端到端驱动「音乐库浏览与一键替代」 | `/Users/tonry/.local/share/uv/tools/playwright/bin/python .agents/skills/verify-music-pilot/scripts/drive-vault.py --url <url> --evidence-dir <dir>` |
