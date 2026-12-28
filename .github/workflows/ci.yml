@@ -38,7 +38,7 @@ jobs:
         run: npm run build
 
       - name: Vitest 单元、持久化与性能基准测试
-        run: npm test
+        run: npm test -- --no-file-parallelism
 
   docker-smoke:
     name: docker-smoke（单容器构建 / 鉴权 / 重启持久化冒烟）
