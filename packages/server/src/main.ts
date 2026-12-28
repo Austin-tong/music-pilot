@@ -1,4 +1,5 @@
 import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
+import { SpotifyTargetAdapter } from '../../adapters/spotify/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -9,6 +10,8 @@ import {
 } from '../../core/src/index.js';
 import { NeteaseSourceAdapter } from '../../adapters/netease/src/index.js';
 import { QishuiSourceAdapter } from '../../adapters/qishui/src/index.js';
+import { validateAuthStartupConfig } from './auth.js';
+import { resolveLlmGatewayFromEnv } from './llm-config.js';
 import { createServer } from './server.js';
 
 function start(): void {
@@ -16,18 +19,66 @@ function start(): void {
   const port = Number(process.env['PORT'] ?? '8730');
   const dbPath = process.env['MUSICPILOT_DB_PATH'] ?? './state/vault.db';
   const masterKey = process.env['MUSICPILOT_MASTER_KEY'];
+  const adminPassword = process.env['MUSICPILOT_ADMIN_PASSWORD'];
+  const allowInsecureRemote = process.env['MUSICPILOT_ALLOW_INSECURE_REMOTE'] === 'true';
+  const cookieSecure = process.env['MUSICPILOT_COOKIE_SECURE'] === 'true';
 
   if (!masterKey) {
     console.error('缺少必需环境变量 MUSICPILOT_MASTER_KEY');
     process.exit(1);
   }
 
+  try {
+    validateAuthStartupConfig({
+      host,
+      adminPassword,
+      allowInsecureRemote
+    });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : '启动安全校验失败');
+    process.exit(1);
+  }
+
   const cipher = AesGcmSecretCipher.fromBase64Key(masterKey);
   const vaultStore = new SqliteVaultStore({ dbPath, cipher });
-  const trackResolver = new DefaultTrackResolver({ vaultStore });
+  const llmGateway = resolveLlmGatewayFromEnv({
+    MUSICPILOT_LLM_PROVIDER: process.env['MUSICPILOT_LLM_PROVIDER'],
+    MUSICPILOT_LLM_MODEL: process.env['MUSICPILOT_LLM_MODEL'],
+    MUSICPILOT_LLM_BASE_URL: process.env['MUSICPILOT_LLM_BASE_URL'],
+    MUSICPILOT_LLM_API_KEY: process.env['MUSICPILOT_LLM_API_KEY']
+  });
+  const trackResolver = new DefaultTrackResolver({ vaultStore, llmGateway });
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
-  const targetAdapters = { apple_music: appleMusicAdapter };
+  const spotifyAdapter = new SpotifyTargetAdapter({
+    onCredentialsRefreshed: (account, updatedCredentials) => {
+      const latest = vaultStore.getAccount(account.userId, 'spotify');
+      if (
+        !latest ||
+        latest.id !== account.id ||
+        latest.updatedAt !== account.updatedAt ||
+        latest.credentials !== account.credentials
+      ) {
+        return false;
+      }
+      const now = Date.now();
+      vaultStore.saveAccount({
+        id: latest.id,
+        userId: latest.userId,
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: updatedCredentials,
+        cursor: latest.cursor,
+        lastVerifiedAt: now,
+        now
+      });
+      return true;
+    }
+  });
+  const targetAdapters = {
+    apple_music: appleMusicAdapter,
+    spotify: spotifyAdapter
+  };
   const syncPipeline = new SyncPipeline({
     vaultStore,
     trackResolver,
@@ -56,7 +107,11 @@ function start(): void {
     qishuiSourceAdapter,
     neteaseSourceAdapter,
     syncScheduler,
-    logger: true
+    logger: true,
+    auth: {
+      adminPassword,
+      cookieSecure
+    }
   });
 
   const shutdown = async () => {

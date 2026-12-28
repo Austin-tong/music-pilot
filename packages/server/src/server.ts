@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import type { ZodError } from 'zod';
 import {
@@ -35,7 +36,22 @@ import {
   type NeteaseQrLoginSession
 } from '../../adapters/netease/src/index.js';
 import {
+  DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
+  SpotifyTargetAdapter,
+  buildSpotifyAuthUrl,
+  createSpotifyPkcePair,
+  exchangeSpotifyCode,
+  refreshSpotifyToken,
+  serializeSpotifyCredentials,
+  type SpotifyFetch
+} from '../../adapters/spotify/src/index.js';
+import {
+  createAuthController,
+  type ServerAuthOptions
+} from './auth.js';
+import {
   appleMusicConnectRequestSchema,
+  authLoginRequestSchema,
   ingestRequestSchema,
   neteaseConnectRequestSchema,
   neteaseImportHistorySchema,
@@ -45,6 +61,9 @@ import {
   qrSessionIdParamsSchema,
   rebindRequestSchema,
   retryRequestSchema,
+  spotifyConnectRequestSchema,
+  spotifyOauthCallbackRequestSchema,
+  spotifyOauthStartRequestSchema,
   syncRunRequestSchema,
   trackIdParamsSchema,
   tracksQueryParamsSchema
@@ -59,10 +78,26 @@ export interface ServerDependencies {
   qishuiSourceAdapter?: QishuiSourceAdapter;
   neteaseQrClient?: NeteaseQrLoginClient;
   neteaseSourceAdapter?: NeteaseSourceAdapter;
+  spotifyOauthFetch?: SpotifyFetch;
   syncScheduler?: SyncScheduler;
   defaultUserId?: string;
   logger?: boolean;
+  auth?: ServerAuthOptions;
 }
+
+interface SpotifyOauthStateEntry {
+  userId: string;
+  clientId: string;
+  clientSecret?: string;
+  redirectUri: string;
+  codeVerifier: string;
+  market?: string;
+  apiBaseUrl?: string;
+  accountsBaseUrl?: string;
+  expiresAt: number;
+}
+
+const SPOTIFY_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
 export interface PublicConnectionView {
   id: string;
@@ -131,6 +166,12 @@ function toAdapterMap<T extends { readonly id: PlatformId }>(
 }
 
 const MAX_SYNC_PAGES_PER_RUN = 20;
+const PUBLIC_AUTH_PATHS = new Set(['/v1/auth/login', '/v1/auth/logout', '/v1/auth/status']);
+
+function getRequestPathname(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex === -1 ? url : url.slice(0, queryIndex);
+}
 
 function isFastifyBadRequestError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
@@ -176,7 +217,24 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       : new NeteaseSourceAdapter());
   const neteaseQrSessions = new Map<string, { userId: string; session: NeteaseQrLoginSession }>();
   const neteaseQrPollInFlight = new Map<string, Promise<unknown>>();
+  const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
+  const auth = createAuthController(deps.auth);
   const app = Fastify({ logger: deps.logger ?? false });
+
+  // 自托管鉴权拦截：在 onRequest 阶段（请求体解析前）执行，
+  // 路径前缀归一化小写比较，确保空 JSON 请求体与 /V1/* 均优先返回 401 UNAUTHORIZED
+  app.addHook('onRequest', async (request, reply) => {
+    if (!auth.enabled) {
+      return;
+    }
+    const normalizedPathname = getRequestPathname(request.url).toLowerCase();
+    if (!normalizedPathname.startsWith('/v1/') || PUBLIC_AUTH_PATHS.has(normalizedPathname)) {
+      return;
+    }
+    if (!auth.isRequestAuthenticated(request)) {
+      return sendError(reply, 401, 'UNAUTHORIZED', '未授权访问，请先登录');
+    }
+  });
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof ValidationError) {
@@ -222,7 +280,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return sendError(reply, 404, 'NOT_FOUND', '请求的接口不存在');
   });
 
-  // 健康探活（验证存储连通性）
+  // 健康探活（始终公开，供 Docker HEALTHCHECK 探活，不泄露敏感信息）
   app.get('/health', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     deps.vaultStore.listAccounts(userId);
@@ -230,6 +288,76 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       status: 'ok',
       database: 'connected',
       timestamp: Date.now()
+    });
+  });
+
+  // 查询鉴权模式与当前会话状态
+  app.get('/v1/auth/status', async (request, reply) => {
+    return reply.send({
+      authEnabled: auth.enabled,
+      authenticated: auth.isRequestAuthenticated(request),
+      mode: auth.mode
+    });
+  });
+
+  // 管理员口令登录（timingSafeEqual + 失败速率限制 + 签名 HttpOnly Cookie & Bearer Token）
+  app.post('/v1/auth/login', async (request, reply) => {
+    if (!auth.enabled) {
+      return reply.send({
+        authEnabled: false,
+        authenticated: true,
+        mode: auth.mode,
+        token: null,
+        expiresAt: null
+      });
+    }
+
+    const clientKey = request.ip || 'unknown';
+    const limit = auth.checkLoginRateLimit(clientKey);
+    if (!limit.allowed) {
+      reply.header('Retry-After', String(limit.retryAfterSeconds));
+      return sendError(
+        reply,
+        429,
+        'RATE_LIMITED',
+        `登录失败次数过多，请在 ${limit.retryAfterSeconds} 秒后重试`
+      );
+    }
+
+    const body = parseOrThrow(authLoginRequestSchema.safeParse(request.body));
+    if (!auth.verifyPassword(body.password)) {
+      const updatedLimit = auth.recordLoginFailure(clientKey);
+      if (!updatedLimit.allowed) {
+        reply.header('Retry-After', String(updatedLimit.retryAfterSeconds));
+        return sendError(
+          reply,
+          429,
+          'RATE_LIMITED',
+          `登录失败次数过多，请在 ${updatedLimit.retryAfterSeconds} 秒后重试`
+        );
+      }
+      return sendError(reply, 401, 'UNAUTHORIZED', '管理员口令错误');
+    }
+
+    auth.clearLoginFailures(clientKey);
+    const session = auth.issueSession();
+    auth.setSessionCookie(reply, session);
+    return reply.send({
+      authEnabled: true,
+      authenticated: true,
+      mode: auth.mode,
+      token: session.token,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  // 登出并吊销当前会话
+  app.post('/v1/auth/logout', async (request, reply) => {
+    auth.revokeRequestSession(request);
+    auth.clearSessionCookie(reply);
+    return reply.send({
+      ok: true,
+      authenticated: false
     });
   });
 
@@ -919,6 +1047,351 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         valid: false,
         accountLabel: null,
         reason: 'Apple Music 授权已过期，请重新连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      connection: toPublicConnection(updated)
+    });
+  });
+
+  // 启动 Spotify OAuth2 PKCE 授权会话（生成授权 URL 与一次性 state，绑定 userId）
+  app.post('/v1/connections/spotify/oauth/start', (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyOauthStartRequestSchema.safeParse(request.body));
+    const now = Date.now();
+
+    // 清理过期 state
+    for (const [key, entry] of spotifyOauthStates.entries()) {
+      if (entry.expiresAt <= now) {
+        spotifyOauthStates.delete(key);
+      }
+    }
+
+    const state = randomBytes(16).toString('hex');
+    const pkce = createSpotifyPkcePair();
+    const expiresAt = now + SPOTIFY_OAUTH_STATE_TTL_MS;
+
+    const stateEntry: SpotifyOauthStateEntry = {
+      userId,
+      clientId: body.clientId,
+      redirectUri: body.redirectUri,
+      codeVerifier: pkce.codeVerifier,
+      expiresAt
+    };
+    if (body.clientSecret !== undefined) {
+      stateEntry.clientSecret = body.clientSecret;
+    }
+    if (body.market !== undefined) {
+      stateEntry.market = body.market;
+    }
+    if (body.apiBaseUrl !== undefined) {
+      stateEntry.apiBaseUrl = body.apiBaseUrl;
+    }
+    if (body.accountsBaseUrl !== undefined) {
+      stateEntry.accountsBaseUrl = body.accountsBaseUrl;
+    }
+    spotifyOauthStates.set(state, stateEntry);
+
+    const authUrl = buildSpotifyAuthUrl({
+      clientId: body.clientId,
+      redirectUri: body.redirectUri,
+      state,
+      codeChallenge: pkce.codeChallenge,
+      scope: body.scope,
+      accountsBaseUrl: body.accountsBaseUrl,
+      showDialog: body.showDialog
+    });
+
+    return reply.send({
+      state,
+      authUrl,
+      expiresAt
+    });
+  });
+
+  // 处理 Spotify OAuth2 回调：校验一次性 state 与 userId、换取 Token、探活并加密落盘
+  app.post('/v1/connections/spotify/oauth/callback', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyOauthCallbackRequestSchema.safeParse(request.body));
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    const entry = spotifyOauthStates.get(body.state);
+    if (!entry || entry.userId !== userId || entry.expiresAt <= Date.now()) {
+      if (entry && entry.expiresAt <= Date.now()) {
+        spotifyOauthStates.delete(body.state);
+      }
+      throw new ValidationError('Spotify OAuth state 无效或已过期，请重新发起授权');
+    }
+    // 一次性消费 state，防止重放
+    spotifyOauthStates.delete(body.state);
+
+    const tokenResult = await exchangeSpotifyCode({
+      clientId: entry.clientId,
+      clientSecret: entry.clientSecret,
+      code: body.code,
+      redirectUri: entry.redirectUri,
+      codeVerifier: entry.codeVerifier,
+      accountsBaseUrl: entry.accountsBaseUrl,
+      fetchImpl: deps.spotifyOauthFetch
+    });
+
+    if (!tokenResult.refreshToken) {
+      throw new DomainError('UPSTREAM_ERROR', 'Spotify 授权响应未返回 refresh_token');
+    }
+
+    const serializedCredentials = serializeSpotifyCredentials({
+      clientId: entry.clientId,
+      clientSecret: entry.clientSecret,
+      accessToken: tokenResult.accessToken,
+      refreshToken: tokenResult.refreshToken,
+      expiresAt: tokenResult.expiresAt,
+      market: entry.market,
+      apiBaseUrl: entry.apiBaseUrl,
+      accountsBaseUrl: entry.accountsBaseUrl
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'spotify');
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'spotify',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'Spotify 授权验证未通过，请重新发起授权'
+      );
+    }
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
+    const verifiedAt = Date.now();
+    const saved = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: credentialsToSave,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      market: entry.market ?? null
+    });
+  });
+
+  // 直接导入已获取的 Spotify OAuth 凭据并校验加密落盘（响应绝不回显任何 Token/Secret）
+  app.post('/v1/connections/spotify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(spotifyConnectRequestSchema.safeParse(request.body));
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    let accessToken = body.accessToken;
+    let refreshToken = body.refreshToken;
+    let expiresAt = body.expiresAt;
+
+    if (expiresAt <= Date.now() + DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS) {
+      const refreshed = await refreshSpotifyToken({
+        clientId: body.clientId,
+        clientSecret: body.clientSecret,
+        refreshToken,
+        accountsBaseUrl: body.accountsBaseUrl,
+        fetchImpl: deps.spotifyOauthFetch
+      });
+      accessToken = refreshed.accessToken;
+      refreshToken = refreshed.refreshToken ?? refreshToken;
+      expiresAt = refreshed.expiresAt;
+    }
+
+    const serializedCredentials = serializeSpotifyCredentials({
+      clientId: body.clientId,
+      clientSecret: body.clientSecret,
+      accessToken,
+      refreshToken,
+      expiresAt,
+      market: body.market,
+      apiBaseUrl: body.apiBaseUrl,
+      accountsBaseUrl: body.accountsBaseUrl
+    });
+
+    const now = Date.now();
+    const existing = deps.vaultStore.getAccount(userId, 'spotify');
+    // 首次直连探活统一使用 'probe' 作为 id，确保探活期间若触发 401 自动刷新能把轮换后的新凭据交回本路由落盘
+    const probeAccount: DecryptedPlatformAccount = {
+      id: 'probe',
+      userId,
+      platform: 'spotify',
+      status: existing?.status ?? 'disconnected',
+      credentials: serializedCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: existing?.lastVerifiedAt ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    let credentialsToSave = serializedCredentials;
+    const checkResult =
+      spotifyAdapter instanceof SpotifyTargetAdapter
+        ? await spotifyAdapter.checkAuthWithRefresh(probeAccount)
+        : await spotifyAdapter.checkAuth(probeAccount);
+    if (!checkResult.valid) {
+      return sendError(
+        reply,
+        401,
+        'AUTH_EXPIRED',
+        'Spotify 授权验证未通过，请检查凭据是否有效'
+      );
+    }
+    if (
+      'updatedCredentials' in checkResult &&
+      typeof checkResult.updatedCredentials === 'string'
+    ) {
+      credentialsToSave = checkResult.updatedCredentials;
+    }
+    const verifiedAt = Date.now();
+    const saved = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: credentialsToSave,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: verifiedAt,
+      now: verifiedAt
+    });
+    if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+      spotifyAdapter.invalidateAccountCache(userId, saved.id);
+    }
+
+    return reply.send({
+      connection: toPublicConnection(saved),
+      accountLabel: checkResult.accountLabel,
+      market: body.market ?? null
+    });
+  });
+
+  // 重测已保存的 Spotify 凭据健康状态（乐观版本防迟到 verify 回滚新凭据，同时区分自身刷新与外部重连）
+  app.post('/v1/connections/spotify/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'spotify');
+    if (!account) {
+      throw new NotFoundError('Spotify 账号未连接');
+    }
+
+    const spotifyAdapter = targetAdapters.get('spotify');
+    if (!spotifyAdapter) {
+      throw new DomainError('TARGET_ADAPTER_UNAVAILABLE', '当前未注册 Spotify 目标适配器');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    let selfRefreshedCredentials: string | undefined;
+    try {
+      const checkResult =
+        spotifyAdapter instanceof SpotifyTargetAdapter
+          ? await spotifyAdapter.checkAuthWithRefresh(account)
+          : await spotifyAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+      if (
+        'updatedCredentials' in checkResult &&
+        typeof checkResult.updatedCredentials === 'string'
+      ) {
+        selfRefreshedCredentials = checkResult.updatedCredentials;
+      }
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+
+    const latest = deps.vaultStore.getAccount(userId, 'spotify');
+    if (!latest) {
+      return reply.send({
+        valid: false,
+        stale: true,
+        accountLabel: null,
+        reason: '账号状态已变更，已忽略过期的校验结果',
+        connection: null
+      });
+    }
+
+    const matchesOriginalSnapshot =
+      latest.id === snapshotId &&
+      latest.updatedAt === snapshotUpdatedAt &&
+      latest.credentials === snapshotCredentials;
+    const matchesSelfRefresh =
+      selfRefreshedCredentials !== undefined &&
+      latest.id === snapshotId &&
+      latest.credentials === selfRefreshedCredentials;
+
+    // 仅当既非原始快照、也非本次 verify 自身触发的刷新结果时，才视为并发重连并放弃写回
+    if (!matchesOriginalSnapshot && !matchesSelfRefresh) {
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        reason: 'Spotify 授权已过期，请重新连接',
         connection: toPublicConnection(updated)
       });
     }
