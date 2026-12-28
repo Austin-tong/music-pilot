@@ -362,27 +362,43 @@ export class DefaultTrackResolver implements TrackResolver {
       return null;
     }
 
-    // 1) ISRC 精准一致：只要源曲目不是非官方剪辑（unofficial_clip），同版优先直接命中（0 token）
+    // 源曲目为非官方剪辑时，一律跳过 L2 直配交由 L3 Agent 裁决回退
+    if (sourceVariantKind === 'unofficial_clip') {
+      return null;
+    }
+
+    // 1) ISRC 精准一致：排除非官方剪辑候选，仅在同版候选唯一时 L2 直配（0 token）
     if (normalizedSourceIsrc) {
-      const isrcHit = candidates.find(
-        (candidate) => normalizeIsrc(candidate.isrc) === normalizedSourceIsrc
-      );
-      if (isrcHit) {
-        if (sourceVariantKind !== 'unofficial_clip') {
+      const isrcHits = candidates.filter((candidate) => {
+        if (normalizeIsrc(candidate.isrc) !== normalizedSourceIsrc) {
+          return false;
+        }
+        return (
+          detectVariantKind(candidate.title, candidate.album, candidate.variantKind) !==
+          'unofficial_clip'
+        );
+      });
+      if (isrcHits.length > 0) {
+        const sameVariantIsrcHits = isrcHits.filter(
+          (candidate) =>
+            detectVariantKind(candidate.title, candidate.album, candidate.variantKind) ===
+            sourceVariantKind
+        );
+        if (sameVariantIsrcHits.length === 1 && sameVariantIsrcHits[0]) {
           return {
-            track: isrcHit,
-            reason: `ISRC 精准直配命中 (${normalizedSourceIsrc})`
+            track: sameVariantIsrcHits[0],
+            reason:
+              sourceVariantKind === 'original'
+                ? `ISRC 精准直配命中 (${normalizedSourceIsrc})`
+                : `ISRC 同版精准直配命中 (${normalizedSourceIsrc}, ${sourceVariantKind})`
           };
         }
+        // 同码只有不同版本（如原版排在前面）或存在多条同码同版歧义，交由 L3 Agent 裁决
         return null;
       }
     }
 
     // 2) 标准化曲名 + 艺人 + 同版型唯一精确直配（涵盖 original/live/cover/remix/instrumental 等正式版本）
-    if (sourceVariantKind === 'unofficial_clip') {
-      return null;
-    }
-
     const sourceTitleNorm = normalizeText(sourceItem.title);
     const sourceArtistNorm = normalizeText(sourceItem.artist);
     if (!sourceTitleNorm || !sourceArtistNorm) {
@@ -395,7 +411,7 @@ export class DefaultTrackResolver implements TrackResolver {
         candidate.album,
         candidate.variantKind
       );
-      if (candidateVariant !== sourceVariantKind) {
+      if (candidateVariant === 'unofficial_clip' || candidateVariant !== sourceVariantKind) {
         return false;
       }
       return (

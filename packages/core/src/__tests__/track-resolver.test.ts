@@ -1053,4 +1053,245 @@ describe('DefaultTrackResolver 三级控本漏斗', () => {
       }
     });
   });
+
+  it('P1-1 回归：同 ISRC 多候选时按同版筛选（原版排在同码 Live 前仍命中 Live；仅原版无同码 Live 交由 L3）', async () => {
+    // 场景 1：原版与 Live 同 ISRC 且原版排在前面 -> L2 选中同码 Live（0 LLM token）
+    const { gateway: noCallLlm, calls: noCalls } = makeFakeLlm(() => {
+      throw new Error('同码存在唯一同版 Live 时不应调用 LLM');
+    });
+    const resolverNoCall = new DefaultTrackResolver({ vaultStore: vault, llmGateway: noCallLlm });
+    const sameIsrcLiveRes = await resolverNoCall.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-same-isrc-live',
+        title: '七里香 (Live)',
+        artist: '周杰伦',
+        album: '2004 Live',
+        isrc: 'TWK970400100',
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig-same-isrc',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'original'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-live-same-isrc',
+            title: '七里香 (Live)',
+            artist: '周杰伦',
+            album: '2004 Live',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'live'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(noCalls).toHaveLength(0);
+    expect(sameIsrcLiveRes.kind).toBe('matched');
+    if (sameIsrcLiveRes.kind === 'matched') {
+      expect(sameIsrcLiveRes.resolutionStage).toBe('deterministic');
+      expect(sameIsrcLiveRes.targetTrack.catalogTrackId).toBe('am-live-same-isrc');
+      expect(sameIsrcLiveRes.canonical.variantKind).toBe('live');
+      expect(sameIsrcLiveRes.sourceVariantKind).toBe('live');
+      expect(sameIsrcLiveRes.usage.inputTokens).toBe(0);
+    }
+
+    // 场景 2：Live 与原版同 ISRC 但目录里只有原版（无同码 Live）-> 交由 L3 Agent 裁决
+    const { gateway: fallbackLlm, calls: fallbackCalls } = makeFakeLlm(() => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: 't-isrc-mismatch-variant',
+          name: 'submit_resolution',
+          arguments: {
+            outcome: 'matched',
+            catalogTrackId: 'am-orig-only',
+            canonicalVariantKind: 'original',
+            sourceVariantKind: 'live',
+            reason: '同码目录仅存在原版，经 Agent 裁决回退原版'
+          }
+        }
+      ],
+      usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 35, outputTokens: 12, latencyMs: 5 }
+    }));
+    const resolverFallback = new DefaultTrackResolver({ vaultStore: vault, llmGateway: fallbackLlm });
+    const onlyOrigRes = await resolverFallback.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-same-isrc-only-orig',
+        title: '七里香 (Live)',
+        artist: '周杰伦',
+        album: '2004 Live',
+        isrc: 'TWK970400100',
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig-only',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(fallbackCalls).toHaveLength(1);
+    expect(onlyOrigRes.kind).toBe('matched');
+    if (onlyOrigRes.kind === 'matched') {
+      expect(onlyOrigRes.resolutionStage).toBe('agent');
+      expect(onlyOrigRes.targetTrack.catalogTrackId).toBe('am-orig-only');
+      expect(onlyOrigRes.sourceVariantKind).toBe('live');
+    }
+  });
+
+  it('P1-2 回归：无 hintVariantKind 时非官方剪辑/抖音变体特征优先于 remix/cover/live 并一律走 L3 原版回退', async () => {
+    expect(detectVariantKind('七里香 (抖音DJ慢摇剪辑)')).toBe('unofficial_clip');
+    expect(detectVariantKind('七里香 (抖音加速版剪辑)')).toBe('unofficial_clip');
+    expect(detectVariantKind('七里香 (快手片段)')).toBe('unofficial_clip');
+    expect(detectVariantKind('七里香 (慢速版)')).toBe('unofficial_clip');
+    expect(detectVariantKind('七里香 (DJ慢摇)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (Sped Up)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (Slowed + Reverb)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (Nightcore)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (TikTok Remix)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (0.8x)')).toBe('unofficial_clip');
+    expect(detectVariantKind('Song (1.2x)')).toBe('unofficial_clip');
+
+    const { gateway, calls } = makeFakeLlm((_req, idx) => ({
+      text: '',
+      stopReason: 'tool_use',
+      toolCalls: [
+        {
+          id: `t-clip-fallback-${idx}`,
+          name: 'submit_resolution',
+          arguments: {
+            outcome: 'matched',
+            catalogTrackId: 'am-orig',
+            canonicalVariantKind: 'original',
+            reason: '非官方剪辑经 L3 Agent 回退到正式原版'
+          }
+        }
+      ],
+      usage: { modelProvider: 'test-provider', modelId: 'test-model', inputTokens: 30, outputTokens: 10, latencyMs: 4 }
+    }));
+
+    const resolver = new DefaultTrackResolver({ vaultStore: vault, llmGateway: gateway });
+
+    // 无 hint：抖音DJ慢摇剪辑，即使误标原版 ISRC 也走 L3
+    const djClipRes = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-no-hint-dj-clip',
+        title: '七里香 (抖音DJ慢摇剪辑)',
+        artist: '周杰伦',
+        album: null,
+        isrc: 'TWK970400100',
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: 'TWK970400100',
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(djClipRes.kind).toBe('matched');
+    if (djClipRes.kind === 'matched') {
+      expect(djClipRes.resolutionStage).toBe('agent');
+      expect(djClipRes.sourceVariantKind).toBe('unofficial_clip');
+      expect(djClipRes.targetTrack.catalogTrackId).toBe('am-orig');
+      expect(djClipRes.canonical.variantKind).toBe('original');
+    }
+
+    // 无 hint：抖音加速版剪辑，即使目录里存在同名剪辑也绝不在 L2 直配
+    const spedClipRes = await resolver.resolve(
+      {
+        platform: 'qishui',
+        platformTrackId: 'qs-no-hint-sped-clip',
+        title: '七里香 (抖音加速版剪辑)',
+        artist: '周杰伦',
+        album: null,
+        isrc: null,
+        durationMs: null,
+        url: null
+      },
+      makeFakeTarget(() =>
+        Promise.resolve([
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-same-clip',
+            title: '七里香 (抖音加速版剪辑)',
+            artist: '周杰伦',
+            album: null,
+            releaseYear: 2025,
+            isrc: null,
+            url: null,
+            variantKind: 'unofficial_clip'
+          },
+          {
+            platform: 'apple_music',
+            catalogTrackId: 'am-orig',
+            title: '七里香',
+            artist: '周杰伦',
+            album: '七里香',
+            releaseYear: 2004,
+            isrc: null,
+            url: null,
+            variantKind: 'original'
+          }
+        ])
+      ),
+      account,
+      { userId: USER_ID, allowAgentFallback: true }
+    );
+
+    expect(spedClipRes.kind).toBe('matched');
+    if (spedClipRes.kind === 'matched') {
+      expect(spedClipRes.resolutionStage).toBe('agent');
+      expect(spedClipRes.sourceVariantKind).toBe('unofficial_clip');
+      expect(spedClipRes.targetTrack.catalogTrackId).toBe('am-orig');
+      expect(spedClipRes.canonical.variantKind).toBe('original');
+    }
+
+    expect(calls).toHaveLength(2);
+  });
 });

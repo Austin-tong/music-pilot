@@ -805,7 +805,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
 
     // 4) AI 开关关闭态：隐藏 AI 模型服务摘要行；未配置首次打开自动弹出 Sheet
     expect(container.textContent).not.toContain('AI 模型服务');
-    const aiSwitch = container.querySelector('button[role="switch"][aria-label="AI 疑难翻唱识别"]') as HTMLButtonElement;
+    const aiSwitch = container.querySelector('button[role="switch"][aria-label="AI 智能版本识别"]') as HTMLButtonElement;
     await act(async () => {
       aiSwitch.click();
     });
