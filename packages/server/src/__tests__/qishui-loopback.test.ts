@@ -669,4 +669,211 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('手动粘贴 Cookie 兜底 POST /v1/connections/qishui：整段 Cookie 与纯 sessionid 校验通过加密落盘建基线、零明文泄露', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'mp-qishui-manual-connect-'));
+    tempDirs.push(tempDir);
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    const fullCookieSecret = 'manual_full_session_secret_8899';
+    const bareSessionSecret = 'manual_bare_session_secret_7766';
+    const capturedCookies: string[] = [];
+
+    const qsFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      );
+      const headers = new Headers(init?.headers);
+      const cookieHeader = headers.get('cookie') ?? '';
+      capturedCookies.push(cookieHeader);
+
+      if (url.pathname === '/luna/pc/me') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status_code: 0,
+              my_info: { id: '998877', nickname: '手动连接测试号' }
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.pathname === '/luna/pc/user/collection/mixed') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status_code: 0,
+              has_more: false,
+              next_cursor: null,
+              mixed_collections: [
+                {
+                  playable: {
+                    id: 'anchor-100',
+                    name: '基线老歌',
+                    artists: [{ name: '歌手' }],
+                    album: { name: '专辑' },
+                    duration: 180
+                  }
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('', { status: 404 }));
+    }) as unknown as typeof fetch;
+
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qsFetch });
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiSourceAdapter,
+      dataDir: tempDir
+    });
+
+    try {
+      // 1. 整段 Cookie（带误粘 Cookie: 前缀和首尾空白）
+      const res1 = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: {
+          cookie: `  Cookie: sessionid=${fullCookieSecret}; sid_tt=manual_sid_tt_1122  `
+        }
+      });
+      expect(res1.statusCode).toBe(200);
+      expect(res1.body).not.toContain(fullCookieSecret);
+      expect(res1.body).not.toContain('manual_sid_tt_1122');
+      const body1 = res1.json<{
+        accountLabel: string;
+        baselineEstablished: boolean;
+        connection: { status: string; cursor: string | null };
+      }>();
+      expect(body1.accountLabel).toBe('手动连接测试号');
+      expect(body1.baselineEstablished).toBe(true);
+      expect(body1.connection.status).toBe('connected');
+      expect(body1.connection.cursor).toBeTruthy();
+
+      const stored1 = vaultStore.listAccounts('local-user').find((a) => a.platform === 'qishui');
+      expect(stored1?.encryptedCredentials.startsWith('v1:')).toBe(true);
+      expect(stored1?.encryptedCredentials).not.toContain(fullCookieSecret);
+      // 仅建立基线，绝不倒灌历史曲目
+      expect(vaultStore.queryTracks({ userId: 'local-user' }).total).toBe(0);
+      expect(capturedCookies[0]).toBe(`sessionid=${fullCookieSecret}; sid_tt=manual_sid_tt_1122`);
+
+      // 2. 纯 sessionid 值自动规范化为 sessionid=<val>
+      const res2 = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: {
+          cookie: bareSessionSecret
+        }
+      });
+      expect(res2.statusCode).toBe(200);
+      expect(res2.body).not.toContain(bareSessionSecret);
+      expect(capturedCookies[capturedCookies.length - 1]).toBe(`sessionid=${bareSessionSecret}`);
+      const stored2 = vaultStore.listAccounts('local-user').find((a) => a.platform === 'qishui');
+      expect(stored2?.encryptedCredentials.startsWith('v1:')).toBe(true);
+      expect(stored2?.encryptedCredentials).not.toContain(bareSessionSecret);
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
+  it('手动粘贴 Cookie 兜底安全与异常门禁：401 无效不写库、503 转 502 不写库、未登录 401、控制字符 400', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1234567890abcdef1234567890abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    let nextStatus = 401;
+    const qsFetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ status_code: nextStatus }), { status: nextStatus })
+      )
+    ) as unknown as typeof fetch;
+    const qishuiSourceAdapter = new QishuiSourceAdapter({ fetchImpl: qsFetch });
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiSourceAdapter
+    });
+
+    const authedApp = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiSourceAdapter,
+      auth: { adminPassword: 'strong-admin-password' }
+    });
+
+    try {
+      // 1. 非法控制字符注入返回 400
+      const badCtrl = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { cookie: 'sessionid=abc\r\nX-Injected: 1' }
+      });
+      expect(badCtrl.statusCode).toBe(400);
+      expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+
+      // 2. 上游 401 无效凭据返回 401 且不写库
+      nextStatus = 401;
+      const badCred = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { cookie: 'sessionid=invalid_secret_token' }
+      });
+      expect(badCred.statusCode).toBe(401);
+      expect(badCred.body).not.toContain('invalid_secret_token');
+      expect(badCred.json<{ error: { message: string } }>().error.message).toBe(
+        '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+      );
+      expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+
+      // 3. 上游 503 瞬态故障返回 502 且不写库
+      nextStatus = 503;
+      const upstreamErr = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { cookie: 'sessionid=transient_secret_token' }
+      });
+      expect(upstreamErr.statusCode).toBe(502);
+      expect(upstreamErr.body).not.toContain('transient_secret_token');
+      expect(vaultStore.getAccount('local-user', 'qishui')).toBeNull();
+
+      // 4. 管理员口令模式下未登录返回 401
+      const unauth = await authedApp.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { cookie: 'sessionid=should_not_pass' }
+      });
+      expect(unauth.statusCode).toBe(401);
+    } finally {
+      await authedApp.close();
+      await app.close();
+      vaultStore.close();
+    }
+  });
 });

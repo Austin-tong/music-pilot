@@ -283,6 +283,20 @@ export class MusicPilotApi {
     });
   }
 
+  connectQishui(payload: {
+    cookie: string;
+  }): Promise<{
+    connection: PublicConnectionView;
+    accountLabel: string | null;
+    baselineEstablished?: boolean;
+    baselineWarning?: string | null;
+  }> {
+    return this.request('/v1/connections/qishui', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
   connectAppleMusic(payload: {
     developerToken: string;
     mediaUserToken: string;

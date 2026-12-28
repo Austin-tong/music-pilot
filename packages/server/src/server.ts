@@ -24,7 +24,10 @@ import {
 import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
+  extractSessionIdFromCookie,
+  generateDeviceIdentity,
   isQishuiDeviceIdentity,
+  loadOrCreateQishuiDeviceIdentity,
   parseQishuiCredentials,
   serializeQishuiCredentials,
   type QishuiDeviceIdentity,
@@ -84,6 +87,7 @@ import {
   paginationQuerySchema,
   patchLlmSettingsRequestSchema,
   patchSettingsRequestSchema,
+  qishuiConnectRequestSchema,
   qishuiImportHistorySchema,
   qqConnectRequestSchema,
   qqImportHistorySchema,
@@ -1146,6 +1150,152 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       accountLabel,
       latencyMs,
       connection: toPublicConnection(updated)
+    });
+  });
+
+  // 手动粘贴汽水音乐 Cookie / sessionid 兜底连接（先真实验证，再加密落盘与建基线；绝不回显明文）
+  app.post('/v1/connections/qishui', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qishuiConnectRequestSchema.safeParse(request.body ?? {}));
+
+    const rawInput = body.cookie;
+    const isBareSessionId = !rawInput.includes('=') && !rawInput.includes(';');
+    const normalizedCookie = isBareSessionId ? `sessionid=${rawInput}` : rawInput;
+    const sessionId = isBareSessionId
+      ? rawInput
+      : extractSessionIdFromCookie(normalizedCookie);
+
+    if (!sessionId) {
+      throw new ValidationError('未能识别有效的汽水音乐 sessionid，请检查后重新粘贴');
+    }
+
+    const existing = deps.vaultStore.getAccount(userId, 'qishui');
+    const parsedDevice = existing
+      ? parseQishuiCredentials(existing.credentials)?.device
+      : undefined;
+    const device: QishuiDeviceIdentity = isQishuiDeviceIdentity(parsedDevice)
+      ? parsedDevice
+      : deps.dataDir
+        ? loadOrCreateQishuiDeviceIdentity(deps.dataDir)
+        : generateDeviceIdentity();
+
+    const now = Date.now();
+    const plaintextCredentials = serializeQishuiCredentials({
+      sessionId,
+      cookie: normalizedCookie,
+      device,
+      expiresAt: null
+    });
+
+    const probeAccount: DecryptedPlatformAccount = {
+      id: existing?.id ?? 'probe',
+      userId,
+      platform: 'qishui',
+      status: 'connected',
+      credentials: plaintextCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
+
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await qishuiSourceAdapter.checkAuth(probeAccount);
+      if (!checkResult.valid) {
+        return sendError(
+          reply,
+          401,
+          'AUTH_EXPIRED',
+          '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+        );
+      }
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (error instanceof AuthExpiredError) {
+        return sendError(
+          reply,
+          401,
+          'AUTH_EXPIRED',
+          '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+        );
+      }
+      if (error instanceof RateLimitedError) {
+        return sendError(reply, 429, error.code, '汽水音乐请求触发限流，请稍后重试');
+      }
+      if (error instanceof DomainError && error.code === 'UPSTREAM_TIMEOUT') {
+        return sendError(reply, 504, error.code, '汽水音乐校验超时，请稍后重试');
+      }
+      request.log.warn(
+        {
+          platform: 'qishui',
+          stage: 'manual_connect_verify',
+          errorCode: error instanceof DomainError ? error.code : 'UPSTREAM_ERROR'
+        },
+        '汽水音乐手动凭证校验失败'
+      );
+      return sendError(
+        reply,
+        502,
+        'UPSTREAM_ERROR',
+        '汽水音乐校验服务暂时不可用，请稍后重试'
+      );
+    }
+
+    // 校验通过后再落盘：保留既有基线游标；若尚无基线则与扫码确认一致仅建基线（绝不倒灌历史曲目）
+    let account = deps.vaultStore.saveAccount({
+      id: existing?.id,
+      userId,
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials,
+      cursor: existing?.cursor ?? null,
+      lastVerifiedAt: now,
+      now
+    });
+
+    let baselineEstablished = Boolean(existing?.cursor);
+    let baselineWarning: string | null = null;
+    if (!existing?.cursor) {
+      try {
+        const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
+        if (decrypted) {
+          const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
+          account = deps.vaultStore.saveAccount({
+            id: account.id,
+            userId,
+            platform: 'qishui',
+            status: 'connected',
+            plaintextCredentials,
+            cursor: baseline.nextCursor,
+            lastVerifiedAt: now,
+            now
+          });
+          baselineEstablished = true;
+        }
+      } catch (error) {
+        const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';
+        const safeMsg =
+          error instanceof DomainError ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
+        baselineWarning = safeMsg;
+        request.log.warn(
+          {
+            platform: 'qishui',
+            stage: 'manual_connect_baseline',
+            errorCode: safeCode
+          },
+          '汽水手动连接后建立基线失败'
+        );
+      }
+    }
+
+    deps.syncScheduler?.resumeSource('qishui');
+
+    return reply.send({
+      connection: toPublicConnection(account),
+      accountLabel,
+      baselineEstablished,
+      baselineWarning
     });
   });
 

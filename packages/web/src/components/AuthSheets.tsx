@@ -494,6 +494,11 @@ export function QishuiAuthSheet({
   const [qrState, setQrState] = useState<QrUiState>('waiting');
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
+  const [manualOpen, setManualOpen] = useState<boolean>(false);
+  const [risk2046Triggered, setRisk2046Triggered] = useState<boolean>(false);
+  const [manualCookie, setManualCookie] = useState<string>('');
+  const [manualError, setManualError] = useState<string>('');
+  const [manualBusy, setManualBusy] = useState<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
 
   const stopPolling = () => {
@@ -532,6 +537,10 @@ export function QishuiAuthSheet({
           stopPolling();
           setQrState('failed');
           setStatusMessage(sanitizeErrorMessage(res.message, '扫码未能完成，请重新生成二维码再试'));
+          if (res.message.includes('2046')) {
+            setRisk2046Triggered(true);
+            setManualOpen(true);
+          }
           return;
         }
         if (res.cooling) {
@@ -581,6 +590,11 @@ export function QishuiAuthSheet({
       stopPolling();
       return;
     }
+    setManualOpen(false);
+    setRisk2046Triggered(false);
+    setManualCookie('');
+    setManualError('');
+    setManualBusy(false);
     void startQr(false);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -611,6 +625,33 @@ export function QishuiAuthSheet({
       onToast('二维码图片已保存到手机相册');
     } catch {
       onToast('请长按二维码图片手动保存到相册', 'error');
+    }
+  };
+
+  const handleSaveManualCookie = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (manualBusy) return;
+    if (!manualCookie.trim()) {
+      setManualError('请粘贴汽水音乐 Cookie 或 sessionid。');
+      return;
+    }
+    setManualBusy(true);
+    setManualError('');
+    try {
+      await api.connectQishui({ cookie: manualCookie });
+      stopPolling();
+      setManualCookie('');
+      onToast('汽水音乐凭证已验证并保存');
+      await onConnected();
+      onClose();
+    } catch (err) {
+      setManualError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '汽水音乐凭证无效或已过期，请检查后重新粘贴')
+          : '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+      );
+    } finally {
+      setManualBusy(false);
     }
   };
 
@@ -817,6 +858,83 @@ export function QishuiAuthSheet({
               </div>
             )}
           </div>
+        </div>
+
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ paddingLeft: 2, minHeight: isMobile ? 44 : undefined }}
+            aria-expanded={manualOpen}
+            onClick={() => setManualOpen((prev) => !prev)}
+          >
+            高级：扫码触发安全验证？手动填入凭证 {manualOpen ? '▴' : '▾'}
+          </button>
+
+          {manualOpen ? (
+            <form
+              className="inline-panel"
+              style={{ marginTop: 6, paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}
+              onSubmit={(event) => void handleSaveManualCookie(event)}
+            >
+              {risk2046Triggered ? (
+                <div className="notice-box notice-warm" role="alert">
+                  <WarnIcon />
+                  <div>
+                    <strong>扫码触发了平台二次验证</strong>
+                    <div style={{ marginTop: 3 }}>
+                      汽水音乐风控拦截了本次扫码（错误码 2046），可稍后重试扫码，或在下方粘贴手动凭证完成连接。
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              <label
+                htmlFor="qishui-manual-cookie"
+                style={{ fontSize: 13, fontWeight: 600, color: 'var(--mp-fg-primary)' }}
+              >
+                手动粘贴汽水音乐登录凭证
+              </label>
+              <div
+                style={{
+                  fontSize: 12,
+                  lineHeight: 1.45,
+                  color: 'var(--mp-fg-secondary)'
+                }}
+              >
+                支持整段 Cookie 或仅 sessionid=...，仅加密保存、绝不回显明文
+              </div>
+              <input
+                id="qishui-manual-cookie"
+                type="password"
+                autoComplete="off"
+                className="inp mono"
+                style={{ fontSize: 12, minHeight: isMobile ? 44 : undefined }}
+                placeholder="粘贴 Cookie 或 sessionid..."
+                value={manualCookie}
+                onChange={(event) => {
+                  setManualCookie(event.target.value);
+                  setManualError('');
+                }}
+              />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="submit"
+                  className="btn-pri"
+                  style={{ minHeight: isMobile ? 44 : undefined }}
+                  disabled={manualBusy}
+                >
+                  {manualBusy ? '正在验证...' : '验证并保存'}
+                </button>
+              </div>
+              {manualError ? (
+                <div className="notice-box notice-err" role="alert">
+                  <WarnIcon />
+                  <div>{manualError}</div>
+                </div>
+              ) : null}
+            </form>
+          ) : null}
         </div>
       </div>
     </div>

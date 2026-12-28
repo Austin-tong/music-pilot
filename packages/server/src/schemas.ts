@@ -81,6 +81,18 @@ export const qrSessionIdParamsSchema = z.object({
   sessionId: nonEmptyText
 });
 
+export const qishuiConnectRequestSchema = z.object({
+  cookie: z
+    .string()
+    .transform((raw) => raw.trim())
+    .refine(
+      (value) => !/[\r\n\0]/.test(value),
+      '凭证包含非法控制字符，请重新复制单行 Cookie 或 sessionid'
+    )
+    .transform((value) => value.replace(/^cookie:\s*/i, '').trim())
+    .refine((value) => value.length > 0, '请粘贴汽水音乐 Cookie 或 sessionid')
+});
+
 function isValidRealPastOrTodayDate(dateStr: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!match) {

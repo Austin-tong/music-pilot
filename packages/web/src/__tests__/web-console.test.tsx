@@ -1097,4 +1097,191 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       vi.useRealTimers();
     }
   });
+
+  it('汽水手动 Cookie 兜底：默认折叠不暴露 2046、遇 2046 自动展开暖黄提示条、失败保留输入、成功关闭并弹 Toast', async () => {
+    vi.useFakeTimers();
+    let connectCallCount = 0;
+    let lastPostedBody: string | null = null;
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-sess-fallback-2046',
+              qrUrl: 'https://api.qishui.com/qr/2046',
+              qrImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              expiresAt: Date.now() + 180_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/qs-sess-fallback-2046') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'failed',
+              message: '汽水触发风控二次验证（2046）'
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'POST') {
+        connectCallCount += 1;
+        lastPostedBody = typeof init.body === 'string' ? init.body : null;
+        if (connectCallCount === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 'AUTH_EXPIRED',
+                  message: '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+                }
+              }),
+              { status: 401 }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              connection: {
+                id: 'acc-qs-1',
+                platform: 'qishui',
+                status: 'connected',
+                cursor: 'cursor-1',
+                lastVerifiedAt: Date.now(),
+                updatedAt: Date.now()
+              },
+              accountLabel: '测试用户',
+              baselineEstablished: true
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      const api = new MusicPilotApi({ fetchImpl });
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      // 1. 默认折叠且未出错时不暴露 2046
+      const initialDialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+      expect(initialDialog).toContain('高级：扫码触发安全验证？手动填入凭证 ▾');
+      expect(initialDialog).not.toContain('2046');
+      expect(container.querySelector('#qishui-manual-cookie')).toBeNull();
+
+      // 2. 收到 2046 失败响应自动展开暖黄提示条
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_100);
+      });
+      const expandedDialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+      expect(expandedDialog).toContain('高级：扫码触发安全验证？手动填入凭证 ▴');
+      expect(expandedDialog).toContain('扫码触发了平台二次验证');
+      expect(expandedDialog).toContain(
+        '汽水音乐风控拦截了本次扫码（错误码 2046），可稍后重试扫码，或在下方粘贴手动凭证完成连接。'
+      );
+      expect(expandedDialog).toContain('手动粘贴汽水音乐登录凭证');
+      expect(expandedDialog).toContain('支持整段 Cookie 或仅 sessionid=...，仅加密保存、绝不回显明文');
+
+      // 3. 提交无效凭证失败：保留用户输入并在表单下方内联报错
+      const input = container.querySelector('#qishui-manual-cookie') as HTMLInputElement;
+      const submitBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('验证并保存')
+      ) as HTMLButtonElement;
+
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'sessionid=bad_cookie');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        submitBtn.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(input.value).toBe('sessionid=bad_cookie');
+      expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+        '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+      );
+
+      // 4. 提交有效凭证成功：调用 POST /v1/connections/qishui、关闭 Sheet 并弹 Toast
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'sessionid=good_cookie');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        submitBtn.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(connectCallCount).toBe(2);
+      expect(lastPostedBody).toBe(JSON.stringify({ cookie: 'sessionid=good_cookie' }));
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      expect(container.textContent).toContain('汽水音乐凭证已验证并保存');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
