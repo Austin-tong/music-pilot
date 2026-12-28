@@ -519,4 +519,124 @@ describe('LLM 加密热重载配置与 Apple Music 一键网页登录 HTTP 路�
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('回归 L1 扩展契约：qishui/verify 返回延迟、import-history 支持 range=since+since 日期过滤、GET /v1/settings 返回 presets[]', async () => {
+    const cipher = createTestCipher();
+    const store = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore: store });
+    const fakeQishui = {
+      id: 'qishui' as const,
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'qs-demo', expiresAt: null }),
+      fetchLikesSince: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false }),
+      fetchAllLikesPaged: () => Promise.resolve({ items: [], nextCursor: null, hasMore: false }),
+      fetchHistoryBatch: () =>
+        Promise.resolve({
+          items: [
+            {
+              platform: 'qishui' as const,
+              platformTrackId: 'old-1',
+              title: '旧歌',
+              artist: 'A',
+              album: null,
+              isrc: null,
+              durationMs: 180_000,
+              url: null,
+              collectedAt: Date.parse('2025-12-01T00:00:00.000Z')
+            },
+            {
+              platform: 'qishui' as const,
+              platformTrackId: 'new-1',
+              title: '新歌',
+              artist: 'B',
+              album: null,
+              isrc: null,
+              durationMs: 180_000,
+              url: null,
+              collectedAt: Date.parse('2026-06-15T00:00:00.000Z')
+            }
+          ],
+          nextCursor: null,
+          hasMore: false,
+          total: 2
+        })
+    };
+    const fakeTarget = {
+      id: 'apple_music' as const,
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'cn', expiresAt: null }),
+      searchCatalog: () => Promise.resolve([]),
+      addToLibrary: () => Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: 'am-x' })
+    };
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver,
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: fakeTarget }
+    });
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      qishuiSourceAdapter: fakeQishui as unknown as import('../../../adapters/qishui/src/index.js').QishuiSourceAdapter
+    });
+
+    try {
+      store.saveAccount({
+        userId: 'local-user',
+        platform: 'qishui',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          sessionId: 'sid',
+          cookie: 'sessionid=sid',
+          device: { deviceId: '1', installId: '2', aid: '386088' }
+        }),
+        now: Date.now()
+      });
+      store.saveAccount({
+        userId: 'local-user',
+        platform: 'apple_music',
+        status: 'connected',
+        plaintextCredentials: '{}',
+        now: Date.now()
+      });
+
+      const settingsRes = await app.inject({ method: 'GET', url: '/v1/settings' });
+      expect(settingsRes.statusCode).toBe(200);
+      const settingsJson = settingsRes.json<{ presets: Array<{ id: string }> }>();
+      expect(settingsJson.presets.map((p) => p.id)).toEqual([
+        'deepseek',
+        'openai',
+        'gemini',
+        'anthropic',
+        'ollama',
+        'custom'
+      ]);
+
+      const verifyRes = await app.inject({ method: 'POST', url: '/v1/connections/qishui/verify' });
+      expect(verifyRes.statusCode).toBe(200);
+      expect(verifyRes.json<{ valid: boolean; latencyMs: number }>()).toMatchObject({
+        valid: true
+      });
+      expect(typeof verifyRes.json<{ latencyMs: number }>().latencyMs).toBe('number');
+
+      const missingSinceRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { range: 'since' }
+      });
+      expect(missingSinceRes.statusCode).toBe(400);
+
+      const sinceRes = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { range: 'since', since: '2026-06-01', dryRun: true }
+      });
+      expect(sinceRes.statusCode).toBe(200);
+      expect(sinceRes.json<{ importedCount: number; filterMode: string }>()).toMatchObject({
+        importedCount: 1,
+        filterMode: 'timestamp'
+      });
+    } finally {
+      await app.close();
+      store.close();
+    }
+  });
 });

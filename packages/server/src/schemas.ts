@@ -81,18 +81,34 @@ export const qrSessionIdParamsSchema = z.object({
   sessionId: nonEmptyText
 });
 
-export const qishuiImportHistorySchema = z.object({
-  page: z.number().int().min(1).max(500).default(1),
-  pageSize: z.number().int().min(1).max(100).default(50),
-  cursor: z.string().trim().min(1).nullable().optional(),
-  targetPlatform: platformIdSchema.optional(),
-  range: z.enum(['3m', '1y', 'all']).optional(),
-  sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
-  limit: z.number().int().min(1).max(200).optional(),
-  dryRun: z.boolean().optional(),
-  allowAgentFallback: z.boolean().optional(),
-  maxAgentTurns: z.number().int().min(1).max(10).optional()
-});
+export const qishuiImportHistorySchema = z
+  .object({
+    page: z.number().int().min(1).max(500).default(1),
+    pageSize: z.number().int().min(1).max(100).default(50),
+    cursor: z.string().trim().min(1).nullable().optional(),
+    targetPlatform: platformIdSchema.optional(),
+    range: z.enum(['3m', '1y', 'all', 'since']).optional(),
+    since: z
+      .string()
+      .trim()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, '起始日期格式应为 YYYY-MM-DD')
+      .optional(),
+    sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    dryRun: z.boolean().optional(),
+    allowAgentFallback: z.boolean().optional(),
+    maxAgentTurns: z.number().int().min(1).max(10).optional()
+  })
+  .refine(
+    (data) =>
+      data.range !== 'since' ||
+      Boolean(data.since) ||
+      (data.sinceTimestamp !== undefined && data.sinceTimestamp !== null),
+    {
+      message: '选择从指定日期起时必须提供起始日期',
+      path: ['since']
+    }
+  );
 
 export const targetSearchParamsSchema = z.object({
   platform: nonEmptyText

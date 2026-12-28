@@ -67,6 +67,7 @@ import {
   type ServerAuthOptions
 } from './auth.js';
 import {
+  LLM_PRESETS,
   createHotReloadLlmGateway,
   redactSecretText,
   type HotReloadLlmGatewayController
@@ -712,7 +713,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       autoSyncEnabled: settings.autoSyncEnabled,
       aiFallbackEnabled: settings.aiFallbackEnabled,
       aiConfigured,
-      llmConfig
+      llmConfig,
+      presets: LLM_PRESETS
     });
   });
 
@@ -731,7 +733,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       autoSyncEnabled: updated.autoSyncEnabled,
       aiFallbackEnabled: updated.aiFallbackEnabled,
       aiConfigured,
-      llmConfig
+      llmConfig,
+      presets: LLM_PRESETS
     });
   });
 
@@ -759,11 +762,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     llmGatewayController.invalidate(userId);
     const llmConfig = llmGatewayController.getPublicConfig(userId);
+    const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
     return reply.send({
       autoSyncEnabled: updated.autoSyncEnabled,
       aiFallbackEnabled: updated.aiFallbackEnabled,
-      aiConfigured: true,
-      llmConfig
+      aiConfigured,
+      llmConfig,
+      presets: LLM_PRESETS
     });
   });
 
@@ -985,6 +990,89 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
   });
 
+  // 重测已保存的汽水音乐凭据健康状态（防迟到 401 覆盖并发重连的新凭据）
+  app.post('/v1/connections/qishui/verify', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const account = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!account) {
+      throw new NotFoundError('汽水音乐账号未连接');
+    }
+
+    const snapshotId = account.id;
+    const snapshotUpdatedAt = account.updatedAt;
+    const snapshotCredentials = account.credentials;
+    const startedAt = performance.now();
+
+    let valid = false;
+    let accountLabel: string | null = null;
+    try {
+      const checkResult = await qishuiSourceAdapter.checkAuth(account);
+      valid = checkResult.valid;
+      accountLabel = checkResult.accountLabel;
+    } catch (error) {
+      if (!(error instanceof AuthExpiredError)) {
+        throw error;
+      }
+      valid = false;
+    }
+    const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+    const latest = deps.vaultStore.getAccount(userId, 'qishui');
+    if (
+      !latest ||
+      latest.id !== snapshotId ||
+      latest.updatedAt !== snapshotUpdatedAt ||
+      latest.credentials !== snapshotCredentials
+    ) {
+      if (!latest) {
+        return reply.send({
+          valid: false,
+          stale: true,
+          accountLabel: null,
+          latencyMs,
+          reason: '账号状态已变更，已忽略过期的校验结果',
+          connection: null
+        });
+      }
+      return reply.send({
+        valid: latest.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        latencyMs,
+        connection: toPublicConnection(latest)
+      });
+    }
+
+    const now = Date.now();
+    const updated = deps.vaultStore.saveAccount({
+      id: latest.id,
+      userId: latest.userId,
+      platform: latest.platform,
+      status: valid ? 'connected' : 'expired',
+      plaintextCredentials: latest.credentials,
+      cursor: latest.cursor,
+      lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
+      now
+    });
+
+    if (!valid) {
+      return reply.send({
+        valid: false,
+        accountLabel: null,
+        latencyMs,
+        reason: '汽水音乐授权已过期，请重新扫码连接',
+        connection: toPublicConnection(updated)
+      });
+    }
+
+    return reply.send({
+      valid: true,
+      accountLabel,
+      latencyMs,
+      connection: toPublicConnection(updated)
+    });
+  });
+
   // 显式分批导入汽水历史「我喜欢」
   app.post('/v1/connections/qishui/import-history', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -1012,6 +1100,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       );
     }
 
+    let parsedSinceDateMs: number | null = null;
+    if (body.since) {
+      const candidate = Date.parse(`${body.since}T00:00:00.000Z`);
+      if (!Number.isFinite(candidate)) {
+        throw new ValidationError('起始日期无效，请重新选择');
+      }
+      parsedSinceDateMs = candidate;
+    }
+
     const batch = await qishuiSourceAdapter.fetchHistoryBatch(
       account,
       body.page,
@@ -1023,9 +1120,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const effectiveSinceMs =
       body.sinceTimestamp !== undefined && body.sinceTimestamp !== null
         ? body.sinceTimestamp
-        : body.range && body.range !== 'all'
-          ? now - RANGE_TO_MS[body.range]
-          : null;
+        : parsedSinceDateMs !== null
+          ? parsedSinceDateMs
+          : body.range === '3m' || body.range === '1y'
+            ? now - RANGE_TO_MS[body.range]
+            : null;
 
     let selectedItems = batch.items;
     let filterMode: 'timestamp' | 'recent_fallback' | 'all' = 'all';
@@ -1879,6 +1978,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startedAt = performance.now();
 
     let valid = false;
     let accountLabel: string | null = null;
@@ -1892,6 +1992,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
       valid = false;
     }
+    const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
 
     const latest = deps.vaultStore.getAccount(userId, 'apple_music');
     if (
@@ -1905,6 +2006,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           valid: false,
           stale: true,
           accountLabel: null,
+          latencyMs,
           reason: '账号状态已变更，已忽略过期的校验结果',
           connection: null
         });
@@ -1913,6 +2015,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         valid: latest.status === 'connected',
         stale: true,
         accountLabel: null,
+        latencyMs,
         connection: toPublicConnection(latest)
       });
     }
@@ -1933,6 +2036,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return reply.send({
         valid: false,
         accountLabel: null,
+        latencyMs,
         reason: 'Apple Music 授权已过期，请重新连接',
         connection: toPublicConnection(updated)
       });
@@ -1941,6 +2045,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send({
       valid: true,
       accountLabel,
+      latencyMs,
       connection: toPublicConnection(updated)
     });
   });

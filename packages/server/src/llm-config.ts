@@ -16,6 +16,66 @@ export interface ByokEnvInput {
   MUSICPILOT_LLM_API_KEY?: string;
 }
 
+export interface LlmPresetDefinition {
+  id: string;
+  name: string;
+  sub: string;
+  model: string;
+  baseUrl: string;
+  needKey: boolean;
+}
+
+export const LLM_PRESETS: readonly LlmPresetDefinition[] = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    sub: '性价比高',
+    model: 'deepseek-chat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    needKey: true
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    sub: '通用稳定',
+    model: 'gpt-4o-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    needKey: true
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    sub: '免费额度大',
+    model: 'gemini-2.5-flash',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    needKey: true
+  },
+  {
+    id: 'anthropic',
+    name: 'Claude',
+    sub: '理解准确',
+    model: 'claude-3-5-haiku-latest',
+    baseUrl: '',
+    needKey: true
+  },
+  {
+    id: 'ollama',
+    name: '本机 Ollama',
+    sub: '本地免密钥',
+    model: 'qwen2.5:7b',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    needKey: false
+  },
+  {
+    id: 'custom',
+    name: '自定义接口',
+    sub: '兼容中转站',
+    model: 'your-model-id',
+    baseUrl: 'https://your-gateway/v1',
+    needKey: true
+  }
+];
+
 export interface LlmRuntimeConfig {
   provider: string;
   modelId: string;
@@ -69,11 +129,19 @@ export function buildLlmGatewayFromConfig(config: LlmRuntimeConfig): PiAiLlmGate
   const baseUrl = isBuiltinAnthropic ? null : rawBaseUrl;
   const apiKey = config.apiKey && config.apiKey.trim().length > 0 ? config.apiKey.trim() : undefined;
 
+  const compatProvider =
+    provider === 'openai-compatible' ||
+    provider === 'ollama' ||
+    provider === 'deepseek' ||
+    provider === 'gemini'
+      ? 'openai'
+      : provider;
+
   return new PiAiLlmGateway({
     profiles: [
       {
         profileId: 'default-byok',
-        provider: provider === 'openai-compatible' || provider === 'ollama' ? 'openai' : provider,
+        provider: compatProvider,
         modelId,
         label: `BYOK (${provider}/${modelId})`,
         isLocal: isBuiltinAnthropic ? false : isLocalEndpoint(provider, baseUrl, apiKey),

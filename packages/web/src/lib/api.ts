@@ -253,6 +253,7 @@ export class MusicPilotApi {
 
   importQishuiHistory(payload: {
     range: ImportRange;
+    since?: string;
     page?: number;
     pageSize?: number;
     cursor?: string | null;
@@ -261,10 +262,24 @@ export class MusicPilotApi {
       method: 'POST',
       body: JSON.stringify({
         range: payload.range,
+        since: payload.since || undefined,
         page: payload.page ?? 1,
         pageSize: payload.pageSize ?? 50,
         cursor: payload.cursor ?? undefined
       })
+    });
+  }
+
+  verifyQishui(): Promise<{
+    valid: boolean;
+    accountLabel: string | null;
+    latencyMs?: number;
+    reason?: string;
+    connection: PublicConnectionView | null;
+  }> {
+    return this.request('/v1/connections/qishui/verify', {
+      method: 'POST',
+      body: JSON.stringify({})
     });
   }
 
@@ -308,6 +323,7 @@ export class MusicPilotApi {
   verifyAppleMusic(): Promise<{
     valid: boolean;
     accountLabel: string | null;
+    latencyMs?: number;
     reason?: string;
     connection: PublicConnectionView | null;
   }> {
