@@ -577,4 +577,156 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(importCalls[1]?.cursor).toBe('cur-page-2');
     expect(container.textContent).toContain('3 首');
   });
+
+  it('Apple Music 一键网页登录（无浏览器自动展开手动粘贴 + AI 模型配置表单保存与测活）', async () => {
+    let savedLlmPayload: Record<string, unknown> | null = null;
+    let currentSettings = {
+      autoSyncEnabled: true,
+      aiFallbackEnabled: true,
+      aiConfigured: false,
+      llmConfig: {
+        provider: null as string | null,
+        baseUrl: null as string | null,
+        modelId: null as string | null,
+        hasApiKey: false,
+        apiKeyHint: null as string | null,
+        source: 'none' as 'ui' | 'env' | 'none'
+      }
+    };
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(new Response(JSON.stringify(currentSettings), { status: 200 }));
+      }
+      if (url === '/v1/settings/llm/test') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ok: true, latencyMs: 128, message: '模型连通正常（128 ms）' }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings/llm') {
+        savedLlmPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        currentSettings = {
+          ...currentSettings,
+          aiConfigured: true,
+          llmConfig: {
+            provider: String(savedLlmPayload['provider'] ?? 'ollama'),
+            baseUrl: String(savedLlmPayload['baseUrl'] ?? ''),
+            modelId: String(savedLlmPayload['modelId'] ?? ''),
+            hasApiKey: false,
+            apiKeyHint: null,
+            source: 'ui'
+          }
+        };
+        return Promise.resolve(new Response(JSON.stringify(currentSettings), { status: 200 }));
+      }
+      if (url === '/v1/connections/apple-music/web-login/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'BROWSER_UNAVAILABLE',
+                message: '当前环境未检测到可用的图形浏览器'
+              }
+            }),
+            { status: 503 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 切到平台连接页
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    // 1) 点击「一键网页登录续期」收到 BROWSER_UNAVAILABLE -> 自动展开手动粘贴凭证表单
+    const webLoginBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('一键网页登录续期')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      webLoginBtn.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('未检测到可用图形浏览器');
+    expect(container.querySelector('input[placeholder="Developer Token"]')).not.toBeNull();
+
+    // 2) 展开 AI 模型配置区 -> 填写模型 -> 测试连通 -> 保存并启用
+    const configBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('配置 AI 模型')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      configBtn.click();
+    });
+    await flushPromises();
+
+    const modelInput = container.querySelector(
+      'input[aria-label="模型名称 (Model ID)"]'
+    ) as HTMLInputElement;
+    expect(modelInput).not.toBeNull();
+
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      nativeSetter?.call(modelInput, 'qwen2.5');
+      modelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const testButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('测试连通')
+    ) as HTMLButtonElement[];
+    const testBtn = testButtons.at(-1)!;
+    await act(async () => {
+      testBtn.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('模型连通正常（128 ms）');
+
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存并启用')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushPromises();
+    expect(savedLlmPayload).toMatchObject({
+      provider: 'ollama',
+      modelId: 'qwen2.5',
+      baseUrl: 'http://127.0.0.1:11434/v1'
+    });
+    expect(container.textContent).toContain('本地模型 · qwen2.5');
+  });
 });

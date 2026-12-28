@@ -318,7 +318,7 @@ describe('PR-5 后端轻量能力补齐', () => {
 
       const initial = await app.inject({ method: 'GET', url: '/v1/settings' });
       expect(initial.statusCode).toBe(200);
-      expect(initial.json()).toEqual({
+      expect(initial.json()).toMatchObject({
         autoSyncEnabled: true,
         aiFallbackEnabled: true,
         aiConfigured: true
@@ -330,7 +330,7 @@ describe('PR-5 后端轻量能力补齐', () => {
         payload: { autoSyncEnabled: false, aiFallbackEnabled: false }
       });
       expect(patched.statusCode).toBe(200);
-      expect(patched.json()).toEqual({
+      expect(patched.json()).toMatchObject({
         autoSyncEnabled: false,
         aiFallbackEnabled: false,
         aiConfigured: true

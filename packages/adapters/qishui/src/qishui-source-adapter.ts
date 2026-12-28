@@ -84,6 +84,38 @@ const DEFAULT_MAX_DELTA_PAGES = 10;
 const AUTH_EXPIRED_STATUS_CODES = new Set(['1001', '1002', '1003', '401', '403']);
 const RATE_LIMIT_STATUS_CODES = new Set(['7', '429', '10008']);
 
+export const QISHUI_PC_USER_AGENT = 'LunaPC/3.3.0(359450208)';
+
+function buildQishuiPcHeaders(cookie: string): Record<string, string> {
+  return {
+    Accept: 'application/json, text/javascript',
+    'User-Agent': QISHUI_PC_USER_AGENT,
+    'x-luna-background-type': 'foreground',
+    'x-luna-is-background-req': '0',
+    'x-luna-is-local-user': '1',
+    Cookie: cookie
+  };
+}
+
+function applyQishuiPcQueryParams(url: URL, credentials: QishuiCredentials): void {
+  url.searchParams.set('aid', credentials.device.aid);
+  url.searchParams.set('app_name', 'luna_pc');
+  url.searchParams.set('region', 'cn');
+  url.searchParams.set('geo_region', 'cn');
+  url.searchParams.set('os_region', 'cn');
+  url.searchParams.set('device_id', credentials.device.deviceId);
+  url.searchParams.set('install_id', credentials.device.installId);
+  url.searchParams.set('iid', credentials.device.installId);
+  url.searchParams.set('version_name', '3.3.0');
+  url.searchParams.set('version_code', '30030000');
+  url.searchParams.set('channel', 'official');
+  url.searchParams.set('ac', 'wifi');
+  url.searchParams.set('tz_name', 'Asia/Shanghai');
+  url.searchParams.set('device_platform', 'windows');
+  url.searchParams.set('device_type', 'Windows');
+  url.searchParams.set('os_version', 'Windows 11');
+}
+
 function asText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -529,16 +561,11 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
   private async fetchMe(credentials: QishuiCredentials): Promise<{ userId: string; nickname: string }> {
     const url = new URL('/luna/pc/me', this.baseUrl);
-    url.searchParams.set('aid', credentials.device.aid);
-    url.searchParams.set('device_id', credentials.device.deviceId);
-    url.searchParams.set('install_id', credentials.device.installId);
+    applyQishuiPcQueryParams(url, credentials);
 
     const response = await this.fetchImpl(url.toString(), {
       method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Cookie: credentials.cookie
-      }
+      headers: buildQishuiPcHeaders(credentials.cookie)
     });
 
     this.assertHttpStatus(response);
@@ -570,16 +597,11 @@ export class QishuiSourceAdapter implements SourceAdapter {
     url.searchParams.set('cursor', serverCursor);
     url.searchParams.set('count', String(count));
     url.searchParams.set('item_types', 'track');
-    url.searchParams.set('aid', credentials.device.aid);
-    url.searchParams.set('device_id', credentials.device.deviceId);
-    url.searchParams.set('install_id', credentials.device.installId);
+    applyQishuiPcQueryParams(url, credentials);
 
     const response = await this.fetchImpl(url.toString(), {
       method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Cookie: credentials.cookie
-      }
+      headers: buildQishuiPcHeaders(credentials.cookie)
     });
 
     this.assertHttpStatus(response);

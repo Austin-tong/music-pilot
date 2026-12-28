@@ -1,6 +1,7 @@
 import type {
   AccountStatus,
   CanonicalTrack,
+  DecryptedLlmSettings,
   PagedResult,
   PlatformAccount,
   PlatformId,
@@ -103,6 +104,12 @@ export interface UpdateUserSettingsInput {
   userId: string;
   autoSyncEnabled?: boolean;
   aiFallbackEnabled?: boolean;
+  llmProvider?: string | null;
+  llmBaseUrl?: string | null;
+  llmModelId?: string | null;
+  /** 明文 API Key（落盘前由 VaultStore 通过 SecretCipher 加密）；undefined 表示保留原密钥，null 或 clearLlmApiKey 表示清空。 */
+  llmApiKey?: string | null;
+  clearLlmApiKey?: boolean;
   now?: number;
 }
 
@@ -136,6 +143,7 @@ export interface VaultStore {
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
   listAccounts(userId: string): PlatformAccount[];
   getUserSettings(userId: string): UserSettings;
+  getDecryptedLlmSettings?(userId: string): DecryptedLlmSettings;
   updateUserSettings(input: UpdateUserSettingsInput): UserSettings;
   close(): void;
 }

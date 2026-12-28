@@ -78,7 +78,10 @@ export function extractSessionIdFromCookie(cookieHeader: string): string | null 
     const name = part.slice(0, eqIndex).trim();
     const value = part.slice(eqIndex + 1).trim();
     if (
-      (name === 'sessionid' || name === 'sessionid_ss' || name === 'sid_tt') &&
+      (name === 'sessionid' ||
+        name === 'sessionid_ss' ||
+        name === 'sid_guard' ||
+        name === 'sid_tt') &&
       value.length > 0
     ) {
       return value;
@@ -201,15 +204,21 @@ export function serializeBaselineCursor(
   return JSON.stringify(payload);
 }
 
+function domainMatches(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 /**
  * 汽水上游常见 Set-Cookie 罐子解析：
- * 只保留对目标域名有效的 Cookie 键值，支持 3xx/404 响应头捕获 sessionid。
+ * 只保留对目标域名有效的 Cookie 键值，支持 3xx/404 响应头捕获 sessionid；
+ * 支持属性等号两侧空白与 Max-Age/Expires 撤销删除。
  */
 export function applySetCookieHeaders(
   jar: Map<string, string>,
   setCookies: string[],
   hopUrl: URL,
-  baseHost: string
+  baseHost: string,
+  nowMs: number = Date.now()
 ): void {
   const isSameHost = hopUrl.hostname === baseHost;
   for (const header of setCookies) {
@@ -229,15 +238,30 @@ export function applySetCookieHeaders(
     }
 
     let domainAttr: string | null = null;
+    let maxAge: number | null = null;
+    let expiresAt: number | null = null;
     for (let i = 1; i < segments.length; i += 1) {
       const seg = segments[i];
       if (!seg) {
         continue;
       }
-      const lower = seg.toLowerCase();
-      if (lower.startsWith('domain=')) {
-        domainAttr = lower.slice('domain='.length).trim().replace(/^\./, '');
+      const attrEq = seg.indexOf('=');
+      const attrKey = (attrEq < 0 ? seg : seg.slice(0, attrEq)).trim().toLowerCase();
+      const attrVal = attrEq < 0 ? '' : seg.slice(attrEq + 1).trim();
+      if (attrKey === 'domain' && attrVal !== '') {
+        domainAttr = attrVal.toLowerCase().replace(/^\./, '');
+      } else if (attrKey === 'max-age' && /^-?\d+$/.test(attrVal)) {
+        maxAge = Number(attrVal);
+      } else if (attrKey === 'expires' && attrVal !== '') {
+        const parsed = Date.parse(attrVal);
+        if (!Number.isNaN(parsed)) {
+          expiresAt = parsed;
+        }
       }
+    }
+
+    if (domainAttr !== null && !domainMatches(hopUrl.hostname, domainAttr)) {
+      continue;
     }
 
     const allowed = isSameHost
@@ -250,7 +274,8 @@ export function applySetCookieHeaders(
       continue;
     }
 
-    if (value.length === 0) {
+    const expired = maxAge !== null ? maxAge <= 0 : expiresAt !== null && expiresAt <= nowMs;
+    if (expired || value.length === 0) {
       jar.delete(name);
     } else {
       jar.set(name, value);

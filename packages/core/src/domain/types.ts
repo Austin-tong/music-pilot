@@ -107,10 +107,34 @@ export interface EntitlementRecord {
   updatedAt: number;
 }
 
+export interface LlmConfigPublicView {
+  provider: string | null;
+  baseUrl: string | null;
+  modelId: string | null;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  source: 'ui' | 'env' | 'none';
+}
+
+export interface DecryptedLlmSettings {
+  provider: string | null;
+  baseUrl: string | null;
+  modelId: string | null;
+  apiKey: string | null;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  updatedAt: number;
+}
+
 export interface UserSettings {
   userId: string;
   autoSyncEnabled: boolean;
   aiFallbackEnabled: boolean;
+  llmProvider?: string | null;
+  llmBaseUrl?: string | null;
+  llmModelId?: string | null;
+  hasLlmApiKey?: boolean;
+  llmApiKeyHint?: string | null;
   updatedAt: number;
 }
 

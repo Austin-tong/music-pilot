@@ -12,8 +12,14 @@ export {
   type ServerAuthOptions
 } from './auth.js';
 export {
+  buildLlmGatewayFromConfig,
+  createHotReloadLlmGateway,
+  redactSecretText,
   resolveLlmGatewayFromEnv,
-  type ByokEnvInput
+  type ByokEnvInput,
+  type HotReloadLlmGatewayController,
+  type HotReloadLlmGatewayOptions,
+  type LlmRuntimeConfig
 } from './llm-config.js';
 export {
   createServer,

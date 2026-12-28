@@ -294,7 +294,7 @@ export class QishuiQrLoginClient {
       const retryAfterMs = this.minPollIntervalMs - (currentTime - session.lastPolledAt);
       return {
         status: 'waiting',
-        message: '距离上次轮询间隔不足，请稍后再试',
+        message: '等待扫码中',
         retryAfterMs,
         cooling: true
       };
@@ -405,11 +405,14 @@ export class QishuiQrLoginClient {
       }
 
       if (redirectUrl.length > 0) {
-        const finalCookie = await this.followRedirectAndCaptureCookie(redirectUrl, session.jar);
-        if (!finalCookie) {
-          return { status: 'failed', message: '汽水扫码跳转未捕获有效会话凭据' };
+        const redirectOutcome = await this.followRedirectAndCaptureCookie(redirectUrl, session.jar);
+        if (!redirectOutcome.cookie) {
+          return {
+            status: 'failed',
+            message: redirectOutcome.reason ?? '汽水扫码跳转未捕获有效会话凭据'
+          };
         }
-        const sessionId = extractSessionIdFromCookie(finalCookie);
+        const sessionId = extractSessionIdFromCookie(redirectOutcome.cookie);
         if (!sessionId) {
           return { status: 'failed', message: '汽水扫码跳转未捕获有效 sessionid' };
         }
@@ -418,7 +421,7 @@ export class QishuiQrLoginClient {
           message: '登录成功',
           credentials: {
             sessionId,
-            cookie: finalCookie,
+            cookie: redirectOutcome.cookie,
             device: session.device,
             expiresAt: null
           }
@@ -452,18 +455,29 @@ export class QishuiQrLoginClient {
   private async followRedirectAndCaptureCookie(
     initialUrl: string,
     jar: Map<string, string>
-  ): Promise<string | null> {
-    let currentUrl = new URL(initialUrl, this.baseUrl);
+  ): Promise<{ cookie: string | null; reason?: string }> {
+    let currentUrl: URL;
+    try {
+      currentUrl = new URL(initialUrl, this.baseUrl);
+    } catch {
+      return { cookie: null, reason: '汽水扫码跳转地址格式无效' };
+    }
+    const nowMs = this.now();
     for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
       if (!isAllowedHost(currentUrl.hostname, this.allowedHosts, this.baseHost)) {
-        return null;
+        return {
+          cookie: null,
+          reason: `汽水扫码跳转到未授权域名（${currentUrl.hostname}）`
+        };
       }
 
+      const isSameOrigin = currentUrl.hostname === this.baseHost;
+      const isQishuiSubdomain = currentUrl.hostname.endsWith('.qishui.com');
       const headers: Record<string, string> = {
         'User-Agent': QISHUI_PASSPORT_USER_AGENT
       };
       const cookieHeader = formatCookieJar(jar);
-      if (cookieHeader.length > 0) {
+      if ((isSameOrigin || isQishuiSubdomain) && cookieHeader.length > 0) {
         headers['Cookie'] = cookieHeader;
       }
 
@@ -473,8 +487,8 @@ export class QishuiQrLoginClient {
         redirect: 'manual'
       });
 
-      // 无论状态码是 3xx 还是 404，都先收集该跳下发的 Set-Cookie
-      applySetCookieHeaders(jar, readSetCookieHeaders(response.headers), currentUrl, this.baseHost);
+      // 无论状态码是 3xx、2xx 还是 404，都先收集该跳下发的 Set-Cookie
+      applySetCookieHeaders(jar, readSetCookieHeaders(response.headers), currentUrl, this.baseHost, nowMs);
 
       const location = response.headers.get('location');
       if (
@@ -483,16 +497,30 @@ export class QishuiQrLoginClient {
         location &&
         location.trim().length > 0
       ) {
-        currentUrl = new URL(location.trim(), currentUrl);
+        try {
+          currentUrl = new URL(location.trim(), currentUrl);
+        } catch {
+          return { cookie: null, reason: '汽水扫码重定向 Location 无效' };
+        }
         continue;
       }
 
-      // 即使终点返回 404（如 api.qishui.com 根路径无网页），只要罐子里已捕获 sessionid 即算成功
+      // 即使终点返回 404（如 api.qishui.com 根路径无网页），只要罐子里已捕获有效会话 Cookie 即算成功
       const captured = formatCookieJar(jar);
-      return extractSessionIdFromCookie(captured) ? captured : null;
+      if (extractSessionIdFromCookie(captured)) {
+        return { cookie: captured };
+      }
+      const keyNames = Array.from(jar.keys()).slice(0, 12).join(',');
+      return {
+        cookie: null,
+        reason: `汽水扫码跳转终点未捕获有效会话（HTTP ${String(response.status)}，已收键：${keyNames || '无'}）`
+      };
     }
 
     const captured = formatCookieJar(jar);
-    return extractSessionIdFromCookie(captured) ? captured : null;
+    if (extractSessionIdFromCookie(captured)) {
+      return { cookie: captured };
+    }
+    return { cookie: null, reason: '汽水扫码重定向次数超限，未捕获有效会话' };
   }
 }

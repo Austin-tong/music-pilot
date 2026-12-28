@@ -645,4 +645,62 @@ describe('QishuiSourceAdapter', () => {
     expect(parsed?.anchorTrackId).toBe('12');
     expect(parsed?.anchorTrackIds).toEqual(['12']);
   });
+
+  it('回归 #13：冷却窗口返回「等待扫码中」，且 QishuiSourceAdapter 携带 PC 客户端请求头与参数', async () => {
+    let nowMs = 1_700_000_000_000;
+    const qrFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ message: 'success', data: { error_code: 0, token: 'tok-cool-msg' } }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ message: 'success', data: { error_code: 0, status: 'new' } }),
+          { status: 200 }
+        )
+      ) as unknown as typeof fetch;
+
+    const qrClient = new QishuiQrLoginClient({
+      fetchImpl: qrFetch,
+      now: () => nowMs
+    });
+    const session = await qrClient.startQrLogin();
+    await qrClient.pollQrLogin(session);
+    nowMs += 2_000;
+    const cooling = await qrClient.pollQrLogin(session);
+    expect(cooling.status).toBe('waiting');
+    expect(cooling.message).toBe('等待扫码中');
+    expect(cooling.message).not.toContain('间隔不足');
+
+    const capturedHeaders: Headers[] = [];
+    const capturedUrls: URL[] = [];
+    const adapterFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      capturedUrls.push(
+        new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      );
+      capturedHeaders.push(new Headers(init?.headers));
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            status_code: 0,
+            my_info: { id: '888000111', nickname: '汽水测试号' }
+          }),
+          { status: 200 }
+        )
+      );
+    }) as unknown as typeof fetch;
+
+    const adapter = new QishuiSourceAdapter({ fetchImpl: adapterFetch });
+    const check = await adapter.checkAuth(makeAccount(validCreds));
+    expect(check.valid).toBe(true);
+    expect(capturedHeaders[0]?.get('user-agent')).toContain('LunaPC/');
+    expect(capturedHeaders[0]?.get('x-luna-background-type')).toBe('foreground');
+    expect(capturedHeaders[0]?.get('x-luna-is-background-req')).toBe('0');
+    expect(capturedHeaders[0]?.get('x-luna-is-local-user')).toBe('1');
+    expect(capturedUrls[0]?.searchParams.get('app_name')).toBe('luna_pc');
+    expect(capturedUrls[0]?.searchParams.get('version_name')).toBe('3.3.0');
+  });
 });

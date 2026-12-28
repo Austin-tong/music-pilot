@@ -108,6 +108,37 @@ export const patchSettingsRequestSchema = z.object({
   aiFallbackEnabled: z.boolean().optional()
 });
 
+export const patchLlmSettingsRequestSchema = z.object({
+  provider: z.string().trim().min(1, '请选择服务类型'),
+  baseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '接口地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional(),
+  modelId: z.string().trim().min(1, '模型名称不能为空'),
+  apiKey: z.string().optional(),
+  clearApiKey: z.boolean().optional()
+});
+
+export const testLlmSettingsRequestSchema = z.object({
+  provider: z.string().trim().min(1).optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '接口地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional(),
+  modelId: z.string().trim().min(1).optional(),
+  apiKey: z.string().optional()
+});
+
 const httpUrlSchema = z
   .string()
   .trim()

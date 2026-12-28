@@ -1,8 +1,10 @@
 import { sanitizeErrorMessage } from './copy';
 import type {
+  AppleMusicWebLoginResponse,
   AuthStatusResponse,
   ImportHistoryResponse,
   ImportRange,
+  LlmTestResponse,
   PagedResult,
   PlatformId,
   PublicConnectionView,
@@ -192,6 +194,31 @@ export class MusicPilotApi {
     });
   }
 
+  updateLlmSettings(payload: {
+    provider: string;
+    baseUrl?: string | null;
+    modelId: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }): Promise<UserSettingsView> {
+    return this.request<UserSettingsView>('/v1/settings/llm', {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  testLlmSettings(payload: {
+    provider?: string;
+    baseUrl?: string | null;
+    modelId?: string;
+    apiKey?: string;
+  }): Promise<LlmTestResponse> {
+    return this.request<LlmTestResponse>('/v1/settings/llm/test', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
   runSync(): Promise<{
     status: string;
     aborted?: boolean;
@@ -250,6 +277,32 @@ export class MusicPilotApi {
       method: 'POST',
       body: JSON.stringify(payload)
     });
+  }
+
+  startAppleMusicWebLogin(): Promise<AppleMusicWebLoginResponse> {
+    return this.request<AppleMusicWebLoginResponse>(
+      '/v1/connections/apple-music/web-login/start',
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
+  }
+
+  pollAppleMusicWebLogin(sessionId: string): Promise<AppleMusicWebLoginResponse> {
+    return this.request<AppleMusicWebLoginResponse>(
+      `/v1/connections/apple-music/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelAppleMusicWebLogin(sessionId: string): Promise<AppleMusicWebLoginResponse & { ok: boolean }> {
+    return this.request<AppleMusicWebLoginResponse & { ok: boolean }>(
+      `/v1/connections/apple-music/web-login/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify({})
+      }
+    );
   }
 
   verifyAppleMusic(): Promise<{
