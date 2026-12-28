@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DomainError } from '../../../core/src/index.js';
 import {
   applySetCookieHeaders,
   extractSessionIdFromCookie,
@@ -13,6 +14,10 @@ export const DEFAULT_QISHUI_BASE_URL = 'https://api.qishui.com';
 export const DEFAULT_MIN_POLL_INTERVAL_MS = 6_000;
 export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 export const DEFAULT_QR_TTL_MS = 3 * 60_000;
+export const QISHUI_CLIENT_VERSION_CODE = '3.5.2';
+export const QISHUI_DEVICE_PLATFORM = 'PC';
+export const QISHUI_PASSPORT_JSSDK_VERSION = '2.4.13';
+export const QISHUI_PASSPORT_USER_AGENT = 'LunaPC/3.0.0(290101097)';
 
 const ALLOWED_REDIRECT_HOSTS = new Set([
   'api.qishui.com',
@@ -83,6 +88,7 @@ interface QrStartPayload {
   data?: {
     token?: unknown;
     error_code?: unknown;
+    description?: unknown;
     expire_time?: unknown;
     is_frontier?: unknown;
     qrcode_index_url?: unknown;
@@ -97,6 +103,51 @@ interface QrCheckPayload {
     error_code?: unknown;
     redirect_url?: unknown;
   };
+}
+
+function applyPassportQueryParams(url: URL, device: QishuiDeviceIdentity): void {
+  url.searchParams.set('aid', device.aid);
+  url.searchParams.set('device_id', device.deviceId);
+  url.searchParams.set('install_id', device.installId);
+  url.searchParams.set('did', device.deviceId);
+  url.searchParams.set('iid', device.installId);
+  url.searchParams.set('device_platform', QISHUI_DEVICE_PLATFORM);
+  url.searchParams.set('version_code', QISHUI_CLIENT_VERSION_CODE);
+  url.searchParams.set('passport_jssdk_version', QISHUI_PASSPORT_JSSDK_VERSION);
+  url.searchParams.set('passport_jssdk_type', 'normal');
+  url.searchParams.set('account_sdk_source', 'web');
+  url.searchParams.set('language', 'zh');
+  url.searchParams.set('is_from_ttaccountsdk', '1');
+  url.searchParams.set('is_from_iesaccountsaas', '1');
+}
+
+/**
+ * 脱敏汽水扫码错误摘要：仅保留合法整数错误码与固定枚举原因，
+ * 严禁透传上游原始文本、Cookie、Token 或 SessionId。
+ */
+function formatQrStartErrorMessage(rawErrorCode: unknown, rawDescription: unknown): string {
+  const numericCode =
+    typeof rawErrorCode === 'number' || typeof rawErrorCode === 'string'
+      ? Number(rawErrorCode)
+      : Number.NaN;
+  const safeCode =
+    Number.isSafeInteger(numericCode) && numericCode !== 0 ? numericCode : null;
+  const desc = typeof rawDescription === 'string' ? rawDescription.slice(0, 160) : '';
+
+  let summary = '上游拒绝二维码创建请求';
+  if (safeCode === 4031 || /版本过低/.test(desc)) {
+    summary = '客户端版本过低，请更新汽水客户端参数';
+  } else if (safeCode === 7 || /频繁/.test(desc)) {
+    summary = '请求过于频繁，请稍后重试';
+  } else if (/参数错误|参数无效/.test(desc)) {
+    summary = '请求参数无效';
+  } else if (/系统繁忙|服务繁忙/.test(desc)) {
+    summary = '服务繁忙，请稍后重试';
+  }
+
+  return safeCode !== null
+    ? `汽水二维码创建被拒绝（error_code=${String(safeCode)}）：${summary}`
+    : `汽水二维码创建被拒绝：${summary}`;
 }
 
 function isAllowedHost(hostname: string, allowed: Set<string>, baseHost: string): boolean {
@@ -142,10 +193,8 @@ export class QishuiQrLoginClient {
     const device = existingDevice ?? this.deviceIdentity ?? generateDeviceIdentity();
     const jar = new Map<string, string>();
     const url = new URL('/passport/web/get_qrcode/', this.baseUrl);
-    url.searchParams.set('aid', device.aid);
-    url.searchParams.set('device_id', device.deviceId);
-    url.searchParams.set('install_id', device.installId);
-    url.searchParams.set('next', `${this.baseUrl}/`);
+    applyPassportQueryParams(url, device);
+    url.searchParams.set('next', this.baseUrl);
     url.searchParams.set('need_logo', 'false');
     url.searchParams.set('need_short_url', 'false');
     url.searchParams.set('is_new_login', '1');
@@ -153,27 +202,34 @@ export class QishuiQrLoginClient {
     const response = await this.fetchImpl(url.toString(), {
       method: 'GET',
       headers: {
-        Accept: 'application/json'
+        Accept: 'application/json, text/javascript',
+        'User-Agent': QISHUI_PASSPORT_USER_AGENT
       }
     });
     applySetCookieHeaders(jar, readSetCookieHeaders(response.headers), url, this.baseHost);
 
     if (!response.ok) {
-      throw new Error(`汽水二维码创建失败（HTTP ${String(response.status)}）`);
+      throw new DomainError(
+        'UPSTREAM_ERROR',
+        `汽水二维码创建失败（HTTP ${String(response.status)}）`
+      );
     }
 
     let payload: QrStartPayload;
     try {
       payload = (await response.json()) as QrStartPayload;
     } catch {
-      throw new Error('汽水二维码创建响应格式异常');
+      throw new DomainError('UPSTREAM_ERROR', '汽水二维码创建响应格式异常');
     }
 
     const data = payload.data ?? {};
     const token = typeof data.token === 'string' ? data.token.trim() : '';
     const errorCode = Number(data.error_code ?? 0);
     if (payload.message !== 'success' || errorCode !== 0 || token.length === 0) {
-      throw new Error('汽水二维码创建被拒绝');
+      throw new DomainError(
+        'UPSTREAM_ERROR',
+        formatQrStartErrorMessage(data.error_code, data.description)
+      );
     }
 
     const createdAt = this.now();
@@ -254,9 +310,7 @@ export class QishuiQrLoginClient {
 
   private async executePoll(session: QrLoginSession, currentTime: number): Promise<QrPollResult> {
     const url = new URL('/passport/web/check_qrconnect/', this.baseUrl);
-    url.searchParams.set('aid', session.device.aid);
-    url.searchParams.set('device_id', session.device.deviceId);
-    url.searchParams.set('install_id', session.device.installId);
+    applyPassportQueryParams(url, session.device);
 
     const form = new URLSearchParams({
       need_logo: 'false',
@@ -264,12 +318,13 @@ export class QishuiQrLoginClient {
       is_frontier: session.isFrontier ? 'true' : 'false',
       token: session.token,
       is_new_login: '1',
-      next: `${this.baseUrl}/`
+      next: this.baseUrl
     });
 
     const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'Content-Type': 'application/x-www-form-urlencoded'
+      Accept: 'application/json, text/javascript',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': QISHUI_PASSPORT_USER_AGENT
     };
     const existingCookie = formatCookieJar(session.jar);
     if (existingCookie.length > 0) {
@@ -404,7 +459,9 @@ export class QishuiQrLoginClient {
         return null;
       }
 
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = {
+        'User-Agent': QISHUI_PASSPORT_USER_AGENT
+      };
       const cookieHeader = formatCookieJar(jar);
       if (cookieHeader.length > 0) {
         headers['Cookie'] = cookieHeader;

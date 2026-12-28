@@ -7,6 +7,10 @@ import {
 import {
   DEFAULT_MIN_POLL_INTERVAL_MS,
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+  QISHUI_CLIENT_VERSION_CODE,
+  QISHUI_DEVICE_PLATFORM,
+  QISHUI_PASSPORT_JSSDK_VERSION,
+  QISHUI_PASSPORT_USER_AGENT,
   QishuiQrLoginClient,
   QishuiSourceAdapter,
   generateDeviceIdentity,
@@ -208,6 +212,77 @@ describe('QishuiQrLoginClient', () => {
     const verifyRequired = await client.pollQrLogin(session);
     expect(verifyRequired.status).toBe('failed');
     expect(verifyRequired.message).toContain('2046');
+  });
+
+  it('回归 4031：get_qrcode 与 check_qrconnect 携带最新客户端参数与 UA，上游 error_code=4031 抛脱敏 UPSTREAM_ERROR', async () => {
+    const capturedUrls: URL[] = [];
+    const capturedHeaders: Headers[] = [];
+    const fetchImpl = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      capturedUrls.push(
+        new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      );
+      capturedHeaders.push(new Headers(init?.headers));
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            message: 'success',
+            data: {
+              error_code: 0,
+              token: 'tok-v352',
+              is_frontier: false,
+              qrcode_index_url: 'https://api.qishui.com/qr/v352'
+            }
+          }),
+          { status: 200 }
+        )
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new QishuiQrLoginClient({ fetchImpl, minPollIntervalMs: 0 });
+    const session = await client.startQrLogin();
+    await client.pollQrLogin(session);
+
+    for (const [idx, u] of capturedUrls.entries()) {
+      expect(u.searchParams.get('version_code')).toBe(QISHUI_CLIENT_VERSION_CODE);
+      expect(u.searchParams.get('device_platform')).toBe(QISHUI_DEVICE_PLATFORM);
+      expect(u.searchParams.get('passport_jssdk_version')).toBe(QISHUI_PASSPORT_JSSDK_VERSION);
+      expect(u.searchParams.get('is_from_ttaccountsdk')).toBe('1');
+      expect(u.searchParams.get('is_from_iesaccountsaas')).toBe('1');
+      expect(u.searchParams.get('account_sdk_source')).toBe('web');
+      expect(u.searchParams.get('did')).toBe(session.device.deviceId);
+      expect(u.searchParams.get('iid')).toBe(session.device.installId);
+      expect(capturedHeaders[idx]?.get('user-agent')).toBe(QISHUI_PASSPORT_USER_AGENT);
+    }
+
+    const errFetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            message: 'error',
+            data: {
+              error_code: 4031,
+              description: `当前版本过低 sessionid=${SECRET_SESSION_ID}`
+            }
+          }),
+          { status: 200 }
+        )
+      )
+    ) as unknown as typeof fetch;
+
+    const errClient = new QishuiQrLoginClient({ fetchImpl: errFetch });
+    let capturedErr: unknown = null;
+    try {
+      await errClient.startQrLogin();
+    } catch (err) {
+      capturedErr = err;
+    }
+    expect(capturedErr).toBeInstanceOf(Error);
+    expect((capturedErr as { code?: string }).code).toBe('UPSTREAM_ERROR');
+    const msg = capturedErr instanceof Error ? capturedErr.message : '';
+    expect(msg).toContain('4031');
+    expect(msg).toContain('版本过低');
+    expect(msg).not.toContain(SECRET_SESSION_ID);
+    expect(msg).not.toContain('sessionid=');
   });
 });
 
