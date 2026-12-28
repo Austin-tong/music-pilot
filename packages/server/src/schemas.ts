@@ -145,3 +145,7 @@ export const spotifyConnectRequestSchema = z.object({
   apiBaseUrl: httpUrlSchema.optional(),
   accountsBaseUrl: httpUrlSchema.optional()
 });
+
+export const authLoginRequestSchema = z.object({
+  password: z.string().min(1, '口令不能为空')
+});

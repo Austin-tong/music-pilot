@@ -37,7 +37,12 @@ import {
   type SpotifyFetch
 } from '../../adapters/spotify/src/index.js';
 import {
+  createAuthController,
+  type ServerAuthOptions
+} from './auth.js';
+import {
   appleMusicConnectRequestSchema,
+  authLoginRequestSchema,
   ingestRequestSchema,
   paginationQuerySchema,
   qishuiImportHistorySchema,
@@ -63,6 +68,7 @@ export interface ServerDependencies {
   syncScheduler?: SyncScheduler;
   defaultUserId?: string;
   logger?: boolean;
+  auth?: ServerAuthOptions;
 }
 
 interface SpotifyOauthStateEntry {
@@ -146,6 +152,12 @@ function toAdapterMap<T extends { readonly id: PlatformId }>(
 }
 
 const MAX_SYNC_PAGES_PER_RUN = 20;
+const PUBLIC_AUTH_PATHS = new Set(['/v1/auth/login', '/v1/auth/logout', '/v1/auth/status']);
+
+function getRequestPathname(url: string): string {
+  const queryIndex = url.indexOf('?');
+  return queryIndex === -1 ? url : url.slice(0, queryIndex);
+}
 
 function isFastifyBadRequestError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
@@ -183,7 +195,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
   const qrPollInFlight = new Map<string, Promise<unknown>>();
   const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
+  const auth = createAuthController(deps.auth);
   const app = Fastify({ logger: deps.logger ?? false });
+
+  // 自托管鉴权拦截：在 onRequest 阶段（请求体解析前）执行，
+  // 路径前缀归一化小写比较，确保空 JSON 请求体与 /V1/* 均优先返回 401 UNAUTHORIZED
+  app.addHook('onRequest', async (request, reply) => {
+    if (!auth.enabled) {
+      return;
+    }
+    const normalizedPathname = getRequestPathname(request.url).toLowerCase();
+    if (!normalizedPathname.startsWith('/v1/') || PUBLIC_AUTH_PATHS.has(normalizedPathname)) {
+      return;
+    }
+    if (!auth.isRequestAuthenticated(request)) {
+      return sendError(reply, 401, 'UNAUTHORIZED', '未授权访问，请先登录');
+    }
+  });
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof ValidationError) {
@@ -229,7 +257,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return sendError(reply, 404, 'NOT_FOUND', '请求的接口不存在');
   });
 
-  // 健康探活（验证存储连通性）
+  // 健康探活（始终公开，供 Docker HEALTHCHECK 探活，不泄露敏感信息）
   app.get('/health', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     deps.vaultStore.listAccounts(userId);
@@ -237,6 +265,76 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       status: 'ok',
       database: 'connected',
       timestamp: Date.now()
+    });
+  });
+
+  // 查询鉴权模式与当前会话状态
+  app.get('/v1/auth/status', async (request, reply) => {
+    return reply.send({
+      authEnabled: auth.enabled,
+      authenticated: auth.isRequestAuthenticated(request),
+      mode: auth.mode
+    });
+  });
+
+  // 管理员口令登录（timingSafeEqual + 失败速率限制 + 签名 HttpOnly Cookie & Bearer Token）
+  app.post('/v1/auth/login', async (request, reply) => {
+    if (!auth.enabled) {
+      return reply.send({
+        authEnabled: false,
+        authenticated: true,
+        mode: auth.mode,
+        token: null,
+        expiresAt: null
+      });
+    }
+
+    const clientKey = request.ip || 'unknown';
+    const limit = auth.checkLoginRateLimit(clientKey);
+    if (!limit.allowed) {
+      reply.header('Retry-After', String(limit.retryAfterSeconds));
+      return sendError(
+        reply,
+        429,
+        'RATE_LIMITED',
+        `登录失败次数过多，请在 ${limit.retryAfterSeconds} 秒后重试`
+      );
+    }
+
+    const body = parseOrThrow(authLoginRequestSchema.safeParse(request.body));
+    if (!auth.verifyPassword(body.password)) {
+      const updatedLimit = auth.recordLoginFailure(clientKey);
+      if (!updatedLimit.allowed) {
+        reply.header('Retry-After', String(updatedLimit.retryAfterSeconds));
+        return sendError(
+          reply,
+          429,
+          'RATE_LIMITED',
+          `登录失败次数过多，请在 ${updatedLimit.retryAfterSeconds} 秒后重试`
+        );
+      }
+      return sendError(reply, 401, 'UNAUTHORIZED', '管理员口令错误');
+    }
+
+    auth.clearLoginFailures(clientKey);
+    const session = auth.issueSession();
+    auth.setSessionCookie(reply, session);
+    return reply.send({
+      authEnabled: true,
+      authenticated: true,
+      mode: auth.mode,
+      token: session.token,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  // 登出并吊销当前会话
+  app.post('/v1/auth/logout', async (request, reply) => {
+    auth.revokeRequestSession(request);
+    auth.clearSessionCookie(reply);
+    return reply.send({
+      ok: true,
+      authenticated: false
     });
   });
 
