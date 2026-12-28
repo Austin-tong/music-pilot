@@ -12,6 +12,7 @@ import type {
   TrackDetail,
   TrackQuery,
   TrackSummary,
+  UserSettings,
   VariantKind
 } from '../domain/types.js';
 
@@ -23,6 +24,7 @@ export interface UpsertCanonicalTrackInput {
   artist: string;
   album?: string | null;
   releaseYear?: number | null;
+  artworkUrl?: string | null;
   variantKind?: VariantKind;
   now?: number;
 }
@@ -97,6 +99,13 @@ export interface ListSyncEventsInput {
   offset?: number;
 }
 
+export interface UpdateUserSettingsInput {
+  userId: string;
+  autoSyncEnabled?: boolean;
+  aiFallbackEnabled?: boolean;
+  now?: number;
+}
+
 /**
  * Seam 1：统一音乐资产库与凭据/同步事件存储契约。
  * 不变量：
@@ -126,5 +135,7 @@ export interface VaultStore {
   saveAccount(input: SaveAccountInput): PlatformAccount;
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
   listAccounts(userId: string): PlatformAccount[];
+  getUserSettings(userId: string): UserSettings;
+  updateUserSettings(input: UpdateUserSettingsInput): UserSettings;
   close(): void;
 }

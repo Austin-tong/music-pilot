@@ -165,6 +165,7 @@ function buildCanonicalFromTarget(
     artist: target.artist,
     album: target.album ?? source.album,
     releaseYear: target.releaseYear,
+    artworkUrl: target.artworkUrl ?? source.artworkUrl ?? null,
     variantKind: canonicalVariantKind
   };
 }
@@ -230,6 +231,10 @@ export class DefaultTrackResolver implements TrackResolver {
     this.defaultMaxAgentTurns = options.defaultMaxAgentTurns ?? 5;
   }
 
+  hasLlmGateway(): boolean {
+    return this.llmGateway !== undefined;
+  }
+
   async resolve(
     sourceItem: SourceTrackCandidate,
     targetAdapter: TargetAdapter,
@@ -256,6 +261,7 @@ export class DefaultTrackResolver implements TrackResolver {
           artist: cached.canonical.artist,
           album: cached.canonical.album,
           releaseYear: cached.canonical.releaseYear,
+          artworkUrl: cached.canonical.artworkUrl ?? sourceItem.artworkUrl ?? null,
           variantKind: cached.canonical.variantKind
         },
         sourceVariantKind,
@@ -338,6 +344,7 @@ export class DefaultTrackResolver implements TrackResolver {
       artist: string;
       album: string | null;
       releaseYear: number | null;
+      artworkUrl: string | null;
       variantKind: VariantKind;
     };
     targetTrack: TargetCatalogTrack;
@@ -696,6 +703,7 @@ export class DefaultTrackResolver implements TrackResolver {
                 submission.canonicalReleaseYear !== undefined
                   ? submission.canonicalReleaseYear
                   : targetTrack.releaseYear,
+              artworkUrl: targetTrack.artworkUrl ?? params.sourceItem.artworkUrl ?? null,
               variantKind: canonicalVariant
             },
             sourceVariantKind: resolvedSourceVariant,

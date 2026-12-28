@@ -68,6 +68,7 @@ export const upsertCanonicalTrackInputSchema = z.object({
   artist: nonEmptyText,
   album: nullableText,
   releaseYear: z.number().int().min(1900).max(2100).nullable().optional().transform((value) => value ?? null),
+  artworkUrl: nullableText,
   variantKind: variantKindSchema.optional(),
   now: z.number().int().nonnegative().optional()
 });
@@ -144,4 +145,11 @@ export const listSyncEventsInputSchema = z.object({
   userId: nonEmptyText,
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).default(0)
+});
+
+export const updateUserSettingsInputSchema = z.object({
+  userId: nonEmptyText,
+  autoSyncEnabled: z.boolean().optional(),
+  aiFallbackEnabled: z.boolean().optional(),
+  now: z.number().int().nonnegative().optional()
 });

@@ -23,6 +23,7 @@ export const canonicalTracks = sqliteTable(
     artist: text('artist').notNull(),
     album: text('album'),
     releaseYear: integer('release_year'),
+    artworkUrl: text('artwork_url'),
     variantKind: text('variant_kind').notNull(),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
@@ -141,5 +142,12 @@ export const entitlements = sqliteTable('entitlements', {
   userId: text('user_id').primaryKey(),
   tier: text('tier').notNull(),
   monthlySyncLimit: integer('monthly_sync_limit'),
+  updatedAt: integer('updated_at').notNull()
+});
+
+export const userSettings = sqliteTable('user_settings', {
+  userId: text('user_id').primaryKey(),
+  autoSyncEnabled: integer('auto_sync_enabled').notNull().default(1),
+  aiFallbackEnabled: integer('ai_fallback_enabled').notNull().default(1),
   updatedAt: integer('updated_at').notNull()
 });

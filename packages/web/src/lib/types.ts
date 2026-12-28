@@ -1,0 +1,168 @@
+export type PlatformId = 'qishui' | 'netease' | 'qq' | 'apple_music' | 'spotify';
+export type VariantKind = 'original' | 'cover' | 'live' | 'instrumental' | 'remix' | 'unofficial_clip';
+export type SyncStatus = 'pending' | 'synced' | 'unavailable' | 'failed' | 'suppressed';
+export type ResolutionStage = 'cache' | 'deterministic' | 'agent';
+export type AccountStatus = 'connected' | 'expired' | 'error' | 'disconnected';
+export type TabKey = 'vault' | 'activity' | 'connections';
+export type ImportRange = '3m' | '1y' | 'all';
+
+export interface CanonicalTrack {
+  id: string;
+  userId: string;
+  isrc: string | null;
+  title: string;
+  artist: string;
+  album: string | null;
+  releaseYear: number | null;
+  artworkUrl: string | null;
+  variantKind: VariantKind;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
+export interface PlatformItem {
+  id: string;
+  userId: string;
+  canonicalTrackId: string;
+  platform: PlatformId;
+  role: 'source' | 'target';
+  platformTrackId: string;
+  rawTitle: string;
+  rawArtist: string;
+  rawAlbum: string | null;
+  rawUrl: string | null;
+  variantKind: VariantKind;
+  syncStatus: SyncStatus;
+  matchReason: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SyncEvent {
+  id: string;
+  userId: string;
+  canonicalTrackId: string | null;
+  sourcePlatform: PlatformId;
+  targetPlatform: PlatformId | null;
+  resolutionStage: ResolutionStage;
+  status: SyncStatus;
+  reason: string | null;
+  modelProvider: string | null;
+  modelId: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  createdAt: number;
+}
+
+export interface TrackSummary {
+  canonical: CanonicalTrack;
+  sourceItems: PlatformItem[];
+  targetItems: PlatformItem[];
+  aggregateStatus: SyncStatus;
+  hasVariantSource: boolean;
+}
+
+export interface TrackDetail {
+  canonical: CanonicalTrack;
+  sourceItems: PlatformItem[];
+  targetItems: PlatformItem[];
+  recentEvents: SyncEvent[];
+}
+
+export interface PagedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PublicConnectionView {
+  id: string;
+  platform: PlatformId;
+  status: AccountStatus;
+  cursor: string | null;
+  lastVerifiedAt: number | null;
+  hasCredentials: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UserSettingsView {
+  autoSyncEnabled: boolean;
+  aiFallbackEnabled: boolean;
+  aiConfigured: boolean;
+}
+
+export interface TargetSearchCandidate {
+  platformTrackId: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  releaseYear: number | null;
+  isrc: string | null;
+  artworkUrl: string | null;
+  rawUrl: string | null;
+  variantKind: VariantKind;
+}
+
+export interface TargetSearchResponse {
+  platform: PlatformId;
+  query: string;
+  items: TargetSearchCandidate[];
+}
+
+export interface QrStartResponse {
+  sessionId: string;
+  qrUrl: string;
+  qrImageDataUrl: string | null;
+  expiresAt: number;
+}
+
+export interface QrPollResponse {
+  status: 'waiting' | 'scanned' | 'confirmed' | 'cancelled' | 'expired' | 'failed';
+  message: string;
+  retryAfterMs?: number | null;
+  cooling?: boolean;
+  baselineEstablished?: boolean;
+  account?: PublicConnectionView;
+}
+
+export interface SyncBatchSummary {
+  total?: number;
+  synced?: number;
+  previewed?: number;
+  skipped?: number;
+  unavailable?: number;
+  failed?: number;
+  abortedByAuthExpired?: boolean;
+}
+
+export interface ImportHistoryResponse {
+  page: number;
+  pageSize: number;
+  importedCount: number;
+  filterMode: 'timestamp' | 'recent_fallback' | 'all';
+  nextCursor: string | null;
+  hasMore: boolean;
+  total: number | null;
+  batch?: SyncBatchSummary | null;
+}
+
+export interface AuthStatusResponse {
+  authEnabled: boolean;
+  authenticated: boolean;
+  mode: string;
+}
+
+export interface TrackSyncOutcome {
+  platform: PlatformId;
+  platformTrackId: string;
+  canonicalTrackId: string | null;
+  resolutionStage: ResolutionStage;
+  status: SyncStatus;
+  targetCatalogTrackId: string | null;
+  reason: string;
+  skippedWrite: boolean;
+}

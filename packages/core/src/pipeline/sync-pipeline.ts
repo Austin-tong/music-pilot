@@ -90,6 +90,8 @@ const sourceCandidateInputSchema = z.object({
   isrc: strictIsrcSchema.nullable().optional().transform((v) => v ?? null),
   durationMs: z.number().int().nonnegative().nullable().optional().transform((v) => v ?? null),
   url: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  artworkUrl: z.string().trim().min(1).nullable().optional().transform((v) => v ?? null),
+  collectedAt: z.number().int().nonnegative().nullable().optional().transform((v) => v ?? null),
   hintVariantKind: variantKindSchema.optional()
 });
 
@@ -249,6 +251,11 @@ export class SyncPipeline {
     return Array.from(this.targetAdapters.keys());
   }
 
+  hasLlmGateway(): boolean {
+    const resolver = this.trackResolver as { hasLlmGateway?: () => boolean };
+    return typeof resolver.hasLlmGateway === 'function' ? resolver.hasLlmGateway() : false;
+  }
+
   async ingestAndSync(
     userId: string,
     sourceItems: SourceTrackCandidate[],
@@ -282,6 +289,8 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(options.targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, options.targetPlatform);
+      const effectiveAllowAgentFallback =
+        options.allowAgentFallback ?? this.vaultStore.getUserSettings(userId).aiFallbackEnabled;
 
       for (let i = 0; i < validatedItems.length; i += 1) {
         const sourceItem = validatedItems[i];
@@ -294,7 +303,7 @@ export class SyncPipeline {
           targetAdapter,
           targetAccount,
           {
-            allowAgentFallback: options.allowAgentFallback ?? true,
+            allowAgentFallback: effectiveAllowAgentFallback,
             maxAgentTurns: options.maxAgentTurns,
             dryRun,
             persistSourceItem: true
@@ -523,6 +532,8 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      const effectiveAllowAgentFallback =
+        options?.allowAgentFallback ?? this.vaultStore.getUserSettings(userId).aiFallbackEnabled;
 
       const outcome = await this.processSingleTrack(
         userId,
@@ -530,7 +541,7 @@ export class SyncPipeline {
         targetAdapter,
         targetAccount,
         {
-          allowAgentFallback: options?.allowAgentFallback ?? true,
+          allowAgentFallback: effectiveAllowAgentFallback,
           maxAgentTurns: options?.maxAgentTurns,
           dryRun: false,
           forcedCanonicalTrackId: canonicalTrackId,
@@ -687,6 +698,7 @@ export class SyncPipeline {
             title: existingBySource?.canonical.title ?? sourceItem.title,
             artist: existingBySource?.canonical.artist ?? sourceItem.artist,
             album: existingBySource?.canonical.album ?? sourceItem.album,
+            artworkUrl: existingBySource?.canonical.artworkUrl ?? sourceItem.artworkUrl ?? null,
             variantKind: existingBySource?.canonical.variantKind ?? resolution.sourceVariantKind
           });
           canonicalId = canonical.id;
@@ -830,13 +842,30 @@ export class SyncPipeline {
       reusingExistingCanonical = true;
     }
 
-    // 持久化单曲权威资产（复用他来源已建权威档案时不再重复覆盖其元数据；对脏 releaseYear 做清洗）
+    // 持久化单曲权威资产（复用他来源已建权威档案时不再重复覆盖其元数据；若旧档案缺少封面则补全；对脏 releaseYear 做清洗）
     let canonical;
     try {
       const reusedCanonical = existingTargetOwner?.canonical ?? existingIsrcOwner;
+      const resolvedArtworkUrl =
+        resolution.canonical.artworkUrl ??
+        resolution.targetTrack.artworkUrl ??
+        sourceItem.artworkUrl ??
+        null;
       canonical =
         reusingExistingCanonical && reusedCanonical
-          ? reusedCanonical
+          ? !reusedCanonical.artworkUrl && resolvedArtworkUrl
+            ? this.vaultStore.upsertCanonicalTrack({
+                id: reusedCanonical.id,
+                userId,
+                isrc: reusedCanonical.isrc,
+                title: reusedCanonical.title,
+                artist: reusedCanonical.artist,
+                album: reusedCanonical.album,
+                releaseYear: reusedCanonical.releaseYear,
+                artworkUrl: resolvedArtworkUrl,
+                variantKind: reusedCanonical.variantKind
+              })
+            : reusedCanonical
           : this.vaultStore.upsertCanonicalTrack({
               id: effectiveCanonicalId,
               userId,
@@ -845,6 +874,7 @@ export class SyncPipeline {
               artist: resolution.canonical.artist,
               album: resolution.canonical.album,
               releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
+              artworkUrl: resolvedArtworkUrl,
               variantKind: resolution.canonical.variantKind
             });
     } catch {

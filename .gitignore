@@ -1,5 +1,6 @@
 node_modules/
 /dist/
+packages/web/dist/
 state/
 selftest-report.json
 .env

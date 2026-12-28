@@ -395,6 +395,7 @@ describe('SpotifyTargetAdapter 行为与安全边界', () => {
       releaseYear: 2003,
       isrc: 'CNZ120300001',
       url: 'https://open.spotify.com/track/sp-track-1',
+      artworkUrl: null,
       variantKind: 'original'
     });
     expect(tracks[1]?.variantKind).toBe('live');

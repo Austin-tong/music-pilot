@@ -1,4 +1,4 @@
-# 多阶段精简构建：music-pilot v2 单容器自托管镜像
+# 多阶段精简构建：music-pilot v2 单容器自托管镜像（含 L1 暖光液态玻璃 Web 控制台）
 FROM node:24-bookworm-slim AS builder
 
 WORKDIR /app
@@ -28,6 +28,7 @@ COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/packages/core/drizzle ./packages/core/drizzle
+COPY --from=builder /app/packages/web/dist ./packages/web/dist
 
 # 以非 root 用户运行，数据目录挂载到 /data 卷
 RUN mkdir -p /data && chown -R node:node /app /data

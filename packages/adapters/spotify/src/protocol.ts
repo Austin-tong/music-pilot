@@ -158,6 +158,36 @@ async function executeSpotifyRequest<T>(
   }
 }
 
+function parseSpotifyArtworkUrl(albumNode: Record<string, unknown> | null): string | null {
+  if (!albumNode || !Array.isArray(albumNode['images'])) {
+    return null;
+  }
+  const images = albumNode['images'].filter(isRecord);
+  let fallbackUrl: string | null = null;
+  let bestUrl: string | null = null;
+  let bestDelta = Number.POSITIVE_INFINITY;
+
+  for (const img of images) {
+    const rawUrl = asNonEmptyString(img['url']);
+    if (!rawUrl || (!rawUrl.startsWith('https://') && !rawUrl.startsWith('http://'))) {
+      continue;
+    }
+    if (!fallbackUrl) {
+      fallbackUrl = rawUrl;
+    }
+    const width =
+      typeof img['width'] === 'number' && Number.isFinite(img['width']) ? img['width'] : null;
+    if (width !== null) {
+      const delta = Math.abs(width - 300);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestUrl = rawUrl;
+      }
+    }
+  }
+  return bestUrl ?? fallbackUrl;
+}
+
 /**
  * 将 Spotify track JSON 对象映射为标准 TargetCatalogTrack。
  * 安全跳过 null 或畸形字段；变体识别统一复用 core 的 detectVariantKind。
@@ -193,6 +223,7 @@ export function mapSpotifyTrackToCatalogTrack(
   const albumNode = isRecord(resource['album']) ? resource['album'] : null;
   const album = albumNode ? asNonEmptyString(albumNode['name']) : null;
   const releaseYear = albumNode ? parseReleaseYear(albumNode['release_date']) : null;
+  const artworkUrl = parseSpotifyArtworkUrl(albumNode);
 
   const externalIds = isRecord(resource['external_ids'])
     ? resource['external_ids']
@@ -215,6 +246,7 @@ export function mapSpotifyTrackToCatalogTrack(
     releaseYear,
     isrc,
     url,
+    artworkUrl,
     variantKind
   };
 }

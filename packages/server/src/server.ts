@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import type { ZodError } from 'zod';
 import {
@@ -67,6 +70,7 @@ import {
   neteaseImportHistorySchema,
   neteaseQrStartRequestSchema,
   paginationQuerySchema,
+  patchSettingsRequestSchema,
   qishuiImportHistorySchema,
   qqConnectRequestSchema,
   qqImportHistorySchema,
@@ -77,6 +81,8 @@ import {
   spotifyOauthCallbackRequestSchema,
   spotifyOauthStartRequestSchema,
   syncRunRequestSchema,
+  targetSearchParamsSchema,
+  targetSearchQuerySchema,
   trackIdParamsSchema,
   tracksQueryParamsSchema
 } from './schemas.js';
@@ -97,6 +103,10 @@ export interface ServerDependencies {
   defaultUserId?: string;
   logger?: boolean;
   auth?: ServerAuthOptions;
+  /** 可选覆盖：是否配置了可用的 LlmGateway（默认读取 syncPipeline.hasLlmGateway()）。 */
+  aiConfigured?: boolean;
+  /** 可选覆盖：前端构建产物目录（默认自动探测 packages/web/dist）。 */
+  staticDir?: string | null;
 }
 
 interface SpotifyOauthStateEntry {
@@ -181,6 +191,90 @@ function toAdapterMap<T extends { readonly id: PlatformId }>(
 
 const MAX_SYNC_PAGES_PER_RUN = 20;
 const PUBLIC_AUTH_PATHS = new Set(['/v1/auth/login', '/v1/auth/logout', '/v1/auth/status']);
+const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
+const RANGE_TO_MS: Record<'3m' | '1y', number> = {
+  '3m': 90 * 24 * 60 * 60 * 1000,
+  '1y': 365 * 24 * 60 * 60 * 1000
+};
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8'
+};
+
+function normalizeTargetPlatformAlias(raw: string): PlatformId | null {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'apple-music' || normalized === 'apple_music') {
+    return 'apple_music';
+  }
+  if (normalized === 'spotify') {
+    return 'spotify';
+  }
+  return null;
+}
+
+function resolveDefaultWebDistDir(): string | null {
+  const candidates = [
+    resolve(process.cwd(), 'packages/web/dist'),
+    resolve(process.cwd(), '../web/dist'),
+    resolve(CURRENT_DIR, '../../web/dist'),
+    resolve(CURRENT_DIR, '../../../packages/web/dist')
+  ];
+  for (const dir of candidates) {
+    try {
+      if (existsSync(join(dir, 'index.html'))) {
+        return dir;
+      }
+    } catch {
+      // 继续尝试下一个候选路径
+    }
+  }
+  return null;
+}
+
+function isApiOrHealthPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  return lower === '/health' || lower === '/v1' || lower.startsWith('/v1/');
+}
+
+function tryResolveStaticFile(rootDir: string, pathname: string): string | null {
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (decodedPath.includes('\0')) {
+    return null;
+  }
+  const relativePath = decodedPath.replace(/^\/+/, '');
+  const candidate = resolve(rootDir, relativePath || 'index.html');
+  const rootPrefix = rootDir.endsWith(sep) ? rootDir : `${rootDir}${sep}`;
+  if (candidate !== rootDir && !candidate.startsWith(rootPrefix)) {
+    return null;
+  }
+  try {
+    const stat = statSync(candidate);
+    if (stat.isFile()) {
+      return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function getRequestPathname(url: string): string {
   const queryIndex = url.indexOf('?');
@@ -240,6 +334,12 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const neteaseQrPollInFlight = new Map<string, Promise<unknown>>();
   const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
   const auth = createAuthController(deps.auth);
+  const staticRoot =
+    deps.staticDir === undefined
+      ? resolveDefaultWebDistDir()
+      : deps.staticDir && existsSync(join(deps.staticDir, 'index.html'))
+        ? resolve(deps.staticDir)
+        : null;
   const app = Fastify({ logger: deps.logger ?? false });
 
   // 自托管鉴权拦截：在 onRequest 阶段（请求体解析前）执行，
@@ -297,7 +397,37 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return sendError(reply, 500, 'INTERNAL_ERROR', '服务内部错误，请稍后重试');
   });
 
-  app.setNotFoundHandler((_request, reply) => {
+  app.setNotFoundHandler((request, reply) => {
+    const pathname = getRequestPathname(request.url);
+    if (
+      staticRoot &&
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      !isApiOrHealthPath(pathname)
+    ) {
+      const staticFile = tryResolveStaticFile(staticRoot, pathname);
+      if (staticFile) {
+        const ext = extname(staticFile).toLowerCase();
+        const contentType = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
+        const isImmutableAsset = pathname.startsWith('/assets/');
+        reply.header('Content-Type', contentType);
+        reply.header(
+          'Cache-Control',
+          isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache'
+        );
+        return reply.send(request.method === 'HEAD' ? undefined : readFileSync(staticFile));
+      }
+
+      // SPA fallback：无扩展名路径（或前端路由）回落到 index.html
+      if (!extname(pathname)) {
+        const indexPath = join(staticRoot, 'index.html');
+        if (existsSync(indexPath)) {
+          reply.header('Content-Type', 'text/html; charset=utf-8');
+          reply.header('Cache-Control', 'no-cache');
+          return reply.send(request.method === 'HEAD' ? undefined : readFileSync(indexPath));
+        }
+      }
+    }
+
     return sendError(reply, 404, 'NOT_FOUND', '请求的接口不存在');
   });
 
@@ -471,6 +601,81 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send(events);
   });
 
+  // 同步偏好真实配置读取
+  app.get('/v1/settings', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const settings = deps.vaultStore.getUserSettings(userId);
+    const aiConfigured = deps.aiConfigured ?? deps.syncPipeline.hasLlmGateway();
+    return reply.send({
+      autoSyncEnabled: settings.autoSyncEnabled,
+      aiFallbackEnabled: settings.aiFallbackEnabled,
+      aiConfigured
+    });
+  });
+
+  // 同步偏好真实配置更新
+  app.patch('/v1/settings', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(patchSettingsRequestSchema.safeParse(request.body ?? {}));
+    const updated = deps.vaultStore.updateUserSettings({
+      userId,
+      autoSyncEnabled: body.autoSyncEnabled,
+      aiFallbackEnabled: body.aiFallbackEnabled
+    });
+    const aiConfigured = deps.aiConfigured ?? deps.syncPipeline.hasLlmGateway();
+    return reply.send({
+      autoSyncEnabled: updated.autoSyncEnabled,
+      aiFallbackEnabled: updated.aiFallbackEnabled,
+      aiConfigured
+    });
+  });
+
+  // 目标平台正版目录检索（供替代换绑抽屉直接调用）
+  app.get('/v1/targets/:platform/search', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(targetSearchParamsSchema.safeParse(request.params));
+    const query = parseOrThrow(targetSearchQuerySchema.safeParse(request.query));
+    const platform = normalizeTargetPlatformAlias(params.platform);
+    if (!platform) {
+      return sendError(reply, 400, 'VALIDATION_ERROR', '不支持的目标平台标识');
+    }
+
+    const adapter = targetAdapters.get(platform);
+    if (!adapter) {
+      return sendError(reply, 400, 'TARGET_ADAPTER_UNAVAILABLE', '当前目标平台尚未接入');
+    }
+
+    const account = deps.vaultStore.getAccount(userId, platform);
+    if (!account) {
+      return sendError(reply, 409, 'ACCOUNT_NOT_CONNECTED', '目标平台尚未连接，请先完成授权');
+    }
+    if (account.status === 'expired') {
+      return sendError(reply, 409, 'AUTH_EXPIRED', '目标平台授权已过期，请重新连接');
+    }
+    if (account.status !== 'connected') {
+      return sendError(reply, 409, 'ACCOUNT_NOT_CONNECTED', '目标平台当前未处于已连接状态');
+    }
+
+    const rawResults = await adapter.searchCatalog(account, query.q);
+    const items = rawResults.slice(0, query.limit).map((track) => ({
+      platformTrackId: track.catalogTrackId,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      releaseYear: track.releaseYear,
+      isrc: track.isrc,
+      artworkUrl: track.artworkUrl ?? null,
+      rawUrl: track.url,
+      variantKind: track.variantKind
+    }));
+
+    return reply.send({
+      platform,
+      query: query.q,
+      items
+    });
+  });
+
   // 平台连接状态（绝不泄露加密或明文凭据）
   app.get('/v1/connections', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
@@ -627,9 +832,39 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       body.cursor
     );
 
+    const now = Date.now();
+    const effectiveSinceMs =
+      body.sinceTimestamp !== undefined && body.sinceTimestamp !== null
+        ? body.sinceTimestamp
+        : body.range && body.range !== 'all'
+          ? now - RANGE_TO_MS[body.range]
+          : null;
+
+    let selectedItems = batch.items;
+    let filterMode: 'timestamp' | 'recent_fallback' | 'all' = 'all';
+    if (effectiveSinceMs !== null) {
+      const hasAnyTimestamp = batch.items.some(
+        (item) => typeof item.collectedAt === 'number' && Number.isFinite(item.collectedAt)
+      );
+      if (hasAnyTimestamp) {
+        filterMode = 'timestamp';
+        selectedItems = batch.items.filter(
+          (item) =>
+            typeof item.collectedAt === 'number' && item.collectedAt >= effectiveSinceMs
+        );
+      } else {
+        filterMode = 'recent_fallback';
+        const fallbackCap =
+          body.limit ?? (body.range === '3m' ? 50 : body.range === '1y' ? 200 : body.pageSize);
+        selectedItems = batch.items.slice(0, fallbackCap);
+      }
+    } else if (body.limit !== undefined) {
+      selectedItems = batch.items.slice(0, body.limit);
+    }
+
     const syncResult =
-      batch.items.length > 0
-        ? await deps.syncPipeline.ingestAndSync(userId, batch.items, {
+      selectedItems.length > 0
+        ? await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
             targetPlatform,
             dryRun: body.dryRun,
             allowAgentFallback: body.allowAgentFallback,
@@ -640,7 +875,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send({
       page: body.page,
       pageSize: body.pageSize,
-      importedCount: batch.items.length,
+      importedCount: selectedItems.length,
+      filterMode,
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,

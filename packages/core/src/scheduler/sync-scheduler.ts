@@ -23,6 +23,7 @@ export interface SourceSchedulerState {
 export interface SchedulerTickResult {
   platform: PlatformId;
   status:
+    | 'skipped_disabled'
     | 'skipped_not_connected'
     | 'skipped_in_flight'
     | 'skipped_paused'
@@ -109,7 +110,7 @@ export class SyncScheduler {
   private readonly intervalMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
-  private readonly allowAgentFallback: boolean;
+  private readonly allowAgentFallback: boolean | undefined;
   private readonly maxAgentTurns: number | undefined;
   private readonly maxPagesPerTick: number;
   private readonly now: () => number;
@@ -129,7 +130,7 @@ export class SyncScheduler {
     this.intervalMs = Math.max(1, options.intervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS);
     this.baseBackoffMs = Math.max(1, options.baseBackoffMs ?? this.intervalMs);
     this.maxBackoffMs = Math.max(this.baseBackoffMs, options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
-    this.allowAgentFallback = options.allowAgentFallback ?? true;
+    this.allowAgentFallback = options.allowAgentFallback;
     this.maxAgentTurns = options.maxAgentTurns;
     this.maxPagesPerTick = Math.max(1, options.maxPagesPerTick ?? DEFAULT_MAX_PAGES_PER_TICK);
     this.now = options.now ?? (() => Date.now());
@@ -271,6 +272,18 @@ export class SyncScheduler {
     const platform = adapter.id;
     let account: DecryptedPlatformAccount | null;
     try {
+      const settings = this.vaultStore.getUserSettings(this.userId);
+      if (!settings.autoSyncEnabled) {
+        state.nextRunAt = this.now() + this.intervalMs;
+        return this.emitTick({
+          platform,
+          status: 'skipped_disabled',
+          fetchedCount: 0,
+          batches: [],
+          cursorUpdated: false,
+          nextRunAt: state.nextRunAt
+        });
+      }
       account = this.vaultStore.getAccount(this.userId, platform);
     } catch {
       state.lastErrorCode = 'STORE_READ_FAILED';

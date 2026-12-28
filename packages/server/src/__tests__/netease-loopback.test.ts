@@ -476,7 +476,12 @@ describe('L3 离线回环：Mock 网易云桥 + 真实 Fastify + 临时 SQLite',
 
       const savedAfter = vaultStore.getAccount('user-r', 'netease');
       expect(savedAfter?.credentials).toContain('uid2_cookie');
-      expect(savedAfter?.cursor).toContain('202');
+      const savedAfterCursor = JSON.parse(savedAfter?.cursor ?? '{}') as {
+        anchorTrackId?: string;
+        anchorTrackIds?: string[];
+      };
+      expect(savedAfterCursor.anchorTrackId).toBe('202');
+      expect(savedAfterCursor.anchorTrackIds).toContain('202');
 
       // #2: 换绑回 UID 111 必须清空旧游标并重建 UID 111 基线
       statusMode = 'uid1';
@@ -488,8 +493,12 @@ describe('L3 离线回环：Mock 网易云桥 + 真实 Fastify + 临时 SQLite',
       });
       expect(switchBackRes.statusCode).toBe(200);
       const switchedAccount = vaultStore.getAccount('user-r', 'netease');
-      expect(switchedAccount?.cursor).toContain('101');
-      expect(switchedAccount?.cursor).not.toContain('202');
+      const switchedCursor = JSON.parse(switchedAccount?.cursor ?? '{}') as {
+        anchorTrackId?: string;
+        anchorTrackIds?: string[];
+      };
+      expect(switchedCursor.anchorTrackId).toBe('101');
+      expect(switchedCursor.anchorTrackIds).not.toContain('202');
 
       // 换绑后首次增量拉取返回 []
       if (!switchedAccount) {

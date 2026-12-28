@@ -111,6 +111,7 @@ function start(): void {
     qqSourceAdapter,
     neteaseSourceAdapter,
     syncScheduler,
+    aiConfigured: Boolean(llmGateway),
     logger: true,
     auth: {
       adminPassword,
