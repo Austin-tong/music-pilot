@@ -3,15 +3,15 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'state/**', '.agents/**', '**/*.d.ts', 'eslint.config.mjs']
+    ignores: ['dist/**', 'packages/web/dist/**', 'node_modules/**', 'state/**', '.agents/**', '**/*.d.ts', 'eslint.config.mjs']
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked.map((cfg) => ({
     ...cfg,
-    files: ['packages/**/*.ts', 'vitest.config.ts']
+    files: ['packages/core/**/*.ts', 'packages/server/**/*.ts', 'packages/adapters/**/*.ts', 'vitest.config.ts']
   })),
   {
-    files: ['packages/**/*.ts', 'vitest.config.ts'],
+    files: ['packages/core/**/*.ts', 'packages/server/**/*.ts', 'packages/adapters/**/*.ts', 'vitest.config.ts'],
     languageOptions: {
       parserOptions: {
         project: ['./tsconfig.typecheck.json'],
@@ -25,6 +25,27 @@ export default tseslint.config(
         'error',
         { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }
       ]
+    }
+  },
+  ...tseslint.configs.recommended.map((cfg) => ({
+    ...cfg,
+    files: ['packages/web/**/*.{ts,tsx}']
+  })),
+  {
+    files: ['packages/web/**/*.{ts,tsx}'],
+    languageOptions: {
+      parserOptions: {
+        project: ['./packages/web/tsconfig.json'],
+        tsconfigRootDir: import.meta.dirname
+      }
+    },
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }
+      ],
+      'no-unused-vars': 'off'
     }
   },
   {

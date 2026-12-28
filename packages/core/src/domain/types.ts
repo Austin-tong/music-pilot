@@ -45,6 +45,7 @@ export interface CanonicalTrack {
   artist: string;
   album: string | null;
   releaseYear: number | null;
+  artworkUrl: string | null;
   variantKind: VariantKind;
   createdAt: number;
   updatedAt: number;
@@ -103,6 +104,13 @@ export interface EntitlementRecord {
   userId: string;
   tier: EntitlementTier;
   monthlySyncLimit: number | null;
+  updatedAt: number;
+}
+
+export interface UserSettings {
+  userId: string;
+  autoSyncEnabled: boolean;
+  aiFallbackEnabled: boolean;
   updatedAt: number;
 }
 

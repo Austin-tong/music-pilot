@@ -23,6 +23,7 @@ export interface SourceSchedulerState {
 export interface SchedulerTickResult {
   platform: PlatformId;
   status:
+    | 'skipped_disabled'
     | 'skipped_not_connected'
     | 'skipped_in_flight'
     | 'skipped_paused'
@@ -271,6 +272,18 @@ export class SyncScheduler {
     const platform = adapter.id;
     let account: DecryptedPlatformAccount | null;
     try {
+      const settings = this.vaultStore.getUserSettings(this.userId);
+      if (!settings.autoSyncEnabled) {
+        state.nextRunAt = this.now() + this.intervalMs;
+        return this.emitTick({
+          platform,
+          status: 'skipped_disabled',
+          fetchedCount: 0,
+          batches: [],
+          cursorUpdated: false,
+          nextRunAt: state.nextRunAt
+        });
+      }
       account = this.vaultStore.getAccount(this.userId, platform);
     } catch {
       state.lastErrorCode = 'STORE_READ_FAILED';

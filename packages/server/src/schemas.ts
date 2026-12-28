@@ -86,9 +86,26 @@ export const qishuiImportHistorySchema = z.object({
   pageSize: z.number().int().min(1).max(100).default(50),
   cursor: z.string().trim().min(1).nullable().optional(),
   targetPlatform: platformIdSchema.optional(),
+  range: z.enum(['3m', '1y', 'all']).optional(),
+  sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
   dryRun: z.boolean().optional(),
   allowAgentFallback: z.boolean().optional(),
   maxAgentTurns: z.number().int().min(1).max(10).optional()
+});
+
+export const targetSearchParamsSchema = z.object({
+  platform: nonEmptyText
+});
+
+export const targetSearchQuerySchema = z.object({
+  q: z.string().trim().min(1, '搜索关键词不能为空').max(200),
+  limit: z.coerce.number().int().min(1).max(25).default(10)
+});
+
+export const patchSettingsRequestSchema = z.object({
+  autoSyncEnabled: z.boolean().optional(),
+  aiFallbackEnabled: z.boolean().optional()
 });
 
 const httpUrlSchema = z

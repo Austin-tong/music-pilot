@@ -180,6 +180,7 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
         releaseYear: 2003,
         isrc: 'CNZ120300001',
         url: 'https://music.apple.com/cn/album/1001',
+        artworkUrl: null,
         variantKind: 'original'
       },
       {
@@ -191,6 +192,7 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
         releaseYear: 2019,
         isrc: null,
         url: 'https://music.apple.com/cn/album/1002',
+        artworkUrl: null,
         variantKind: 'live'
       }
     ]);

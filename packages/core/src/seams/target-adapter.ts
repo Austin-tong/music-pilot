@@ -11,6 +11,7 @@ export interface TargetCatalogTrack {
   releaseYear: number | null;
   isrc: string | null;
   url: string | null;
+  artworkUrl?: string | null;
   variantKind: VariantKind;
 }
 

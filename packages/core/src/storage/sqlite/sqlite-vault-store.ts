@@ -11,6 +11,7 @@ import {
   recordSyncEventInputSchema,
   saveAccountInputSchema,
   trackQuerySchema,
+  updateUserSettingsInputSchema,
   upsertCanonicalTrackInputSchema
 } from '../../domain/schemas.js';
 import type {
@@ -27,6 +28,7 @@ import type {
   TrackDetail,
   TrackQuery,
   TrackSummary,
+  UserSettings,
   VariantKind
 } from '../../domain/types.js';
 import type { SecretCipher } from '../../seams/secret-cipher.js';
@@ -37,6 +39,7 @@ import type {
   RebindTargetItemInput,
   RecordSyncEventInput,
   SaveAccountInput,
+  UpdateUserSettingsInput,
   UpsertCanonicalTrackInput,
   VaultStore
 } from '../../seams/vault-store.js';
@@ -45,7 +48,8 @@ import {
   canonicalTracks,
   platformAccounts,
   platformItems,
-  syncEvents
+  syncEvents,
+  userSettings
 } from './schema.js';
 
 function parseOrThrow<T>(
@@ -69,6 +73,7 @@ function toCanonicalTrack(row: typeof canonicalTracks.$inferSelect): CanonicalTr
     artist: row.artist,
     album: row.album,
     releaseYear: row.releaseYear,
+    artworkUrl: row.artworkUrl ?? null,
     variantKind: row.variantKind as VariantKind,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -283,6 +288,7 @@ export class SqliteVaultStore implements VaultStore {
               artist: parsed.artist,
               album: parsed.album ?? existingByIsrc.album,
               releaseYear: parsed.releaseYear ?? existingByIsrc.releaseYear,
+              artworkUrl: parsed.artworkUrl ?? existingByIsrc.artworkUrl,
               variantKind: parsed.variantKind ?? existingByIsrc.variantKind,
               updatedAt: now
             })
@@ -320,6 +326,7 @@ export class SqliteVaultStore implements VaultStore {
             artist: parsed.artist,
             album: parsed.album ?? existingById.album,
             releaseYear: parsed.releaseYear ?? existingById.releaseYear,
+            artworkUrl: parsed.artworkUrl ?? existingById.artworkUrl,
             variantKind: parsed.variantKind ?? existingById.variantKind,
             updatedAt: now
           })
@@ -358,6 +365,7 @@ export class SqliteVaultStore implements VaultStore {
           artist: parsed.artist,
           album: parsed.album,
           releaseYear: parsed.releaseYear,
+          artworkUrl: parsed.artworkUrl,
           variantKind: parsed.variantKind ?? 'original',
           createdAt: now,
           updatedAt: now,
@@ -1114,6 +1122,85 @@ export class SqliteVaultStore implements VaultStore {
       .where(eq(platformAccounts.userId, userId))
       .all()
       .map(toPlatformAccount);
+  }
+
+  getUserSettings(userId: string): UserSettings {
+    const row = this.db
+      .select()
+      .from(userSettings)
+      .where(eq(userSettings.userId, userId))
+      .get();
+    if (!row) {
+      return {
+        userId,
+        autoSyncEnabled: true,
+        aiFallbackEnabled: true,
+        updatedAt: 0
+      };
+    }
+    return {
+      userId: row.userId,
+      autoSyncEnabled: row.autoSyncEnabled !== 0,
+      aiFallbackEnabled: row.aiFallbackEnabled !== 0,
+      updatedAt: row.updatedAt
+    };
+  }
+
+  updateUserSettings(input: UpdateUserSettingsInput): UserSettings {
+    const parsed = parseOrThrow(updateUserSettingsInputSchema.safeParse(input));
+    const now = parsed.now ?? Date.now();
+
+    const tx = this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(userSettings)
+        .where(eq(userSettings.userId, parsed.userId))
+        .get();
+
+      const autoSyncEnabled =
+        parsed.autoSyncEnabled !== undefined
+          ? parsed.autoSyncEnabled
+          : existing
+            ? existing.autoSyncEnabled !== 0
+            : true;
+      const aiFallbackEnabled =
+        parsed.aiFallbackEnabled !== undefined
+          ? parsed.aiFallbackEnabled
+          : existing
+            ? existing.aiFallbackEnabled !== 0
+            : true;
+
+      if (existing) {
+        this.db
+          .update(userSettings)
+          .set({
+            autoSyncEnabled: autoSyncEnabled ? 1 : 0,
+            aiFallbackEnabled: aiFallbackEnabled ? 1 : 0,
+            updatedAt: now
+          })
+          .where(eq(userSettings.userId, parsed.userId))
+          .run();
+      } else {
+        this.db
+          .insert(userSettings)
+          .values({
+            userId: parsed.userId,
+            autoSyncEnabled: autoSyncEnabled ? 1 : 0,
+            aiFallbackEnabled: aiFallbackEnabled ? 1 : 0,
+            updatedAt: now
+          })
+          .run();
+      }
+
+      return {
+        userId: parsed.userId,
+        autoSyncEnabled,
+        aiFallbackEnabled,
+        updatedAt: now
+      };
+    });
+
+    return tx.immediate();
   }
 
   close(): void {

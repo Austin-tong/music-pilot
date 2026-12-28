@@ -16,6 +16,9 @@ export interface SourceTrackCandidate {
   isrc: string | null;
   durationMs: number | null;
   url: string | null;
+  artworkUrl?: string | null;
+  /** 源平台提供的收藏/点赞毫秒时间戳（若上游未返回则为 null/undefined）。 */
+  collectedAt?: number | null;
   hintVariantKind?: VariantKind;
 }
 
@@ -34,6 +37,7 @@ export interface MatchedResolution {
     artist: string;
     album: string | null;
     releaseYear: number | null;
+    artworkUrl?: string | null;
     variantKind: VariantKind;
   };
   sourceVariantKind: VariantKind;

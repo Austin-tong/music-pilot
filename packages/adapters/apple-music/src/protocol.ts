@@ -24,6 +24,10 @@ export const DEFAULT_APPLE_MUSIC_TIMEOUT_MS = 10_000;
 export const DEFAULT_APPLE_MUSIC_SEARCH_LIMIT = 10;
 const DEFAULT_RETRY_AFTER_MS = 1_000;
 
+interface AppleMusicArtwork {
+  url?: unknown;
+}
+
 interface AppleMusicSongAttributes {
   name?: unknown;
   artistName?: unknown;
@@ -31,7 +35,23 @@ interface AppleMusicSongAttributes {
   releaseDate?: unknown;
   isrc?: unknown;
   url?: unknown;
+  artwork?: AppleMusicArtwork;
   contentRating?: unknown;
+}
+
+function parseArtworkUrl(raw: unknown): string | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const template = asNonEmptyString(raw['url']);
+  if (!template) {
+    return null;
+  }
+  const resolved = template.replace(/\{w\}/g, '300').replace(/\{h\}/g, '300');
+  if (!resolved.startsWith('https://') && !resolved.startsWith('http://')) {
+    return null;
+  }
+  return resolved;
 }
 
 interface AppleMusicStorefrontResponse {
@@ -212,6 +232,7 @@ export function mapAppleMusicSongToCatalogTrack(
   const releaseYear = parseReleaseYear(attrs.releaseDate);
   const isrc = normalizeIsrc(asNonEmptyString(attrs.isrc));
   const url = asNonEmptyString(attrs.url);
+  const artworkUrl = parseArtworkUrl(attrs.artwork);
   const variantKind = detectVariantKind(title, album);
 
   return {
@@ -223,6 +244,7 @@ export function mapAppleMusicSongToCatalogTrack(
     releaseYear,
     isrc,
     url,
+    artworkUrl,
     variantKind
   };
 }

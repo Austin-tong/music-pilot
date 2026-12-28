@@ -57,10 +57,16 @@ interface QishuiRawTrack {
   isrc?: unknown;
   share_url?: unknown;
   url?: unknown;
+  cover_url?: unknown;
+  pic_url?: unknown;
 }
 
 interface QishuiMixedCollectionItem {
   playable?: QishuiRawTrack;
+  collected_at?: unknown;
+  created_at?: unknown;
+  add_time?: unknown;
+  like_time?: unknown;
 }
 
 interface QishuiCollectionPayload {
@@ -141,7 +147,80 @@ function parseIsrc(raw: unknown): string | null {
   return null;
 }
 
-function parseTrackItem(raw: QishuiRawTrack): SourceTrackCandidate | null {
+function parseHttpUrl(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+      return trimmed;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as { urls?: unknown; uri?: unknown; url?: unknown };
+    if (Array.isArray(obj.urls)) {
+      for (const entry of obj.urls) {
+        const parsed = parseHttpUrl(entry);
+        if (parsed) {
+          return parsed;
+        }
+      }
+    }
+    const direct = parseHttpUrl(obj.url) ?? parseHttpUrl(obj.uri);
+    if (direct) {
+      return direct;
+    }
+  }
+  return null;
+}
+
+function parseArtworkUrl(raw: QishuiRawTrack): string | null {
+  const direct = parseHttpUrl(raw.cover_url) ?? parseHttpUrl(raw.pic_url);
+  if (direct) {
+    return direct;
+  }
+  const albumObj = raw.album ?? raw.al;
+  if (albumObj && typeof albumObj === 'object') {
+    const al = albumObj as {
+      url_cover?: unknown;
+      cover_url?: unknown;
+      pic_url?: unknown;
+      cover?: unknown;
+      picUrl?: unknown;
+    };
+    return (
+      parseHttpUrl(al.url_cover) ??
+      parseHttpUrl(al.cover_url) ??
+      parseHttpUrl(al.pic_url) ??
+      parseHttpUrl(al.cover) ??
+      parseHttpUrl(al.picUrl)
+    );
+  }
+  return null;
+}
+
+function parseCollectedAtMs(entry: QishuiMixedCollectionItem): number | null {
+  const raw = entry.collected_at ?? entry.like_time ?? entry.add_time ?? entry.created_at;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    // 10 位秒级时间戳转换为 13 位毫秒级
+    return raw < 10_000_000_000 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const numeric = Number(raw.trim());
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return numeric < 10_000_000_000 ? Math.round(numeric * 1000) : Math.round(numeric);
+    }
+    const parsedDate = Date.parse(raw.trim());
+    if (!Number.isNaN(parsedDate) && parsedDate > 0) {
+      return parsedDate;
+    }
+  }
+  return null;
+}
+
+function parseTrackItem(
+  raw: QishuiRawTrack,
+  entry?: QishuiMixedCollectionItem
+): SourceTrackCandidate | null {
   const id = asIdString(raw.id);
   const title =
     asText(raw.name) || asText(raw.title) || asText(raw.songname) || asText(raw.public_title);
@@ -152,6 +231,8 @@ function parseTrackItem(raw: QishuiRawTrack): SourceTrackCandidate | null {
   const album = parseAlbumName(raw.album ?? raw.al);
   const isrc = parseIsrc(raw.isrc);
   const durationMs = parseDurationMs(raw);
+  const artworkUrl = parseArtworkUrl(raw);
+  const collectedAt = entry ? parseCollectedAtMs(entry) : null;
   const url =
     asText(raw.share_url) ||
     asText(raw.url) ||
@@ -165,7 +246,9 @@ function parseTrackItem(raw: QishuiRawTrack): SourceTrackCandidate | null {
     album,
     isrc,
     durationMs,
-    url
+    url,
+    artworkUrl,
+    collectedAt
   };
 }
 
@@ -515,7 +598,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const items: SourceTrackCandidate[] = [];
     for (const entry of rawItems) {
       if (entry && typeof entry === 'object' && entry.playable && typeof entry.playable === 'object') {
-        const parsed = parseTrackItem(entry.playable);
+        const parsed = parseTrackItem(entry.playable, entry);
         if (parsed) {
           items.push(parsed);
         }

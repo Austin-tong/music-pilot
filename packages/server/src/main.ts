@@ -72,6 +72,7 @@ function start(): void {
     targetAdapters,
     qishuiSourceAdapter,
     syncScheduler,
+    aiConfigured: Boolean(llmGateway),
     logger: true,
     auth: {
       adminPassword,
