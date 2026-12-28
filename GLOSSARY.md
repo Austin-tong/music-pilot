@@ -11,7 +11,7 @@ _Avoid_: 歌单缓存、本地库、同步表
 _Avoid_: 歌曲记录、源曲目、目标曲目
 
 **Variant（变体）**：
-同一音乐作品的非标准版本，包括翻唱（`cover`）、现场（`live`）、伴奏（`instrumental`）、混音（`remix`）或非官方剪辑版；默认归挂到对应的 **Canonical Track** 下作为来源记录，仅当该变体本身为官方独立发行且无原版时才独立成 **Canonical Track**。
+同一音乐作品的不同版本，包括原版（`original`）、翻唱（`cover`）、现场（`live`）、伴奏（`instrumental`）、混音（`remix`）和非官方剪辑（`unofficial_clip`）。解析时优先匹配目标平台上的同款正式版本。仅当目标平台缺少同款正式版本，或来源为非官方剪辑时，才尝试匹配正式原版。即使回退到原版，来源 **Platform Item** 仍保留原始版本类型。
 _Avoid_: 相似曲目、替代版
 
 **Platform Item（平台条目）**：
@@ -23,5 +23,5 @@ _Avoid_: 映射行、外部歌
 _Avoid_: 抓取、拉取同步
 
 **Resolution（曲目解析）**：
-将一条源 **Platform Item** 判定归属到某条 **Canonical Track** 并确定目标平台对应正版曲目的过程，依次经由缓存命中、确定性直配和 Agent 深度分辨完成。
+判定来源 **Platform Item** 的 **Canonical Track** 归属并查找目标平台正版曲目的过程。先查缓存，再尝试确定性同版直配。非官方剪辑跳过直配。前两阶段均未命中时，若未启用 AI 或未配置可用模型，则直接返回 `unavailable`。否则由 Agent 进一步辨别版本，按上述条件尝试回退，仍无法可靠匹配则返回 `unavailable`。
 _Avoid_: 模糊搜索、AI 猜歌
