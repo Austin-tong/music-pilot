@@ -566,6 +566,90 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
     }
   });
 
+  it.each(['verify', 'sync', 'scheduler'])('%s 复用旧账号身份，失败或并发变化不补写', async (mode) => {
+    const vaultStore = new SqliteVaultStore({
+      dbPath: ':memory:',
+      cipher: AesGcmSecretCipher.fromBase64Key(Buffer.alloc(32, 3).toString('base64'))
+    });
+    const legacy = serializeQishuiCredentials({
+      sessionId: 'legacy', cookie: 'sessionid=legacy',
+      device: { deviceId: '1', installId: '2', aid: '386088' }
+    });
+    const save = (cursor: string, plaintextCredentials = legacy) => vaultStore.saveAccount({
+      userId: 'local-user', platform: 'qishui', status: 'connected',
+      plaintextCredentials, cursor, now: 1234
+    });
+    const read = () => vaultStore.getAccount('local-user', 'qishui');
+    let race: (() => void) | undefined;
+    let failing = true;
+    let meCalls = 0;
+    const adapter = new QishuiSourceAdapter({
+      fetchImpl: (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname.endsWith('/me')) {
+          meCalls++;
+          race?.();
+          return Promise.resolve(Response.json({
+            status_code: 0, my_info: { id: 'verified-private-id' }
+          }, { status: failing && mode === 'verify' ? 503 : 200 }));
+        }
+        return Promise.resolve(Response.json({
+          status_code: 0, mixed_collections: [], has_more: false
+        }, { status: failing ? 503 : 200 }));
+      }
+    });
+    const syncPipeline = new SyncPipeline({
+      vaultStore, trackResolver: new DefaultTrackResolver({ vaultStore }),
+      entitlementGate: new OpenSourceEntitlementGate()
+    });
+    const sourceAdapters = { qishui: adapter };
+    const app = createServer({ vaultStore, syncPipeline, sourceAdapters });
+    const run = async () => {
+      if (mode === 'scheduler') {
+        const scheduler = new SyncScheduler({
+          vaultStore, syncPipeline, sourceAdapters, targetPlatform: 'apple_music'
+        });
+        const tick = await scheduler.tickSource('qishui');
+        expect(tick.cursorUpdated).toBe(false);
+        return;
+      }
+      const res = await app.inject({
+        method: 'POST',
+        url: mode === 'verify' ? '/v1/connections/qishui/verify' : '/v1/sync/run',
+        payload: mode === 'verify' ? {} : { sourcePlatform: 'qishui', targetPlatform: 'apple_music' }
+      });
+      expect(res.body).not.toContain('verified-private-id');
+      expect(res.body).not.toContain('sessionid=legacy');
+      expect(res.statusCode).toBe(failing ? 502 : 200);
+    };
+    try {
+      vaultStore.saveAccount({
+        userId: 'local-user', platform: 'apple_music', status: 'connected', plaintextCredentials: '{}'
+      });
+      save('A');
+      await run();
+      expect(read()).toMatchObject({ credentials: legacy, cursor: 'A' });
+      failing = false;
+      race = () => save('B');
+      await run();
+      expect(read()).toMatchObject({ credentials: legacy, cursor: 'B' });
+      race = () => save('B', 'replacement');
+      await run();
+      expect(read()).toMatchObject({ credentials: 'replacement', cursor: 'B' });
+      race = undefined;
+      save('B');
+      await run();
+      expect(meCalls).toBe(4);
+      expect(read()?.cursor).toBe('B');
+      expect(parseQishuiCredentials(read()?.credentials ?? '')?.platformUserId).toBe('verified-private-id');
+      expect(vaultStore.listAccounts('local-user').find(a => a.platform === 'qishui')
+        ?.encryptedCredentials).toMatch(/^v1:/);
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
   it('回归 #1 & #9：未注册目标适配器返回 503；慢确认并发防重入；main.ts 完整接线双适配器', async () => {
     const mainSource = readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
     expect(mainSource).toContain('QishuiSourceAdapter');

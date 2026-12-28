@@ -1010,7 +1010,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       plaintextCredentials, cursor, lastVerifiedAt: now, now
     });
     deps.syncScheduler?.resumeSource('qishui');
-    return { account, accountLabel: me.nickname || me.userId, baselineWarning };
+    return { account, accountLabel: me.nickname || null, baselineWarning };
   }
 
   // 启动汽水音乐扫码登录会话
@@ -1129,8 +1129,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     let valid = false;
     let accountLabel: string | null = null;
+    let credentialsForStorage: (() => string) | undefined;
     try {
       const checkResult = await qishuiSourceAdapter.checkAuth(account);
+      if (checkResult.valid) credentialsForStorage = checkResult.credentialsForStorage;
       valid = checkResult.valid;
       accountLabel = checkResult.accountLabel;
     } catch (error) {
@@ -1146,7 +1148,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       !latest ||
       latest.id !== snapshotId ||
       latest.updatedAt !== snapshotUpdatedAt ||
-      latest.credentials !== snapshotCredentials
+      latest.credentials !== snapshotCredentials ||
+      latest.cursor !== account.cursor
     ) {
       if (!latest) {
         return reply.send({
@@ -1173,7 +1176,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       userId: latest.userId,
       platform: latest.platform,
       status: valid ? 'connected' : 'expired',
-      plaintextCredentials: latest.credentials,
+      plaintextCredentials: credentialsForStorage?.() ?? latest.credentials,
       cursor: latest.cursor,
       lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
       now
@@ -2631,16 +2634,11 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     let aborted = false;
     let lastNextCursor: string | null = null;
     for (const sourceAdapter of candidateSources) {
-      const account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+      let account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
       if (!account || account.status !== 'connected') {
         continue;
       }
 
-      let accountSnapshot = {
-        id: account.id,
-        updatedAt: account.updatedAt,
-        credentials: account.credentials
-      };
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
@@ -2665,29 +2663,27 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           const latest = deps.vaultStore.getAccount(userId, sourceAdapter.id);
           if (
             !latest ||
-            latest.id !== accountSnapshot.id ||
-            latest.updatedAt !== accountSnapshot.updatedAt ||
-            latest.credentials !== accountSnapshot.credentials
+            latest.id !== account.id ||
+            latest.updatedAt !== account.updatedAt ||
+            latest.credentials !== account.credentials ||
+            latest.cursor !== cursor
           ) {
             aborted = true;
             lastNextCursor = latest?.cursor ?? cursor;
             break;
           }
 
+          const credentials: string = page.credentialsForStorage?.() ?? latest.credentials;
           const updated = deps.vaultStore.saveAccount({
             id: latest.id,
             userId: latest.userId,
             platform: latest.platform,
             status: latest.status,
-            plaintextCredentials: latest.credentials,
+            plaintextCredentials: credentials,
             cursor: page.nextCursor,
             lastVerifiedAt: latest.lastVerifiedAt
           });
-          accountSnapshot = {
-            id: updated.id,
-            updatedAt: updated.updatedAt,
-            credentials: latest.credentials
-          };
+          account = { ...latest, credentials, cursor: updated.cursor, updatedAt: updated.updatedAt };
         }
 
         cursor = page.nextCursor;

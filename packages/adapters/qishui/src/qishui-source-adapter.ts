@@ -15,9 +15,17 @@ import {
   parseQishuiCredentials,
   parseRetryAfterMs,
   serializeBaselineCursor,
+  serializeQishuiCredentials,
   type QishuiCredentials
 } from './credentials.js';
 import { DEFAULT_QISHUI_BASE_URL, DEFAULT_RATE_LIMIT_COOLDOWN_MS } from './qr-login.js';
+
+function verifiedIdentity(credentials: QishuiCredentials, platformUserId: string) {
+  if (credentials.platformUserId) return {};
+  return {
+    credentialsForStorage: () => serializeQishuiCredentials({ ...credentials, platformUserId })
+  };
+}
 
 export interface QishuiSourceAdapterOptions {
   fetchImpl?: typeof fetch;
@@ -335,8 +343,9 @@ export class QishuiSourceAdapter implements SourceAdapter {
     try {
       const me = await this.fetchMe(credentials);
       return {
+        ...verifiedIdentity(credentials, me.userId),
         valid: true,
-        accountLabel: me.nickname || credentials.nickname || me.userId,
+        accountLabel: me.nickname || credentials.nickname || null,
         expiresAt: credentials.expiresAt ?? null
       };
     } catch (error) {
@@ -362,6 +371,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const credentials = this.requireCredentials(account);
     const platformUserId = credentials.platformUserId ?? (await this.fetchMe(credentials)).userId;
 
+    const identity = verifiedIdentity(credentials, platformUserId);
     const baseline = parseBaselineCursor(cursor);
 
     // 首次无游标：仅建立滚动锚点基线（baseline-only），不涌入历史老歌
@@ -372,6 +382,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
         .map((item) => item.platformTrackId);
       const topTrackId = anchorIds[0] ?? null;
       return {
+        ...identity,
         items: [],
         nextCursor: serializeBaselineCursor(topTrackId, firstPage.serverCursor, this.now(), anchorIds),
         hasMore: false
@@ -435,6 +446,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     // 无新增曲目时保持原游标不变，避免不必要的写入
     if (newItems.length === 0) {
       return {
+        ...identity,
         items: [],
         nextCursor: cursor,
         hasMore: !reachedEnd
@@ -444,6 +456,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     // 若触及单轮最大页数仍未命中旧锚点，准确标记 hasMore: true 且保留原游标避免丢失未扫描区间
     if (!reachedEnd) {
       return {
+        ...identity,
         items: newItems,
         nextCursor: cursor,
         hasMore: true
@@ -452,6 +465,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const newTopId = topAnchorIds[0] ?? null;
     return {
+      ...identity,
       items: newItems,
       nextCursor: serializeBaselineCursor(newTopId, lastServerCursor, this.now(), topAnchorIds),
       hasMore: false

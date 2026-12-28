@@ -57,12 +57,6 @@ export interface SyncSchedulerOptions {
   onTick?: (result: SchedulerTickResult) => void;
 }
 
-interface AccountSnapshot {
-  id: string;
-  updatedAt: number;
-  credentials: string;
-}
-
 function toAdapterMap(
   adapters: Record<string, SourceAdapter> | Map<PlatformId, SourceAdapter>
 ): Map<PlatformId, SourceAdapter> {
@@ -77,7 +71,7 @@ function toAdapterMap(
 }
 
 function isSameAccountVersion(
-  snapshot: AccountSnapshot,
+  snapshot: DecryptedPlatformAccount,
   current: DecryptedPlatformAccount | null
 ): boolean {
   if (!current) {
@@ -86,7 +80,8 @@ function isSameAccountVersion(
   return (
     current.id === snapshot.id &&
     current.updatedAt === snapshot.updatedAt &&
-    current.credentials === snapshot.credentials
+    current.credentials === snapshot.credentials &&
+    current.cursor === snapshot.cursor
   );
 }
 
@@ -334,31 +329,24 @@ export class SyncScheduler {
     }
 
     state.lastRunAt = nowMs;
-    const snapshot: AccountSnapshot = {
-      id: account.id,
-      updatedAt: account.updatedAt,
-      credentials: account.credentials
-    };
-
-    return this.executeSourceTick(adapter, state, account, snapshot);
+    return this.executeSourceTick(adapter, state, account);
   }
 
   private async executeSourceTick(
     adapter: SourceAdapter,
     state: SourceSchedulerState,
-    initialAccount: DecryptedPlatformAccount,
-    snapshot: AccountSnapshot
+    initialAccount: DecryptedPlatformAccount
   ): Promise<SchedulerTickResult> {
     const platform = adapter.id;
     const batches: BatchSyncResult[] = [];
     let fetchedCount = 0;
     let cursorUpdated = false;
+    let account = initialAccount;
     let cursor = initialAccount.cursor;
-    let activeSnapshot: AccountSnapshot = snapshot;
 
     try {
       for (let pageIndex = 0; pageIndex < this.maxPagesPerTick; pageIndex += 1) {
-        const page = await adapter.fetchLikesSince(initialAccount, cursor);
+        const page = await adapter.fetchLikesSince(account, cursor);
         fetchedCount += page.items.length;
 
         if (page.items.length > 0) {
@@ -384,10 +372,10 @@ export class SyncScheduler {
           }
         }
 
-        if (page.nextCursor !== null && page.nextCursor !== cursor) {
+        if (page.nextCursor !== null && (page.nextCursor !== cursor || page.credentialsForStorage)) {
           // 写回前重读账户版本，防止旧 tick 覆盖并发重连的新凭据或新游标
           const current = this.vaultStore.getAccount(this.userId, platform);
-          if (!isSameAccountVersion(activeSnapshot, current) || !current) {
+          if (!isSameAccountVersion(account, current) || !current) {
             state.lastErrorCode = 'ACCOUNT_CHANGED_CONCURRENTLY';
             state.nextRunAt = this.now() + this.intervalMs;
             return this.emitTick({
@@ -400,22 +388,19 @@ export class SyncScheduler {
             });
           }
 
+          const credentials = page.credentialsForStorage?.() ?? current.credentials;
           const saved = this.vaultStore.saveAccount({
             id: current.id,
             userId: current.userId,
             platform: current.platform,
             status: current.status,
-            plaintextCredentials: current.credentials,
+            plaintextCredentials: credentials,
             cursor: page.nextCursor,
             lastVerifiedAt: this.now()
           });
-          activeSnapshot = {
-            id: saved.id,
-            updatedAt: saved.updatedAt,
-            credentials: current.credentials
-          };
+          account = { ...current, credentials, cursor: saved.cursor, updatedAt: saved.updatedAt };
+          cursorUpdated ||= cursor !== page.nextCursor;
           cursor = page.nextCursor;
-          cursorUpdated = true;
         }
 
         if (!page.hasMore || page.nextCursor === null) {
@@ -475,7 +460,7 @@ export class SyncScheduler {
           });
         }
 
-        if (!isSameAccountVersion(activeSnapshot, latestAccount) || !latestAccount) {
+        if (!isSameAccountVersion(account, latestAccount) || !latestAccount) {
           state.paused = false;
           state.pauseReason = null;
           state.consecutiveRateLimits = 0;

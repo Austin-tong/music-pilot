@@ -2,14 +2,19 @@ import type { PlatformId } from '../domain/types.js';
 import type { SourceTrackCandidate } from './track-resolver.js';
 import type { DecryptedPlatformAccount } from './vault-store.js';
 
-export interface AuthCheckResult {
+interface SourceCredentialUpdate {
+  /** 仅在成功且账户快照未变时供 VaultStore 加密保存。延迟生成，避免序列化结果时泄露凭据。 */
+  credentialsForStorage?: () => string;
+}
+
+export interface AuthCheckResult extends SourceCredentialUpdate {
   valid: boolean;
   accountLabel: string | null;
   expiresAt: number | null;
   reason?: string;
 }
 
-export interface LikesPageResult {
+export interface LikesPageResult extends SourceCredentialUpdate {
   items: SourceTrackCandidate[];
   nextCursor: string | null;
   hasMore: boolean;
