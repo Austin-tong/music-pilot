@@ -2385,34 +2385,78 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     bumpPlatformEpoch(userId, 'qq');
 
     let baselineEstablished = keepCursor !== null;
-    if (!keepCursor) {
+    {
       try {
         const decrypted = deps.vaultStore.getAccount(userId, 'qq');
         if (decrypted) {
-          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
-          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
-          if (
-            isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
-            afterBaseline &&
-            afterBaseline.id === saved.id &&
-            afterBaseline.updatedAt === saved.updatedAt &&
-            afterBaseline.credentials === serializedCredentials
-          ) {
-            saved = deps.vaultStore.saveAccount({
-              id: saved.id,
-              userId,
-              platform: 'qq',
-              status: 'connected',
-              plaintextCredentials: serializedCredentials,
-              cursor: baseline.nextCursor,
-              lastVerifiedAt: verifiedAt,
-              now: verifiedAt
-            });
-            baselineEstablished = true;
+          if (keepCursor === null) {
+            const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
+            const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
+            if (
+              isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
+              afterBaseline &&
+              afterBaseline.id === saved.id &&
+              afterBaseline.updatedAt === saved.updatedAt &&
+              afterBaseline.credentials === serializedCredentials
+            ) {
+              saved = deps.vaultStore.saveAccount({
+                id: saved.id,
+                userId,
+                platform: 'qq',
+                status: 'connected',
+                plaintextCredentials: serializedCredentials,
+                cursor: baseline.nextCursor,
+                lastVerifiedAt: verifiedAt,
+                now: verifiedAt
+              });
+              baselineEstablished = true;
+            }
+          } else {
+            // 已有游标：仍需做一次身份一致性校验（防串号），但不推进游标、不回灌历史
+            await qqSourceAdapter.fetchLikesSince(decrypted, keepCursor);
           }
         }
-      } catch {
-        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+      } catch (error) {
+        // 身份不一致：上游「我喜欢」属于其他 uin，绝不能保留本次绑定（防串号）
+        if (error instanceof DomainError && error.code === 'ACCOUNT_MISMATCH') {
+          const current = deps.vaultStore.getAccount(userId, 'qq');
+          const untouched =
+            current !== null &&
+            current.id === saved.id &&
+            current.updatedAt === saved.updatedAt &&
+            current.credentials === serializedCredentials;
+          if (!untouched) {
+            return sendError(
+              reply,
+              409,
+              'CONFLICT',
+              '检测到并发更新的 QQ 音乐凭据，本次连接未覆盖最新凭据'
+            );
+          }
+
+          if (latest === null) {
+            deps.vaultStore.deleteAccount?.(userId, 'qq');
+          } else {
+            deps.vaultStore.saveAccount({
+              id: latest.id,
+              userId,
+              platform: 'qq',
+              status: latest.status,
+              plaintextCredentials: latest.credentials,
+              cursor: latest.cursor,
+              lastVerifiedAt: latest.lastVerifiedAt,
+              now: Date.now()
+            });
+          }
+          bumpPlatformEpoch(userId, 'qq');
+          return sendError(
+            reply,
+            401,
+            'ACCOUNT_MISMATCH',
+            'QQ 音乐返回的账号标识与凭据不一致，已拒绝连接'
+          );
+        }
+        // 其他基线/身份校验拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
       }
     }
 

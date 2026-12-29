@@ -97,19 +97,39 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
         req.on('end', () => {
           const parsed = JSON.parse(rawBody) as {
             comm?: { uin?: string };
-            req_0?: { param?: { song_begin?: number; song_num?: number; uin?: string } };
+            req_0?: {
+              module?: string;
+              param?: { song_begin?: number; song_num?: number; uin?: string };
+            };
           };
+          // 鉴权走「登录用户信息」接口（GetLoginUserInfo），与歌单读取分开
+          const isLoginUserRequest = parsed.req_0?.module === 'music.UserInfo.userInfoServer';
           const uin = parsed.req_0?.param?.uin ?? parsed.comm?.uin ?? '';
           const begin = parsed.req_0?.param?.song_begin ?? 0;
           const num = parsed.req_0?.param?.song_num ?? 50;
 
           const sendResult = () => {
-            if (forceVerifyExpired && num === 1 && uin === '10001') {
+            if (isLoginUserRequest) {
+              if (forceVerifyExpired && uin === '10001') {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    code: 1000,
+                    req_0: { code: 1000, data: null }
+                  })
+                );
+                return;
+              }
               res.writeHead(200, { 'content-type': 'application/json' });
               res.end(
                 JSON.stringify({
-                  code: 1000,
-                  req_0: { code: 1000, data: null }
+                  code: 0,
+                  req_0: {
+                    code: 0,
+                    data: {
+                      info: { nick: uin === '20002' ? 'UserB' : 'UserA' }
+                    }
+                  }
                 })
               );
               return;
@@ -137,7 +157,7 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
             );
           };
 
-          if (delayNextVerifyMs > 0 && num === 1 && uin === '10001') {
+          if (delayNextVerifyMs > 0 && isLoginUserRequest && uin === '10001') {
             delayNextVerifyMs = 0;
             verifyStartedResolve?.();
             void verifyGate.then(sendResult);
@@ -395,7 +415,7 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
       releaseQrPoll = resolveRelease;
     });
 
-    const mockFetch = vi.fn((input: string | URL | Request) => {
+    const mockFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       );
@@ -426,6 +446,19 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
         );
       }
       if (url.pathname === '/cgi-bin/musicu.fcg') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const parsed = JSON.parse(rawBody) as { req_0?: { module?: string } };
+        if (parsed.req_0?.module === 'music.UserInfo.userInfoServer') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: 0,
+                req_0: { code: 0, data: { info: { nick: 'DirectUser' } } }
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -525,11 +558,27 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
     let mode: 'ok' | 'mismatch' | '503' = 'ok';
     const mockFetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
       const rawBody = typeof init?.body === 'string' ? init.body : '{}';
-      const parsed = JSON.parse(rawBody) as { req_0?: { param?: { uin?: string } } };
-      const reqUin = parsed.req_0?.param?.uin ?? '';
+      const parsed = JSON.parse(rawBody) as {
+        comm?: { uin?: string };
+        req_0?: { module?: string; param?: { uin?: string } };
+      };
+      const isLoginUserRequest = parsed.req_0?.module === 'music.UserInfo.userInfoServer';
+      const reqUin = parsed.req_0?.param?.uin ?? parsed.comm?.uin ?? '';
 
       if (mode === '503') {
         return Promise.resolve(new Response('unavailable', { status: 503 }));
+      }
+      if (isLoginUserRequest) {
+        // 鉴权与身份仅由 Cookie 决定：登录用户信息接口不带 uin 字段
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: 0,
+              req_0: { code: 0, data: { info: { nick: `U-${reqUin}` } } }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
       }
       const creatorUin = mode === 'mismatch' ? '30003' : reqUin;
       return Promise.resolve(
