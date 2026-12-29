@@ -24,10 +24,16 @@ jobs:
         run: npm ci
 
       - name: 类型检查
-        run: npx tsc --noEmit
+        run: npm run typecheck
 
-      - name: 离线回环自测（21 场景 / 544 断言 + 六向入口）
-        run: bash verify.sh
+      - name: ESLint 检查
+        run: npm run lint
+
+      - name: 编译构建
+        run: npm run build
+
+      - name: Vitest 单元、持久化与性能基准测试
+        run: npm test -- --no-file-parallelism
 
       - name: 打包源码压缩包与 SHA256SUMS
         run: |
@@ -39,8 +45,12 @@ jobs:
           tar -czf "$DIST/$ARCHIVE" \
             --exclude-vcs \
             --exclude='./node_modules' \
+            --exclude='./dist' \
+            --exclude='./packages/web/dist' \
+            --exclude='./coverage' \
+            --exclude='./.orca' \
             --exclude='./state' \
-            --exclude='./selftest-report.json' \
+            --exclude='./.env' \
             -C . .
           ( cd "$DIST" && sha256sum "$ARCHIVE" > SHA256SUMS )
           cat "$DIST/SHA256SUMS"

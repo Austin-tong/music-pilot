@@ -155,7 +155,9 @@ export class SpotifyTargetAdapter implements TargetAdapter {
         expiresAt: nextCtx.expiresAt,
         market: nextCtx.market,
         apiBaseUrl: nextCtx.apiBaseUrl,
-        accountsBaseUrl: nextCtx.accountsBaseUrl
+        accountsBaseUrl: nextCtx.accountsBaseUrl,
+        // 令牌轮换属于同账号续期，必须透传身份摘要以免后续换绑误判为「换账号」
+        platformAccountIdentity: nextCtx.platformAccountIdentity
       };
       const serialized = serializeSpotifyCredentials(persistedPayload);
       const callbackResult = await this.options.onCredentialsRefreshed?.(

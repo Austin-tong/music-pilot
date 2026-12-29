@@ -55,6 +55,8 @@ export const platformItems = sqliteTable(
     variantKind: text('variant_kind').notNull(),
     syncStatus: text('sync_status').notNull(),
     matchReason: text('match_reason'),
+    /** 目标条目投递完成时绑定的目标账号行主键（nullable，历史数据与来源条目为 NULL）。 */
+    targetAccountId: text('target_account_id'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull()
   },
@@ -153,5 +155,7 @@ export const userSettings = sqliteTable('user_settings', {
   llmBaseUrl: text('llm_base_url'),
   llmModelId: text('llm_model_id'),
   llmEncryptedApiKey: text('llm_encrypted_api_key'),
+  spotifyClientId: text('spotify_client_id'),
+  neteaseBridgeUrl: text('netease_bridge_url'),
   updatedAt: integer('updated_at').notNull()
 });

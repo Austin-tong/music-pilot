@@ -308,7 +308,7 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     if (credentials.expiresAt && credentials.expiresAt <= this.now()) {
       return {
         valid: false,
-        accountLabel: credentials.nickname ?? credentials.uid,
+        accountLabel: credentials.nickname ?? null,
         expiresAt: credentials.expiresAt,
         reason: '网易云会话已过期，请重新扫码连接'
       };
@@ -322,14 +322,15 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       if (identity.uid !== credentials.uid) {
         return {
           valid: false,
-          accountLabel: credentials.nickname ?? credentials.uid,
+          accountLabel: credentials.nickname ?? null,
           expiresAt: credentials.expiresAt ?? null,
           reason: '网易云当前登录账号与已绑定账号不一致'
         };
       }
       return {
         valid: true,
-        accountLabel: identity.nickname || credentials.nickname || identity.uid,
+        // 绝不回传完整平台账号 ID：无昵称时返回 null
+        accountLabel: identity.nickname || credentials.nickname || null,
         expiresAt: credentials.expiresAt ?? null
       };
     } catch (error) {
@@ -339,17 +340,18 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       if (error instanceof AuthExpiredError) {
         return {
           valid: false,
-          accountLabel: credentials.nickname ?? credentials.uid,
+          accountLabel: credentials.nickname ?? null,
           expiresAt: credentials.expiresAt ?? null,
           reason: '网易云授权已过期，请重新连接'
         };
       }
-      return {
-        valid: false,
-        accountLabel: credentials.nickname ?? credentials.uid,
-        expiresAt: credentials.expiresAt ?? null,
-        reason: '网易云账号校验失败'
-      };
+      // 上游 5xx/503/超时/网络/畸形响应必须向上抛出，不得误判为鉴权失效而覆盖连接状态
+      if (error instanceof DomainError) {
+        throw error;
+      }
+      throw new DomainError('UPSTREAM_ERROR', '网易云账号校验服务暂不可用', {
+        cause: error
+      });
     }
   }
 
