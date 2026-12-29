@@ -379,10 +379,11 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     const credentials = this.requireCredentials(account);
     const baseline = parseBaselineCursor(cursor);
     const anchorSet = baseline ? getBaselineAnchorSet(baseline) : undefined;
-    const mergedIds = await this.fetchMergedLikedIds(credentials, anchorSet);
+    const isBaselineOnly = !baseline || !anchorSet;
+    const mergedIds = await this.fetchMergedLikedIds(credentials, anchorSet, isBaselineOnly);
 
     // 首次无游标：仅建立滚动锚点基线，绝不一次性倒灌历史曲目
-    if (!baseline || !anchorSet) {
+    if (isBaselineOnly) {
       const anchorIds = mergedIds.slice(0, DEFAULT_ANCHOR_WINDOW_SIZE);
       return {
         items: [],
@@ -540,10 +541,11 @@ export class NeteaseSourceAdapter implements SourceAdapter {
 
   private async fetchMergedLikedIds(
     credentials: NeteaseCredentials,
-    anchorIds?: Set<string>
+    anchorIds?: Set<string>,
+    baselineOnly = false
   ): Promise<string[]> {
     const likelistIds = await this.fetchLikelistIds(credentials);
-    const playlistIds = await this.fetchLikedPlaylistIds(credentials);
+    const playlistIds = await this.fetchLikedPlaylistIds(credentials, baselineOnly);
     return mergeLikedTrackIds(likelistIds, playlistIds, anchorIds);
   }
 
@@ -576,7 +578,10 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     return ids;
   }
 
-  private async fetchLikedPlaylistIds(credentials: NeteaseCredentials): Promise<string[]> {
+  private async fetchLikedPlaylistIds(
+    credentials: NeteaseCredentials,
+    baselineOnly = false
+  ): Promise<string[]> {
     const playlistId =
       credentials.likedPlaylistId ?? (await this.resolveLikedPlaylistId(credentials));
 
@@ -584,16 +589,22 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       return [];
     }
 
+    // 首次建基线只需最新锚点窗口（Top 20），绝不分页拉取全量数千首曲目
+    const pageLimit = baselineOnly
+      ? Math.min(this.playlistTrackPageSize, DEFAULT_ANCHOR_WINDOW_SIZE)
+      : this.playlistTrackPageSize;
+    const maxPages = baselineOnly ? 1 : this.maxPlaylistPages;
+
     const ids: string[] = [];
     const seen = new Set<string>();
-    for (let page = 0; page < this.maxPlaylistPages; page += 1) {
-      const offset = page * this.playlistTrackPageSize;
+    for (let page = 0; page < maxPages; page += 1) {
+      const offset = page * pageLimit;
       const payload = await this.freshGetJson<NeteasePlaylistTracksPayload>(
         credentials.bridgeBaseUrl,
         '/playlist/track/all',
         {
           id: playlistId,
-          limit: String(this.playlistTrackPageSize),
+          limit: String(pageLimit),
           offset: String(offset)
         },
         credentials.cookie,

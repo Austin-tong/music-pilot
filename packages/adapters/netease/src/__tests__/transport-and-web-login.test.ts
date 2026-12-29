@@ -672,4 +672,62 @@ describe('NeteaseWebLoginManager', () => {
     expect(manager.getSession('user-close', session.sessionId)?.status).toBe('expired');
     await manager.closeAll();
   });
+
+  it('登录体验优化：verifyCookie 通过后立即触发关窗（不等 onConfirmed 慢建基线），且保留取消安全语义', async () => {
+    let browserClosed = false;
+    let releaseConfirm: ((accepted: boolean) => void) | null = null;
+    let capturedIsStillActive: (() => boolean) | null = null;
+
+    const manager = new NeteaseWebLoginManager({
+      dataDir: '/tmp/music-pilot-nonexistent-test-dir',
+      pollIntervalMs: 30,
+      timeoutMs: 10_000,
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () =>
+        Promise.resolve({
+          pid: 44444,
+          wsEndpoint: 'ws://127.0.0.1:1/devtools/browser/fake',
+          isAlive: () => !browserClosed,
+          close: () => {
+            browserClosed = true;
+            return Promise.resolve();
+          }
+        }),
+      createWebSocket: () =>
+        new FakeCdpWebSocket(() => [
+          { name: 'MUSIC_U', value: 'fast_close_cookie', domain: 'music.163.com' }
+        ]),
+      verifyCookie: (_cookie, bridgeBaseUrl) =>
+        Promise.resolve({ uid: '55', nickname: '秒关体验', bridgeBaseUrl }),
+      onConfirmed: (_userId, _identity, context) => {
+        capturedIsStillActive = context.isStillActive;
+        return new Promise<boolean>((resolve) => {
+          releaseConfirm = resolve;
+        });
+      }
+    });
+
+    const session = await manager.startSession('user-fast-close');
+    await new Promise((r) => setTimeout(r, 350));
+
+    // verifyCookie 通过后、onConfirmed 尚未结束时：窗口应已立即关闭，状态仍为 verifying 并给出明确进度
+    expect(browserClosed).toBe(true);
+    expect(releaseConfirm).not.toBeNull();
+    const midState = manager.getSession('user-fast-close', session.sessionId);
+    expect(midState?.status).toBe('waiting');
+    expect(midState?.stage).toBe('verifying');
+    expect(midState?.message).toContain('同步起点');
+    expect(midState?.accountLabel).toBe('秒关体验');
+    const checkStillActive = capturedIsStillActive as (() => boolean) | null;
+    expect(checkStillActive?.()).toBe(true);
+
+    // 取消会话时 isStillActive 必须变为 false 且收敛为 expired
+    await manager.cancelSession('user-fast-close', session.sessionId);
+    expect(checkStillActive?.()).toBe(false);
+    const finishConfirm = releaseConfirm as ((accepted: boolean) => void) | null;
+    finishConfirm?.(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(manager.getSession('user-fast-close', session.sessionId)?.status).toBe('expired');
+    await manager.closeAll();
+  });
 });

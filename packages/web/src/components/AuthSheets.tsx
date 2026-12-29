@@ -2668,7 +2668,7 @@ export function NeteaseAuthSheet({
           );
           return;
         }
-        if (res.message && res.message.includes('验证')) {
+        if (res.stage === 'verifying' || (res.message && res.message.includes('验证'))) {
           setWebStep('verifying');
         } else {
           setWebStep('waiting');
@@ -2693,7 +2693,7 @@ export function NeteaseAuthSheet({
             : '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
         );
       }
-    }, 1500);
+    }, 600);
   };
 
   const handleStartWebLogin = async () => {
@@ -2933,8 +2933,8 @@ export function NeteaseAuthSheet({
     },
     verifying: {
       idx: 3,
-      title: '正在验证账号状态...',
-      desc: '即将完成连接并自动同步红心收藏'
+      title: '已检测到登录，正在验证账号并建立同步起点...',
+      desc: '账号验证通过后将自动关闭窗口并开始同步'
     },
     done: {
       idx: 4,

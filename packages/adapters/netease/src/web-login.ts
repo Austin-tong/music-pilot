@@ -26,7 +26,7 @@ export const DEFAULT_NETEASE_DATA_DIR = join(homedir(), '.music-pilot');
 export const NETEASE_BROWSER_PROFILE_DIRNAME = 'browser-profile-netease';
 
 const COOKIE_POLL_URLS = ['https://music.163.com', 'https://interface.music.163.com'];
-const COOKIE_POLL_INTERVAL_MS = 1_500;
+const COOKIE_POLL_INTERVAL_MS = 400;
 const DEVTOOLS_WS_RE = /DevTools listening on (ws:\/\/[^\s]+)/i;
 const DEVTOOLS_PORT_MTIME_TOLERANCE_MS = 10;
 const WS_RETRY_WINDOW_MS = 3_000;
@@ -771,7 +771,7 @@ export class NeteaseWebLoginManager {
     }, this.timeoutMs);
     session.expireTimer.unref?.();
 
-    this.scheduleNextPoll(session, 500);
+    this.scheduleNextPoll(session, 200);
     return this.toPublicState(session);
   }
 
@@ -941,8 +941,9 @@ export class NeteaseWebLoginManager {
 
     session.verifyingInFlight = true;
     session.stage = 'verifying';
-    session.message = '正在验证账号状态...';
+    session.message = '已检测到登录，正在验证账号并建立同步起点...';
 
+    let proactiveBrowserClose: Promise<void> | null = null;
     try {
       const identity = await this.verifyCookieFn(cookieHeader, session.bridgeBaseUrl);
       if (session.settled) {
@@ -958,6 +959,24 @@ export class NeteaseWebLoginManager {
         return;
       }
 
+      // 账号校验一旦通过，立刻释放 CDP 并异步触发关窗，不等建基线/落库慢请求拖着 Chrome 窗口悬空
+      session.accountLabel = identity.nickname || null;
+      session.message = '登录已确认，正在建立同步起点...';
+      if (session.pollTimer !== null) {
+        clearTimeout(session.pollTimer);
+        session.pollTimer = null;
+      }
+      const cdpToClose = session.cdp;
+      session.cdp = null;
+      if (cdpToClose) {
+        cdpToClose.close();
+      }
+      const browserToClose = session.browser;
+      session.browser = null;
+      if (browserToClose) {
+        proactiveBrowserClose = browserToClose.close().catch(() => undefined);
+      }
+
       if (this.onConfirmed) {
         const accepted = await this.onConfirmed(
           session.userId,
@@ -969,16 +988,14 @@ export class NeteaseWebLoginManager {
           },
           {
             initialSnapshot: session.initialSnapshot,
-            isStillActive: () => !session.settled && !this.isBrowserGone(session)
+            isStillActive: () => !session.settled && !session.abortController.signal.aborted
           }
         );
-        if (this.isBrowserGone(session)) {
-          await this.finalizeSession(
-            session,
-            'expired',
-            'expired',
-            '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
-          );
+        if (proactiveBrowserClose) {
+          await proactiveBrowserClose;
+          proactiveBrowserClose = null;
+        }
+        if (session.settled || session.abortController.signal.aborted) {
           return;
         }
         if (accepted === false) {
@@ -992,9 +1009,17 @@ export class NeteaseWebLoginManager {
         }
       }
 
+      if (proactiveBrowserClose) {
+        await proactiveBrowserClose;
+        proactiveBrowserClose = null;
+      }
       session.accountLabel = identity.nickname || null;
       await this.finalizeSession(session, 'confirmed', 'connected', '已连接网易云音乐');
     } catch (error) {
+      if (proactiveBrowserClose) {
+        await proactiveBrowserClose;
+        proactiveBrowserClose = null;
+      }
       if (session.settled) {
         return;
       }
