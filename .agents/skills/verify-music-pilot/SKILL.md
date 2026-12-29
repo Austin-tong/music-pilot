@@ -30,23 +30,34 @@ npm run test:e2e -- --python /Users/tonry/.local/share/uv/tools/playwright/bin/p
 npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ```
 
-- **退出码**：`0` 全部通过；`1` 存在失败步骤；`2` 环境不可用（缺构建产物或找不到可用 Chromium 驱动——**绝不静默假通过**）。
-- **自包含与隔离**：自动创建独立临时数据目录（含临时 SQLite、`server.log`、`master.key`）与空闲端口（`--port 0`）；临时目录经 `path-safety.mjs` 校验，**绝不触碰 `~/.music-pilot`**。
-- **零残留**：无论成功或失败，`finally` 一律按 `verify-instance.json` 记录的 PID 停止全部实例并删除临时数据目录；汇总行会报告 `残留进程 N / 残留临时目录 N`。
-- **浏览器驱动探测**：优先 `MUSICPILOT_E2E_PYTHON` / `--python`，其次仓库内与本机常见 Playwright Chromium 路径；全部不可用时以退出码 `2` 输出可操作的安装/指定提示。
+- **退出码**：`0` 全部通过；`1` 存在失败步骤、结果文件不可信、阶段未执行或清理后仍有残留；`2` 环境不可用（缺构建产物、找不到可用 Chromium 驱动，或 `--evidence-dir` 被路径安全拒绝——**绝不静默假通过**）。
+- **结果新鲜度**：每次运行生成唯一 `runId`；每个阶段启动前先删除上一轮遗留的 `phase-*.result.json`，并把 `--run-id` 传入驱动写入结果 JSON。读取时强制校验文件存在且 `runId` 与本次一致，缺失 / 无法解析 / `runId` 不匹配一律判 FAIL——**复用旧证据目录或驱动未真实执行都不可能假通过**。
+- **自包含与隔离**：自动创建独立临时数据目录（含临时 SQLite、`server.log`、`master.key`）与空闲端口（`--port 0`）；临时目录、显式 `--evidence-dir` 与 `--master-key-file` 全部经 `path-safety.mjs` 校验（解析符号链接后再判），拒绝文件系统根、真实 `$HOME`、`~/.music-pilot` 及其子路径，以及与临时数据目录重叠的证据目录，**绝不触碰 `~/.music-pilot`**。
+- **零残留**：无论成功、失败还是被信号打断，一律按已登记数据目录的 `verify-instance.json` / `server.pid` 记录 PID 停止全部实例并删除临时数据目录；汇总行如实报告 `残留进程 / 残留临时目录 / 残留临时文件 / 残留临时根`，并核对 `cleanup.mjs` 的真实 `stopResult.stopped` 与 `dataDirRemoved`——任何一项不为真都不会被报成「残留 0」。
+- **信号安全**：`launch.mjs` 调用**之前**即登记目标数据目录；`SIGINT` / `SIGTERM` 到达时先终止活跃子进程，再按记录 PID 停掉所有已登记目录上的 detached server 并清理，最后以退出码 `130` 退出。
+- **浏览器驱动探测**：优先 `MUSICPILOT_E2E_PYTHON` / `--python`；显式传入 `--python` 时**只探测它且不回退**。探测要求解释器真实输出有效的 Playwright 探测 JSON——退出码 0 但无输出的可执行文件（例如 `/usr/bin/true`）会被拒绝；全部不可用时以退出码 `2` 输出可操作的安装/指定提示。
 - **产物位置**：
   - 默认：证据写入临时目录，跑完即删；
   - `--evidence-dir <dir>` / `--keep-evidence`：保留 `report.json`、`report.md`、`phase-*.{config,result}.json` 与 22 张场景截图（命名见下）。
 
 ### 场景覆盖范围
 
+共 4 个阶段、18 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `scan` 2）。
+
 | 场景 | 覆盖内容 | 关键断言 |
 | --- | --- | --- |
-| 1. 三页双端布局与触控健康 | 1280×800 与 390×844 走查音乐库 / 同步动态 / 平台连接 | 每页 `scrollWidth <= innerWidth`；全程零 `pageerror`、零 console error、零非预期 4xx/5xx |
+| 1. 三页双端布局与触控健康 | `main` 阶段 1280×800 与 390×844 走查音乐库 / 同步动态 / 平台连接 | 每页 `scrollWidth <= innerWidth`；阶段首步与末步各断言一次零 `pageerror`、零 console error、零非预期 4xx/5xx（末步覆盖场景 2、3 全程） |
 | 2. 音乐库筛选、换绑与横条复位 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑写入 SQLite 且状态切为 `synced`；最近红心横条在 `updatedAt` 重排后复位到最左 |
 | 3. AI 开关持久化 + 同步幂等 | 平台连接页点击 AI 开关、触发同步两次 | 开关落盘且刷新后保持；首轮新增写入、次轮命中缓存并「跳过写入」且零重复行 |
-| 4. 管理员口令鉴权闭环 | 独立 `--with-auth` 实例 | 未登录 401 且控制台锁定；错口令拒登；正确口令在浏览器浮层解锁；登出后恢复拦截 |
-| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite | 曲目（含换绑结果）与设置完整保留；服务端日志与 SQLite 明文列零模拟凭据/口令泄露 |
+| 4. 管理员口令鉴权闭环 | 独立 `--with-auth` 实例（`auth` 阶段） | 未登录 401 且控制台锁定；错口令拒登；正确口令在浏览器浮层解锁；登出后恢复拦截；末步断言零 `pageerror` 且除白名单路径的预期 401 外零失败响应（**本阶段不检查 console error**） |
+| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite（`persist` + `scan` 阶段） | 曲目标题、两次换绑选定的目标条目 ID（`platform_items.platform_track_id`）与 `sync_status='synced'`、以及 `aiFallbackEnabled` 设置完整保留；末步断言零 `pageerror` 与零非预期 4xx/5xx（**本阶段不检查 console error**）；服务端日志与 SQLite 明文列零模拟凭据/口令泄露——任一预期 `server.log` 或 SQLite 文件缺失即判 FAIL，**不按空文件静默跳过** |
+
+### 覆盖边界（不夸大）
+
+- 仅在 `SourceAdapter` / `TargetAdapter` Seam 边界使用回环确定性 mock（`verify-server.mjs`），不触达任何真实音乐平台或外网接口。
+- 敏感扫描只覆盖本次各实例的 `server.log` 与对应 SQLite 的文本列，不扫描系统其他位置。
+- 实例以 `aiConfigured: false` 启动，**不覆盖真实 LLM 调用**；AI 兜底识别路径在本套件中不触发。
+- 鉴权（场景 4）与重启持久化（场景 5）阶段只断言 `pageerror` 与失败响应，不检查 console error。
 
 截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`。
 
@@ -74,14 +85,14 @@ node .agents/skills/verify-music-pilot/scripts/launch.mjs \
 
 - 如需验证管理员口令鉴权浮层，追加 `--with-auth --password <pass>`（不传 `--password` 时默认使用 `verify-pass-123`）。
 - 如需空库冷启动测试，追加 `--no-seed`。
-- 如需**复用已有临时数据目录**验证进程重启持久化，追加 `--reuse-data-dir`（仍要求目录带有托管标记且通过 `path-safety.mjs`），并用 `--master-key-file <path>` 让新旧实例共享同一把 AES-256-GCM 主密钥（否则重启后凭据无法解密）。
+- 如需**复用已有临时数据目录**验证进程重启持久化，追加 `--reuse-data-dir`（仍要求目录带有托管标记且通过 `path-safety.mjs`），并用 `--master-key-file <path>` 让新旧实例共享同一把 AES-256-GCM 主密钥（否则重启后凭据无法解密）。`--master-key-file` 同样经过 `path-safety.mjs` 校验：拒绝文件系统根、真实 `$HOME`、`~/.music-pilot` 及其子路径（解析符号链接后再判），被拒绝时以退出码 `1` 输出 JSON 错误且不写入任何文件。
 - **并行隔离**：每次运行使用不同的 `--data-dir`（及 `--port 0` 自动选空闲端口），多实例互不共享 SQLite 文件或 PID 记录。
 - **真正就绪判断**：`launch.mjs` 不会只检查 `/health`，而是依次确认：
   1. `GET /health` 返回 HTTP `200` 且 `{ status: "ok", database: "connected" }`；
   2. `GET /` 返回 HTTP `200` 且包含 `<div id="root"` 静态前端入口；
   3. `GET /v1/auth/status` 返回预期 `authEnabled`；
   4. 非鉴权且预置演示数据时，`GET /v1/vault/tracks?limit=10` 返回 `total >= 1`。
-- **记录与日志**：启动成功后在 `<data-dir>/verify-instance.json` 写入 `pid`、`url`、`port`、`dbPath`、`evidenceDir`、`authEnabled`、`seedTrackIds`；服务端输出写入 `<data-dir>/server.log`。
+- **记录与日志**：启动成功后在 `<data-dir>/verify-instance.json` 写入 `pid`、`url`、`port`、`dbPath`、`evidenceDir`、`authEnabled`、`seedTrackIds`；服务端输出写入 `<data-dir>/server.log`。detached 服务端 PID 另会在拉起后立即写入 `<data-dir>/server.pid`，以覆盖「进程已拉起但状态文件尚未写出」的窗口。
 
 ## Doctor
 
@@ -207,7 +218,7 @@ node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir "$DATA_DIR
 
 | 脚本 | 作用 | 调用示例 |
 | --- | --- | --- |
-| `run-e2e.mjs` | **一条命令确定性 E2E 回归套件入口**（编排实例、驱动、清理与报告） | `node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [--evidence-dir <dir>] [--keep-evidence] [--port 0] [--python <path>] [--chromium <path>]` |
+| `run-e2e.mjs` | **一条命令确定性 E2E 回归套件入口**（编排实例、驱动、清理与报告；含 runId 结果新鲜度校验、路径安全校验与信号安全停机） | `node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [--evidence-dir <dir>] [--keep-evidence] [--port 0] [--python <path>] [--chromium <path>] [--launch-timeout-ms <n>]` |
 | `e2e-driver.py` | 由 `run-e2e.mjs` 调用的 Playwright 驱动（`main` / `persist` / `auth` / `scan` 四阶段） | 由 `run-e2e.mjs` 自动调用，无需手动调用 |
 | `launch.mjs` | 校验路径安全、迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed] [--reuse-data-dir] [--master-key-file <path>]` |
 | `path-safety.mjs` | 规范化真实路径、拦截根目录/主目录/`~/.music-pilot`/重叠目录与托管标记校验 | 由 `launch.mjs` 与 `cleanup.mjs` 内部共用 |

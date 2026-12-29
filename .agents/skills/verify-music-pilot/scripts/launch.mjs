@@ -135,6 +135,23 @@ if (overlapReason) {
   process.exit(1);
 }
 
+// 外部传入的 --master-key-file 会被 verify-server.mjs 读取甚至创建，必须与 dataDir 同级做路径安全校验：
+// 先解析符号链接得到真实路径，再拒绝根目录、用户主目录、~/.music-pilot 及其子路径。
+const realMasterKeyFile = opts.masterKeyFile ? canonicalizePath(opts.masterKeyFile) : '';
+if (realMasterKeyFile) {
+  const keyProtectedReason = getProtectedPathReason(realMasterKeyFile);
+  if (keyProtectedReason) {
+    console.error(
+      JSON.stringify({
+        ok: false,
+        error: `--master-key-file rejected: ${keyProtectedReason}`,
+        masterKeyFile: realMasterKeyFile
+      })
+    );
+    process.exit(1);
+  }
+}
+
 if (existsSync(realDataDir)) {
   const stat = statSync(realDataDir);
   if (!stat.isDirectory()) {
@@ -213,8 +230,8 @@ const serverArgs = [
 if (realEvidenceDir) {
   serverArgs.push('--evidence-dir', realEvidenceDir);
 }
-if (opts.masterKeyFile) {
-  serverArgs.push('--master-key-file', opts.masterKeyFile);
+if (realMasterKeyFile) {
+  serverArgs.push('--master-key-file', realMasterKeyFile);
 }
 if (opts.withAuth) {
   serverArgs.push('--with-auth');
@@ -231,6 +248,16 @@ const child = spawn(process.execPath, serverArgs, {
   detached: true,
   stdio: ['ignore', logFd, logFd]
 });
+// 在 unref 之前立刻落盘 detached 子进程 PID：即使 verify-instance.json 尚未写出，
+// 上层编排器（run-e2e.mjs）也能在收到信号时按此文件停掉残留的 detached server。
+try {
+  writeFileSync(join(realDataDir, 'server.pid'), `${child.pid}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  });
+} catch {
+  // PID 落盘失败不应阻断启动；verify-instance.json 仍是主要元数据来源。
+}
 child.unref();
 
 try {

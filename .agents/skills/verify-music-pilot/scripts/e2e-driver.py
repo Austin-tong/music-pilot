@@ -538,6 +538,7 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
         runner.step("场景2 最近红心横条在换绑后复位到最左", s2_recent_strip_reset)
         runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence)
         runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency)
+        runner.step("场景2-3 全程零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
 
         context.close()
         browser.close()
@@ -661,8 +662,46 @@ def phase_persist(cfg: dict, runner: Runner) -> dict:
                     row.locator("[aria-label='已同步']").count() == 1,
                     f"重启后「{title}」应仍显示已同步",
                 )
+            # 重启后不仅曲目标题要保留，两次手动换绑选定的目标条目 ID 也必须原样保留。
+            expected_targets = {
+                "晴天": "am-1001",
+                "稻香": "am-1002",
+                "夜曲": "am-1003",
+                "七里香": "am-1004",
+                "简单爱": "am-1005",
+            }
+            target_rows = query(
+                con,
+                "SELECT c.title AS title, p.platform AS platform,"
+                " p.platform_track_id AS platform_track_id, p.sync_status AS sync_status"
+                " FROM platform_items p JOIN canonical_tracks c ON c.id = p.canonical_track_id"
+                " WHERE p.role = 'target' ORDER BY c.title",
+            )
+            require(
+                len(target_rows) == len(expected_targets),
+                f"重启后目标条目应恰好 {len(expected_targets)} 条，实际 {len(target_rows)} 条: {target_rows}",
+            )
+            by_title = {row["title"]: row for row in target_rows}
+            require(
+                sorted(by_title) == sorted(expected_targets),
+                f"重启后目标条目归属应与预期一致: {sorted(by_title)}",
+            )
+            for title, catalog_id in expected_targets.items():
+                row = by_title[title]
+                require(
+                    row["platform"] == "apple_music",
+                    f"重启后「{title}」目标平台应为 apple_music: {row}",
+                )
+                require(
+                    row["platform_track_id"] == catalog_id,
+                    f"重启后「{title}」目标条目 ID 应保留为 {catalog_id}，实际 {row['platform_track_id']}",
+                )
+                require(
+                    row["sync_status"] == "synced",
+                    f"重启后「{title}」目标条目状态应为 synced: {row}",
+                )
             runner.shot(page, "s5-tracks-after-restart")
-            return {"titles": titles}
+            return {"titles": titles, "targetRows": target_rows}
 
         def s5_settings_survive() -> dict:
             open_nav(page, "主导航", "平台连接", "平台连接与设置")
@@ -716,12 +755,16 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
     db_paths: list[str] = cfg.get("dbPaths") or []
 
     def s5_scan_logs() -> dict:
+        require(log_paths, "未提供任何待扫描的服务端日志路径")
+        missing = [log_path for log_path in log_paths if not Path(log_path).exists()]
+        require(
+            not missing,
+            f"预期的服务端日志文件缺失，扫描无法覆盖（拒绝按空文件静默跳过）: {missing}",
+        )
         findings = []
         scanned = 0
         for log_path in log_paths:
             path = Path(log_path)
-            if not path.exists():
-                continue
             scanned += 1
             text = path.read_text(encoding="utf-8", errors="replace")
             for secret in secrets:
@@ -731,10 +774,16 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
             not findings,
             f"服务端日志泄露了敏感串: {findings}（已扫描 {scanned} 个日志文件）",
         )
-        require(scanned > 0, f"未找到任何可扫描的服务端日志: {log_paths}")
+        require(scanned == len(log_paths), f"日志扫描数量不一致: {scanned}/{len(log_paths)}")
         return {"logFilesScanned": scanned, "secretsChecked": len(secrets)}
 
     def s5_scan_sqlite() -> dict:
+        require(db_paths, "未提供任何待扫描的 SQLite 路径")
+        missing_dbs = [db_path for db_path in db_paths if not Path(db_path).exists()]
+        require(
+            not missing_dbs,
+            f"预期的 SQLite 文件缺失，扫描无法覆盖（拒绝静默跳过）: {missing_dbs}",
+        )
         findings = []
         scanned_tables = 0
         for db_path in db_paths:
@@ -792,6 +841,11 @@ def main() -> int:
     parser.add_argument("--phase", required=True, choices=sorted(PHASES))
     parser.add_argument("--config", required=True, help="JSON 配置文件路径")
     parser.add_argument("--out", required=True, help="结果 JSON 输出路径")
+    parser.add_argument(
+        "--run-id",
+        default="",
+        help="本次编排运行的唯一标识；写入结果 JSON 供上层校验结果新鲜度",
+    )
     args = parser.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -807,6 +861,7 @@ def main() -> int:
         payload["fatal"] = f"{type(exc).__name__}: {exc}"
         payload["trace"] = traceback.format_exc(limit=10)
 
+    payload["runId"] = args.run_id
     Path(args.out).write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

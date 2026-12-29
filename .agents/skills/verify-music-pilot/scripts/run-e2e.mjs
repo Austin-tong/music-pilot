@@ -21,20 +21,30 @@
  *   --python <path>          指定已安装 playwright 的 Python 解释器
  *   --launch-timeout-ms <n>  实例就绪超时（默认 30000）
  *
- * 退出码：0 全部通过；1 存在失败；2 环境不可用（缺少浏览器驱动 / 构建产物）。
+ * 退出码：0 全部通过；1 存在失败；2 环境不可用（缺少浏览器驱动 / 构建产物 / 参数被路径安全拒绝）。
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canonicalizePath, getOverlapReason, getProtectedPathReason } from './path-safety.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
 const LAUNCH = join(SCRIPT_DIR, 'launch.mjs');
 const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
+const EXPECTED_PHASES = ['main', 'persist', 'auth', 'scan'];
 
 const PYTHON_PROBE = [
   'import json, sys',
@@ -68,12 +78,35 @@ function parseArgs(argv) {
   return opts;
 }
 
-function runNode(args, { label }) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, args, {
-      cwd: REPO_ROOT,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+/** 活跃子进程句柄：信号到达时必须先终止它们，避免它们继续拉起新的 detached server。 */
+const activeChildren = new Set();
+
+/** 信号一旦到达就置位：此后任何新拉起的子进程都必须立刻终止，主流程也必须让出退出权。 */
+let shuttingDown = false;
+let shutdownPromise = null;
+
+function trackChild(child) {
+  activeChildren.add(child);
+  child.on('exit', () => activeChildren.delete(child));
+  child.on('error', () => activeChildren.delete(child));
+  if (shuttingDown) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // 已退出
+    }
+  }
+  return child;
+}
+
+function runNodeCapture(args, { label }) {
+  return new Promise((resolvePromise) => {
+    const child = trackChild(
+      spawn(process.execPath, args, {
+        cwd: REPO_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    );
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => {
@@ -82,25 +115,29 @@ function runNode(args, { label }) {
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk);
     });
-    child.on('error', rejectPromise);
+    child.on('error', (err) => {
+      resolvePromise({ code: -1, stdout, stderr: `${stderr}\n${err.message}` });
+    });
     child.on('exit', (code) => {
-      if (code === 0) {
-        resolvePromise({ stdout, stderr });
-      } else {
-        rejectPromise(
-          new Error(`${label} 退出码 ${code}\nstdout: ${stdout.trim()}\nstderr: ${stderr.trim()}`)
-        );
-      }
+      resolvePromise({ code: code ?? -1, stdout, stderr });
     });
   });
 }
 
+async function runNode(args, { label }) {
+  const { code, stdout, stderr } = await runNodeCapture(args, { label });
+  if (code === 0) return { stdout, stderr };
+  throw new Error(`${label} 退出码 ${code}\nstdout: ${stdout.trim()}\nstderr: ${stderr.trim()}`);
+}
+
 function runDriver(python, args, { label }) {
   return new Promise((resolvePromise) => {
-    const child = spawn(python, args, {
-      cwd: REPO_ROOT,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const child = trackChild(
+      spawn(python, args, {
+        cwd: REPO_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    );
     let stdout = '';
     let stderr = '';
     const forward = (stream, chunk) => {
@@ -135,13 +172,46 @@ function isPidAlive(pid) {
   }
 }
 
+async function waitUntil(predicate, timeoutMs, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return predicate();
+}
+
+/** 不依赖 cleanup.mjs 的兜底停机：SIGTERM → 等待 → SIGKILL → 等待。 */
+async function stopPidInline(pid) {
+  if (!isPidAlive(pid)) return { pid, stopped: true, signal: null };
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return { pid, stopped: !isPidAlive(pid), signal: 'SIGTERM' };
+  }
+  if (await waitUntil(() => !isPidAlive(pid), 3000)) {
+    return { pid, stopped: true, signal: 'SIGTERM' };
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // 已退出
+  }
+  const stopped = await waitUntil(() => !isPidAlive(pid), 2000);
+  return { pid, stopped, signal: 'SIGKILL' };
+}
+
 function probeBrowserDriver(opts) {
-  const candidates = [
-    opts.python,
-    '/Users/tonry/.local/share/uv/tools/playwright/bin/python',
-    'python3',
-    'python'
-  ].filter((item, index, list) => Boolean(item) && list.indexOf(item) === index);
+  // 显式传入 --python 时只探测它：覆盖参数不可用必须报错，绝不能静默回退到别的解释器。
+  const candidates = (
+    opts.python
+      ? [opts.python]
+      : [
+          '/Users/tonry/.local/share/uv/tools/playwright/bin/python',
+          'python3',
+          'python'
+        ]
+  ).filter((item, index, list) => Boolean(item) && list.indexOf(item) === index);
 
   const failures = [];
   for (const candidate of candidates) {
@@ -155,13 +225,24 @@ function probeBrowserDriver(opts) {
       continue;
     }
     if (result.status === 0) {
-      let version = 'unknown';
+      // 必须真的打印出探测 JSON：任何「退出码 0 但无输出」的可执行文件（例如 /usr/bin/true）
+      // 都不能被当作可用驱动，否则后续阶段会在驱动未执行的情况下被误判为通过。
+      let parsed = null;
       try {
-        version = JSON.parse(result.stdout.trim()).version ?? 'unknown';
+        parsed = JSON.parse(result.stdout.trim());
       } catch {
-        // 探测脚本已成功，版本解析失败不影响可用性
+        parsed = null;
       }
-      return { ok: true, python: candidate, chromiumVersion: version, failures };
+      if (parsed && parsed.ok === true) {
+        return {
+          ok: true,
+          python: candidate,
+          chromiumVersion: parsed.version ?? 'unknown',
+          failures
+        };
+      }
+      failures.push(`${candidate}: exit 0 但未输出有效探测结果（拒绝把空输出当作可用驱动）`);
+      continue;
     }
     failures.push(`${candidate}: exit ${result.status} ${(result.stderr || '').trim().slice(0, 400)}`);
   }
@@ -170,6 +251,20 @@ function probeBrowserDriver(opts) {
 
 const opts = parseArgs(process.argv.slice(2));
 const startedAt = Date.now();
+const runId = `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`;
+
+// --------------------------------------------------------------------------- //
+// P1-2：任何文件写入之前，先对外部传入的 --evidence-dir 做路径安全校验。
+// --------------------------------------------------------------------------- //
+const requestedEvidenceDir = opts.evidenceDir ? canonicalizePath(opts.evidenceDir) : '';
+if (requestedEvidenceDir) {
+  const protectedReason = getProtectedPathReason(requestedEvidenceDir);
+  if (protectedReason) {
+    console.error(`[e2e] 拒绝使用受保护的 --evidence-dir：${protectedReason}`);
+    console.error('[e2e] 未创建、未写入任何文件。');
+    process.exit(2);
+  }
+}
 
 const requiredArtifacts = [
   join(REPO_ROOT, 'dist/packages/core/src/storage/sqlite/cli-migrate.js'),
@@ -199,15 +294,31 @@ if (!probe.ok) {
 }
 
 console.log(`[e2e] 浏览器驱动：${probe.python}（Chromium ${probe.chromiumVersion}）`);
+console.log(`[e2e] runId：${runId}`);
 
 const tempRoot = mkdtempSync(join(tmpdir(), 'verify-music-pilot-e2e-'));
-const evidenceDir = opts.evidenceDir || join(tempRoot, 'evidence');
-const evidenceIsTemp = !opts.evidenceDir;
-const keepEvidence = Boolean(opts.evidenceDir) || opts.keepEvidence;
-mkdirSync(evidenceDir, { recursive: true });
-
 const mainDataDir = join(tempRoot, 'main');
 const authDataDir = join(tempRoot, 'auth');
+const evidenceDir = requestedEvidenceDir || join(tempRoot, 'evidence');
+const evidenceIsTemp = !requestedEvidenceDir;
+const keepEvidence = Boolean(requestedEvidenceDir) || opts.keepEvidence;
+
+if (requestedEvidenceDir) {
+  for (const [label, dir] of [
+    ['main', mainDataDir],
+    ['auth', authDataDir]
+  ]) {
+    const overlapReason = getOverlapReason(canonicalizePath(dir), requestedEvidenceDir);
+    if (overlapReason) {
+      console.error(`[e2e] 拒绝使用与临时数据目录重叠的 --evidence-dir（${label}）：${overlapReason}`);
+      rmSync(tempRoot, { recursive: true, force: true });
+      process.exit(2);
+    }
+  }
+}
+
+mkdirSync(evidenceDir, { recursive: true });
+
 const authPassword = `e2e-admin-${randomBytes(8).toString('hex')}`;
 
 const SECRETS = [
@@ -218,6 +329,8 @@ const SECRETS = [
   authPassword
 ];
 
+/** @type {{name: string, dataDir: string, stateFile: string}[]} */
+const registeredDataDirs = [];
 /** @type {{name: string, dataDir: string, stateFile: string, pid: number, url: string, port: number, logPath: string, dbPath: string, seedTrackIds: Record<string, string>}[]} */
 const instances = [];
 const recordedPids = new Set();
@@ -225,7 +338,45 @@ const phaseResults = [];
 let cleanupSummary = null;
 let cleanedUp = false;
 
-async function launchInstance(name, args) {
+/**
+ * P1-3：必须在调用 launch.mjs **之前**登记目标 dataDir，
+ * 这样即使信号在就绪等待期间到达，也能按 verify-instance.json / server.pid 停掉 detached server。
+ */
+function registerDataDir(name, dataDir) {
+  const entry = { name, dataDir, stateFile: join(dataDir, 'verify-instance.json') };
+  registeredDataDirs.push(entry);
+  return entry;
+}
+
+function readStateMeta(stateFile) {
+  if (!existsSync(stateFile)) return null;
+  try {
+    return JSON.parse(readFileSync(stateFile, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** 收集某个已登记 dataDir 上可能残留的 detached server PID（状态文件 + server.pid 双来源）。 */
+function collectDataDirPids(entry) {
+  const pids = new Set();
+  const meta = readStateMeta(entry.stateFile);
+  if (meta && Number.isInteger(meta.pid) && meta.pid > 1) pids.add(meta.pid);
+  const pidFile = join(entry.dataDir, 'server.pid');
+  if (existsSync(pidFile)) {
+    try {
+      const raw = Number(readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(raw) && raw > 1) pids.add(raw);
+    } catch {
+      // 忽略损坏的 PID 文件
+    }
+  }
+  return [...pids];
+}
+
+async function launchInstance(name, args, dataDir) {
+  // 先登记再拉起：登记失败窗口内的信号也能被安全清理。
+  const entry = registerDataDir(name, dataDir);
   const { stdout } = await runNode([LAUNCH, ...args], { label: `launch:${name}` });
   const meta = JSON.parse(stdout);
   const instance = {
@@ -241,136 +392,314 @@ async function launchInstance(name, args) {
   };
   instances.push(instance);
   recordedPids.add(meta.pid);
+  if (shuttingDown) {
+    // 信号在就绪等待期间到达：立刻停掉这个刚拉起的 detached server，绝不留活口。
+    await stopPidInline(meta.pid);
+  }
   console.log(`[e2e] 实例 ${name} 已就绪：${meta.url}（pid ${meta.pid}）`);
+  void entry;
   return instance;
 }
 
+/** 调用 cleanup.mjs 并**检查真实返回结果**（停机是否成功、数据目录是否真的被删除）。 */
 async function stopInstance(instance, { keepDataDir }) {
   const args = [CLEANUP, '--state-file', instance.stateFile];
   if (keepDataDir) args.push('--keep-data-dir');
+  const { code, stdout, stderr } = await runNodeCapture(args, {
+    label: `cleanup:${instance.name}`
+  });
+  let parsed = null;
   try {
-    const { stdout } = await runNode(args, { label: `cleanup:${instance.name}` });
-    return JSON.parse(stdout);
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    parsed = JSON.parse(stdout);
+  } catch {
+    parsed = null;
   }
+  const stopped = Boolean(parsed?.stopResult?.stopped);
+  const dataDirRemoved = keepDataDir ? false : Boolean(parsed?.dataDirRemoved);
+  const ok = code === 0 && Boolean(parsed?.ok) && stopped && (keepDataDir || dataDirRemoved);
+  return {
+    name: instance.name,
+    ok,
+    exitCode: code,
+    stopResult: parsed?.stopResult ?? null,
+    dataDirRemoved,
+    dataDirKept: keepDataDir,
+    dataDir: parsed?.dataDir ?? instance.dataDir,
+    error: ok ? null : (parsed?.error ?? stderr.trim() ?? `cleanup 退出码 ${code}`)
+  };
 }
 
 async function runPhase(phase, config) {
   const configPath = join(evidenceDir, `phase-${phase}.config.json`);
   const outPath = join(evidenceDir, `phase-${phase}.result.json`);
-  writeFileSync(configPath, `${JSON.stringify({ ...config, evidenceDir }, null, 2)}\n`, 'utf8');
+  writeFileSync(
+    configPath,
+    `${JSON.stringify({ ...config, evidenceDir, runId }, null, 2)}\n`,
+    'utf8'
+  );
+  // P1-1：先删除上一轮遗留的结果文件，杜绝「驱动未执行却读到旧成功结果」的假通过。
+  rmSync(outPath, { force: true });
   const started = Date.now();
   console.log(`\n[e2e] === phase ${phase} ===`);
   const { code } = await runDriver(
     probe.python,
-    [DRIVER, '--phase', phase, '--config', configPath, '--out', outPath],
+    [DRIVER, '--phase', phase, '--config', configPath, '--out', outPath, '--run-id', runId],
     { label: phase }
   );
-  let payload = { phase, ok: false, steps: [] };
-  if (existsSync(outPath)) {
+
+  let payload = { phase, ok: false, steps: [], screenshots: [] };
+  let freshness = 'ok';
+  if (!existsSync(outPath)) {
+    freshness = 'missing';
+    payload = { phase, ok: false, steps: [], screenshots: [], fatal: '驱动未写出结果文件' };
+  } else {
     try {
       payload = JSON.parse(readFileSync(outPath, 'utf8'));
     } catch {
-      payload = { phase, ok: false, steps: [], fatal: '结果 JSON 解析失败' };
+      freshness = 'unparsable';
+      payload = { phase, ok: false, steps: [], screenshots: [], fatal: '结果 JSON 解析失败' };
     }
   }
+  // P1-1：结果文件必须由本次运行写出（runId 一致），否则一律判 FAIL。
+  if (freshness === 'ok' && payload.runId !== runId) {
+    freshness = 'stale';
+  }
+  const fresh = freshness === 'ok';
+  const fatal = fresh
+    ? (payload.fatal ?? null)
+    : `结果文件不可信（${freshness}）：${payload.fatal ?? '驱动未真实执行本次阶段'}`;
+
   phaseResults.push({
     phase,
-    ok: Boolean(payload.ok) && code === 0,
+    ok: fresh && Boolean(payload.ok) && code === 0,
     exitCode: code,
     durationMs: Date.now() - started,
     steps: payload.steps ?? [],
     screenshots: payload.screenshots ?? [],
-    fatal: payload.fatal ?? null
+    fatal,
+    resultFreshness: freshness,
+    resultRunId: payload.runId ?? null
   });
   return payload;
 }
 
-async function cleanupProcessesAndData() {
+function listResidualTempArtifacts() {
+  if (!existsSync(tempRoot)) return [];
+  const leftovers = [];
+  const flagged = new Set(['server.log', 'verify-instance.json', 'server.pid', 'master.key']);
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (flagged.has(entry.name) || /\.sqlite(-wal|-shm)?$/.test(entry.name)) {
+        leftovers.push(full);
+      }
+    }
+  };
+  walk(tempRoot, 0);
+  return leftovers;
+}
+
+async function cleanupProcessesAndData({ emergency = false } = {}) {
   if (cleanedUp) return cleanupSummary;
   cleanedUp = true;
 
   const stopResults = [];
   const seenDataDirs = new Set();
-  for (const instance of instances) {
-    if (seenDataDirs.has(instance.dataDir)) continue;
-    seenDataDirs.add(instance.dataDir);
-    stopResults.push(await stopInstance(instance, { keepDataDir: false }));
+
+  // 1) 已成功就绪的实例：走 cleanup.mjs 并核对其真实停机/删除结果。
+  //    紧急停机下不拉起 cleanup.mjs（它会作为新子进程被立刻终止），改为纯内联停机。
+  if (!emergency) {
+    for (const instance of instances) {
+      if (seenDataDirs.has(instance.dataDir)) continue;
+      seenDataDirs.add(instance.dataDir);
+      stopResults.push(await stopInstance(instance, { keepDataDir: false }));
+    }
   }
 
-  // 兜底：无论状态文件是否被覆盖，都按记录 PID 再确认一次零残留。
-  for (const pid of recordedPids) {
-    if (!isPidAlive(pid)) continue;
+  // 2) 已登记但 launch 未返回（就绪等待期间超时/失败/被信号打断）的 dataDir：
+  //    直接从 verify-instance.json / server.pid 收集 PID 兜底停机。
+  for (const entry of registeredDataDirs) {
+    if (seenDataDirs.has(entry.dataDir)) continue;
+    seenDataDirs.add(entry.dataDir);
+    const pids = collectDataDirPids(entry);
+    for (const pid of pids) recordedPids.add(pid);
+    // 停机是否成功由下方 inlineStops 与 verifyResiduals 权威判定，这里只登记来源。
+    stopResults.push({
+      name: entry.name,
+      ok: true,
+      exitCode: null,
+      stopResult: null,
+      dataDirRemoved: false,
+      dataDirKept: false,
+      dataDir: entry.dataDir,
+      error:
+        pids.length === 0
+          ? null
+          : emergency
+            ? '紧急停机：改用内联停机'
+            : 'launch 未返回，改用内联停机'
+    });
+  }
+
+  // 3) 无论状态文件是否被覆盖，都按已记录 PID 再确认一次零残留。
+  const inlineStops = [];
+  for (const pid of [...recordedPids]) {
+    inlineStops.push(await stopPidInline(pid));
+  }
+
+  // 4) 删除所有已登记 dataDir（仅限本次自建的临时根内）。
+  const removalFailures = [];
+  for (const entry of registeredDataDirs) {
+    if (!existsSync(entry.dataDir)) continue;
+    if (!resolve(entry.dataDir).startsWith(resolve(tempRoot))) {
+      removalFailures.push(`${entry.dataDir} 不在本次临时根内，拒绝删除`);
+      continue;
+    }
     try {
-      process.kill(pid, 'SIGTERM');
-    } catch {
-      // 已退出
-    }
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline && isPidAlive(pid)) {
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (isPidAlive(pid)) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // 已退出
-      }
-    }
-  }
-
-  const residualPids = [...recordedPids].filter((pid) => isPidAlive(pid));
-  const residualDataDirs = [...seenDataDirs].filter((dir) => existsSync(dir));
-  for (const dir of residualDataDirs) {
-    // 仅当目录位于本次创建的临时根内才允许删除。
-    if (dir.startsWith(tempRoot)) {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(entry.dataDir, { recursive: true, force: true });
+    } catch (error) {
+      removalFailures.push(
+        `${entry.dataDir}: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 
   cleanupSummary = {
     stopResults,
-    residualPids,
-    residualDataDirs: residualDataDirs.filter((dir) => existsSync(dir)),
+    inlineStops,
+    removalFailures,
     evidenceDir,
     evidenceKept: keepEvidence
   };
   return cleanupSummary;
 }
 
+/** 停机 + 删除临时数据目录 + 删除临时证据/临时根（保留显式要求的证据）。 */
 function finalizeEvidence() {
-  if (keepEvidence) return;
-  if (evidenceIsTemp) {
+  if (!keepEvidence && evidenceIsTemp) {
     rmSync(evidenceDir, { recursive: true, force: true });
+  }
+  if (!existsSync(tempRoot)) return;
+  if (keepEvidence && evidenceIsTemp) {
+    // 证据目录位于临时根内且需要保留：只保留证据目录，其余一律清掉。
+    for (const entry of readdirSync(tempRoot)) {
+      const full = join(tempRoot, entry);
+      if (resolve(full) === resolve(evidenceDir)) continue;
+      rmSync(full, { recursive: true, force: true });
+    }
+    return;
   }
   rmSync(tempRoot, { recursive: true, force: true });
 }
 
+/** 在 finalizeEvidence 之后做最终零残留核查；任何残留都不得被报成 0。 */
+function verifyResiduals({ emergency = false } = {}) {
+  const residualPids = [...recordedPids].filter((pid) => isPidAlive(pid));
+  const uniqueDataDirs = [...new Set(registeredDataDirs.map((entry) => entry.dataDir))];
+  const residualDataDirs = uniqueDataDirs.filter((dir) => existsSync(dir));
+  const residualArtifacts = listResidualTempArtifacts();
+  const tempRootShouldBeGone = !(keepEvidence && evidenceIsTemp);
+  const residualTempRoots = tempRootShouldBeGone && existsSync(tempRoot) ? [tempRoot] : [];
+  const stopFailures = (cleanupSummary?.stopResults ?? []).filter((item) => !item.ok);
+  const inlineFailures = (cleanupSummary?.inlineStops ?? []).filter((item) => !item.stopped);
+  const removalFailures = cleanupSummary?.removalFailures ?? [];
+  // 紧急停机下 cleanup.mjs 可能被本次停机自身终止，其失败只作告警；
+  // 权威判定始终是「实际残留的进程 / 目录 / 文件」。
+  const stopFailuresFatal = emergency ? [] : stopFailures;
+  return {
+    residualPids,
+    residualDataDirs,
+    residualArtifacts,
+    residualTempRoots,
+    stopFailures,
+    stopFailuresFatal,
+    inlineFailures,
+    removalFailures,
+    ok:
+      residualPids.length === 0 &&
+      residualDataDirs.length === 0 &&
+      residualArtifacts.length === 0 &&
+      residualTempRoots.length === 0 &&
+      stopFailuresFatal.length === 0 &&
+      inlineFailures.length === 0 &&
+      removalFailures.length === 0
+  };
+}
+
+/** P1-3：信号到达时先杀子进程，再按记录 PID 停掉所有已登记 dataDir 的 detached server，最后清理退出。 */
+async function emergencyShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.error(`\n[e2e] 收到 ${signal}，开始紧急停机与清理…`);
+
+  for (const child of [...activeChildren]) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // 已退出
+    }
+  }
+  await waitUntil(() => activeChildren.size === 0, 3000);
+  for (const child of [...activeChildren]) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // 已退出
+    }
+  }
+  await waitUntil(() => activeChildren.size === 0, 2000);
+
+  for (const entry of registeredDataDirs) {
+    for (const pid of collectDataDirPids(entry)) recordedPids.add(pid);
+  }
+
+  await cleanupProcessesAndData({ emergency: true });
+  finalizeEvidence();
+  const residuals = verifyResiduals({ emergency: true });
+  if (!residuals.ok) {
+    console.error('[e2e] 紧急停机后仍有残留：');
+    console.error(JSON.stringify(residuals, null, 2));
+  } else {
+    console.error('[e2e] 紧急停机完成：零残留进程与零残留临时数据。');
+  }
+  process.exit(130);
+}
+
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {
-    void cleanupProcessesAndData().finally(() => {
-      finalizeEvidence();
-      process.exit(130);
-    });
+    if (!shutdownPromise) shutdownPromise = emergencyShutdown(signal);
+    void shutdownPromise;
   });
 }
 
 let fatalError = null;
 
 try {
-  const mainInstance = await launchInstance('main', [
-    '--port',
-    String(opts.port),
-    '--data-dir',
-    mainDataDir,
-    '--evidence-dir',
-    evidenceDir,
-    '--master-key-file',
-    join(mainDataDir, 'master.key'),
-    '--timeout-ms',
-    String(opts.launchTimeoutMs)
-  ]);
+  const mainInstance = await launchInstance(
+    'main',
+    [
+      '--port',
+      String(opts.port),
+      '--data-dir',
+      mainDataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(mainDataDir, 'master.key'),
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    mainDataDir
+  );
 
   await runPhase('main', {
     url: mainInstance.url,
@@ -381,21 +710,29 @@ try {
 
   // 场景 5：真实 OS 进程重启，连接同一临时 SQLite（复用主密钥，保留换绑与设置副作用）。
   console.log('\n[e2e] 停止 main 实例进程（保留临时 SQLite）以验证真实重启持久化');
-  await stopInstance(mainInstance, { keepDataDir: true });
-  const restarted = await launchInstance('main-restarted', [
-    '--port',
-    '0',
-    '--data-dir',
-    mainDataDir,
-    '--evidence-dir',
-    evidenceDir,
-    '--master-key-file',
-    join(mainDataDir, 'master.key'),
-    '--reuse-data-dir',
-    '--no-seed',
-    '--timeout-ms',
-    String(opts.launchTimeoutMs)
-  ]);
+  const stopMain = await stopInstance(mainInstance, { keepDataDir: true });
+  if (!stopMain.ok) {
+    throw new Error(`停止 main 实例失败，重启持久化验证不可信：${JSON.stringify(stopMain)}`);
+  }
+
+  const restarted = await launchInstance(
+    'main-restarted',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      mainDataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(mainDataDir, 'master.key'),
+      '--reuse-data-dir',
+      '--no-seed',
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    mainDataDir
+  );
 
   await runPhase('persist', {
     url: restarted.url,
@@ -403,21 +740,25 @@ try {
     chromiumPath: opts.chromium || null
   });
 
-  const authInstance = await launchInstance('auth', [
-    '--port',
-    '0',
-    '--data-dir',
-    authDataDir,
-    '--evidence-dir',
-    evidenceDir,
-    '--master-key-file',
-    join(authDataDir, 'master.key'),
-    '--with-auth',
-    '--password',
-    authPassword,
-    '--timeout-ms',
-    String(opts.launchTimeoutMs)
-  ]);
+  const authInstance = await launchInstance(
+    'auth',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      authDataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(authDataDir, 'master.key'),
+      '--with-auth',
+      '--password',
+      authPassword,
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    authDataDir
+  );
 
   await runPhase('auth', {
     url: authInstance.url,
@@ -432,22 +773,36 @@ try {
     chromiumPath: opts.chromium || null
   });
 } catch (error) {
-  fatalError = error instanceof Error ? error.message : String(error);
-  console.error(`\n[e2e] 运行期致命错误：${fatalError}`);
+  if (!shuttingDown) {
+    fatalError = error instanceof Error ? error.message : String(error);
+    console.error(`\n[e2e] 运行期致命错误：${fatalError}`);
+  }
 } finally {
-  cleanupSummary = await cleanupProcessesAndData();
+  if (!shuttingDown) {
+    cleanupSummary = await cleanupProcessesAndData();
+  }
+}
+
+// 信号已接管：必须等紧急停机流程跑完（它负责停掉 detached server 并清理），
+// 主流程绝不能抢先 process.exit(1) 把残留进程留在后台。
+if (shuttingDown) {
+  await shutdownPromise;
+  process.exit(130);
 }
 
 const totalDurationMs = Date.now() - startedAt;
-const allPhasesOk = phaseResults.length > 0 && phaseResults.every((item) => item.ok);
-const cleanupOk =
-  cleanupSummary !== null &&
-  cleanupSummary.residualPids.length === 0 &&
-  cleanupSummary.residualDataDirs.length === 0;
-const ok = fatalError === null && allPhasesOk && cleanupOk;
+const allPhasesOk = EXPECTED_PHASES.every((phase) =>
+  phaseResults.some((item) => item.phase === phase && item.ok)
+);
+const allPhasesFresh = phaseResults.every((item) => item.resultFreshness === 'ok');
+finalizeEvidence();
+const residuals = verifyResiduals();
+const cleanupOk = residuals.ok;
+const ok = fatalError === null && allPhasesOk && allPhasesFresh && cleanupOk;
 
 const report = {
   ok,
+  runId,
   startedAt,
   totalDurationMs,
   browser: { python: probe.python, chromiumVersion: probe.chromiumVersion },
@@ -462,52 +817,58 @@ const report = {
     logPath: item.logPath
   })),
   phases: phaseResults,
-  cleanup: cleanupSummary,
+  cleanup: { ...cleanupSummary, residuals },
   fatalError
 };
 
 const reportJsonPath = join(evidenceDir, 'report.json');
 const reportMdPath = join(evidenceDir, 'report.md');
-try {
-  writeFileSync(reportJsonPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
-  const lines = [
-    '# music-pilot v2 E2E 回归报告',
-    '',
-    `- 结论：${ok ? '通过' : '失败'}`,
-    `- 总耗时：${(totalDurationMs / 1000).toFixed(1)}s`,
-    `- 浏览器驱动：${probe.python}（Chromium ${probe.chromiumVersion}）`,
-    `- 临时根目录：${tempRoot}`,
-    `- 证据目录：${evidenceDir}`,
-    '',
-    '## 分阶段结果',
-    '',
-    '| 阶段 | 结论 | 耗时 | 步骤 |',
-    '| --- | --- | --- | --- |'
-  ];
-  for (const phase of phaseResults) {
-    const passed = phase.steps.filter((step) => step.ok).length;
-    lines.push(
-      `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.steps.length} |`
-    );
-  }
-  lines.push('', '## 步骤明细', '');
-  for (const phase of phaseResults) {
-    lines.push(`### ${phase.phase}`, '');
-    for (const step of phase.steps) {
+if (keepEvidence) {
+  try {
+    writeFileSync(reportJsonPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    const lines = [
+      '# music-pilot v2 E2E 回归报告',
+      '',
+      `- 结论：${ok ? '通过' : '失败'}`,
+      `- runId：${runId}`,
+      `- 总耗时：${(totalDurationMs / 1000).toFixed(1)}s`,
+      `- 浏览器驱动：${probe.python}（Chromium ${probe.chromiumVersion}）`,
+      `- 临时根目录：${tempRoot}`,
+      `- 证据目录：${evidenceDir}`,
+      '',
+      '## 分阶段结果',
+      '',
+      '| 阶段 | 结论 | 耗时 | 步骤 | 结果新鲜度 |',
+      '| --- | --- | --- | --- | --- |'
+    ];
+    for (const phase of phaseResults) {
+      const passed = phase.steps.filter((step) => step.ok).length;
       lines.push(
-        `- ${step.ok ? '✅' : '❌'} ${step.name}${step.ok ? '' : ` — ${step.error ?? ''}`}`
+        `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.steps.length} | ${phase.resultFreshness} |`
       );
     }
-    if (phase.fatal) lines.push(`- ❌ 致命错误：${phase.fatal}`);
-    lines.push('');
+    lines.push('', '## 步骤明细', '');
+    for (const phase of phaseResults) {
+      lines.push(`### ${phase.phase}`, '');
+      for (const step of phase.steps) {
+        lines.push(
+          `- ${step.ok ? '✅' : '❌'} ${step.name}${step.ok ? '' : ` — ${step.error ?? ''}`}`
+        );
+      }
+      if (phase.fatal) lines.push(`- ❌ 致命错误：${phase.fatal}`);
+      lines.push('');
+    }
+    lines.push('## 清理', '');
+    lines.push(`- 残留进程：${residuals.residualPids.length}`);
+    lines.push(`- 残留临时数据目录：${residuals.residualDataDirs.length}`);
+    lines.push(`- 残留临时文件：${residuals.residualArtifacts.length}`);
+    lines.push(`- 残留临时根目录：${residuals.residualTempRoots.length}`);
+    lines.push(`- cleanup.mjs 停机/删除失败：${residuals.stopFailures.length}`);
+    lines.push(`- 证据目录保留：${keepEvidence ? '是' : '否'}`);
+    writeFileSync(reportMdPath, `${lines.join('\n')}\n`, 'utf8');
+  } catch {
+    // 报告写入失败不影响退出码判定。
   }
-  lines.push('## 清理', '');
-  lines.push(`- 残留进程：${cleanupSummary ? cleanupSummary.residualPids.length : '未知'}`);
-  lines.push(`- 残留临时数据目录：${cleanupSummary ? cleanupSummary.residualDataDirs.length : '未知'}`);
-  lines.push(`- 证据目录保留：${keepEvidence ? '是' : '否'}`);
-  writeFileSync(reportMdPath, `${lines.join('\n')}\n`, 'utf8');
-} catch {
-  // 报告写入失败不影响退出码判定。
 }
 
 console.log('\n[e2e] ===== 汇总 =====');
@@ -521,10 +882,19 @@ for (const phase of phaseResults) {
   }
   if (phase.fatal) console.log(`        ✗ 致命错误: ${phase.fatal}`);
 }
+const missingPhases = EXPECTED_PHASES.filter(
+  (phase) => !phaseResults.some((item) => item.phase === phase)
+);
+if (missingPhases.length > 0) {
+  console.log(`  FAIL  未执行的阶段: ${missingPhases.join(', ')}`);
+}
 if (fatalError) console.log(`  FAIL  运行期致命错误: ${fatalError}`);
 console.log(
-  `  ${cleanupOk ? 'PASS' : 'FAIL'}  cleanup  残留进程 ${cleanupSummary?.residualPids.length ?? '?'} / 残留临时目录 ${cleanupSummary?.residualDataDirs.length ?? '?'}`
+  `  ${cleanupOk ? 'PASS' : 'FAIL'}  cleanup  残留进程 ${residuals.residualPids.length} / 残留临时目录 ${residuals.residualDataDirs.length} / 残留临时文件 ${residuals.residualArtifacts.length} / 残留临时根 ${residuals.residualTempRoots.length}`
 );
+if (!cleanupOk) {
+  console.log(`        ✗ ${JSON.stringify(residuals)}`);
+}
 console.log(`  总耗时 ${(totalDurationMs / 1000).toFixed(1)}s`);
 if (keepEvidence) {
   console.log(`  证据目录：${evidenceDir}`);
@@ -532,5 +902,4 @@ if (keepEvidence) {
   console.log(`  报告：${reportMdPath}`);
 }
 
-finalizeEvidence();
 process.exit(ok ? 0 : 1);
