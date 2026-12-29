@@ -8,6 +8,7 @@ import {
   AesGcmSecretCipher,
   DEFAULT_SCHEDULER_INTERVAL_MS,
   DefaultTrackResolver,
+  DomainError,
   OpenSourceEntitlementGate,
   SqliteVaultStore,
   SyncPipeline,
@@ -755,6 +756,240 @@ describe('L3 本机回环 E2E：QQ 音乐 SourceAdapter + Fastify + SQLite + Syn
       await new Promise<void>((resolveExit) => {
         child.once('exit', () => resolveExit());
       });
+    }
+  });
+
+  it('并发重连回归：原有效账号 A 存在，两次并发直连均抛 ACCOUNT_MISMATCH（任意完成顺序）仍保留原账号 A', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('2468135790abcdef2468135790abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    const gates = new Map<string, { entered: () => void; release: () => void; promise: Promise<void> }>();
+    const enteredPromises = new Map<string, Promise<void>>();
+    let mismatchMode = false;
+
+    const resetGate = (uin: string): void => {
+      let entered!: () => void;
+      let release!: () => void;
+      const enteredPromise = new Promise<void>((resolveEnter) => {
+        entered = resolveEnter;
+      });
+      const gatePromise = new Promise<void>((resolveRelease) => {
+        release = resolveRelease;
+      });
+      gates.set(uin, { entered, release, promise: gatePromise });
+      enteredPromises.set(uin, enteredPromise);
+    };
+
+    const adapter: QqMusicSourceAdapter = Object.assign(
+      Object.create(QqMusicSourceAdapter.prototype) as QqMusicSourceAdapter,
+      {
+        id: 'qq' as const,
+        checkAuth: () =>
+          Promise.resolve({
+            valid: true,
+            accountLabel: 'QQ用户',
+            expiresAt: null
+          }),
+        fetchLikesSince: async (acc: { credentials: string }) => {
+          const parsed = JSON.parse(acc.credentials) as { uin: string };
+          if (mismatchMode) {
+            const gate = gates.get(parsed.uin);
+            if (gate) {
+              gate.entered();
+              await gate.promise;
+            }
+            throw new DomainError('ACCOUNT_MISMATCH', 'QQ 音乐返回账号标识与凭据不一致');
+          }
+          return {
+            items: [],
+            nextCursor: '{"mode":"baseline","anchorTrackId":"anchor-a","establishedAt":1}',
+            hasMore: false
+          };
+        }
+      }
+    );
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qq: adapter },
+      qqSourceAdapter: adapter
+    });
+
+    try {
+      // 先建立原有效账号 A
+      const connectA = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '10001', qmKeyst: SECRET_KEY_A }
+      });
+      expect(connectA.statusCode).toBe(200);
+      const originalA = vaultStore.getAccount('local-user', 'qq');
+      expect(originalA).not.toBeNull();
+      expect(originalA?.credentials).toContain('10001');
+
+      // 场景 1：B 先完成，C 后完成
+      mismatchMode = true;
+      resetGate('20002');
+      resetGate('30003');
+      const reqB1 = app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '20002', qmKeyst: SECRET_KEY_B }
+      });
+      const reqC1 = app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '30003', qmKeyst: SECRET_QR_KEY }
+      });
+      await Promise.all([enteredPromises.get('20002'), enteredPromises.get('30003')]);
+      gates.get('20002')?.release();
+      const resB1 = await reqB1;
+      gates.get('30003')?.release();
+      const resC1 = await reqC1;
+
+      expect(resB1.statusCode).toBe(401);
+      expect(resB1.json<{ error: { code: string } }>().error.code).toBe('ACCOUNT_MISMATCH');
+      expect(resC1.statusCode).toBe(401);
+      expect(resC1.json<{ error: { code: string } }>().error.code).toBe('ACCOUNT_MISMATCH');
+
+      const afterFirst = vaultStore.getAccount('local-user', 'qq');
+      expect(afterFirst?.id).toBe(originalA?.id);
+      expect(afterFirst?.status).toBe('connected');
+      expect(afterFirst?.credentials).toBe(originalA?.credentials);
+      expect(afterFirst?.cursor).toBe(originalA?.cursor);
+
+      // 场景 2：C 先完成，B 后完成
+      resetGate('20002');
+      resetGate('30003');
+      const reqB2 = app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '20002', qmKeyst: SECRET_KEY_B }
+      });
+      const reqC2 = app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '30003', qmKeyst: SECRET_QR_KEY }
+      });
+      await Promise.all([enteredPromises.get('20002'), enteredPromises.get('30003')]);
+      gates.get('30003')?.release();
+      const resC2 = await reqC2;
+      gates.get('20002')?.release();
+      const resB2 = await reqB2;
+
+      expect(resC2.statusCode).toBe(401);
+      expect(resB2.statusCode).toBe(401);
+
+      const afterSecond = vaultStore.getAccount('local-user', 'qq');
+      expect(afterSecond?.id).toBe(originalA?.id);
+      expect(afterSecond?.status).toBe('connected');
+      expect(afterSecond?.credentials).toBe(originalA?.credentials);
+      expect(afterSecond?.cursor).toBe(originalA?.cursor);
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
+
+  it('并发断开回归：已有游标重连途中发生 DELETE 断开，必须返回 409 且数据库无记录', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('1357924680abcdef1357924680abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate
+    });
+
+    let pauseNextIdentityCheck = false;
+    let enteredCheck!: () => void;
+    let releaseCheck!: () => void;
+    const checkEntered = new Promise<void>((resolveEnter) => {
+      enteredCheck = resolveEnter;
+    });
+    const checkGate = new Promise<void>((resolveRelease) => {
+      releaseCheck = resolveRelease;
+    });
+
+    const adapter: QqMusicSourceAdapter = Object.assign(
+      Object.create(QqMusicSourceAdapter.prototype) as QqMusicSourceAdapter,
+      {
+        id: 'qq' as const,
+        checkAuth: () =>
+          Promise.resolve({
+            valid: true,
+            accountLabel: 'QQ用户A',
+            expiresAt: null
+          }),
+        fetchLikesSince: async () => {
+          if (pauseNextIdentityCheck) {
+            pauseNextIdentityCheck = false;
+            enteredCheck();
+            await checkGate;
+          }
+          return {
+            items: [],
+            nextCursor: '{"mode":"baseline","anchorTrackId":"anchor-a","establishedAt":1}',
+            hasMore: false
+          };
+        }
+      }
+    );
+
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qq: adapter },
+      qqSourceAdapter: adapter
+    });
+
+    try {
+      // 先连接账号 A 并建立非空游标
+      const connectA = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '10001', qmKeyst: SECRET_KEY_A }
+      });
+      expect(connectA.statusCode).toBe(200);
+      expect(vaultStore.getAccount('local-user', 'qq')?.cursor).toBeTruthy();
+
+      // 发起已有游标重连，并在身份校验期间并发 DELETE 断开
+      pauseNextIdentityCheck = true;
+      const reconnectPromise = app.inject({
+        method: 'POST',
+        url: '/v1/connections/qq',
+        payload: { uin: '10001', qmKeyst: SECRET_KEY_B }
+      });
+      await checkEntered;
+
+      const deleteRes = await app.inject({
+        method: 'DELETE',
+        url: '/v1/connections/qq'
+      });
+      expect(deleteRes.statusCode).toBe(200);
+      expect(vaultStore.getAccount('local-user', 'qq')).toBeNull();
+
+      releaseCheck();
+      const reconnectRes = await reconnectPromise;
+      expect(reconnectRes.statusCode).toBe(409);
+      expect(reconnectRes.json<{ error: { code: string } }>().error.code).toBe('CONFLICT');
+      expect(vaultStore.getAccount('local-user', 'qq')).toBeNull();
+    } finally {
+      await app.close();
+      vaultStore.close();
     }
   });
 });

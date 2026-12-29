@@ -2372,93 +2372,73 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const keepCursor = latest && !switchedUser ? latest.cursor : null;
 
     const verifiedAt = Date.now();
-    let saved = deps.vaultStore.saveAccount({
-      id: latest?.id,
+    // 全程在内存中完成身份一致性校验与基线获取，绝不提前写入 SQLite
+    const candidateAccount: DecryptedPlatformAccount = {
+      id: latest?.id ?? 'probe',
+      userId,
+      platform: 'qq',
+      status: 'connected',
+      credentials: serializedCredentials,
+      cursor: keepCursor,
+      lastVerifiedAt: verifiedAt,
+      createdAt: latest?.createdAt ?? verifiedAt,
+      updatedAt: verifiedAt
+    };
+
+    let nextCursor = keepCursor;
+    let baselineEstablished = keepCursor !== null;
+    try {
+      if (keepCursor === null) {
+        const baseline = await qqSourceAdapter.fetchLikesSince(candidateAccount, null);
+        nextCursor = baseline.nextCursor;
+        baselineEstablished = true;
+      } else {
+        // 已有游标：仍需做一次身份一致性校验（防串号），但不推进游标、不回灌历史
+        await qqSourceAdapter.fetchLikesSince(candidateAccount, keepCursor);
+      }
+    } catch (error) {
+      // 身份不一致：上游「我喜欢」属于其他 uin，绝不能写入本次绑定（防串号）
+      if (error instanceof DomainError && error.code === 'ACCOUNT_MISMATCH') {
+        return sendError(
+          reply,
+          401,
+          'ACCOUNT_MISMATCH',
+          'QQ 音乐返回的账号标识与凭据不一致，已拒绝连接'
+        );
+      }
+      // 其他基线/身份校验拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+    }
+
+    // 写库前最后复核连接代次与账号快照，防止并发 DELETE 或其他重连被覆盖
+    const finalLatest = deps.vaultStore.getAccount(userId, 'qq');
+    const finalSameSnapshot =
+      snapshot === null
+        ? finalLatest === null
+        : finalLatest !== null &&
+          finalLatest.id === snapshot.id &&
+          finalLatest.updatedAt === snapshot.updatedAt &&
+          finalLatest.credentials === snapshot.credentials;
+
+    if (!finalSameSnapshot || !isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'QQ 音乐连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
+
+    const saved = deps.vaultStore.saveAccount({
+      id: finalLatest?.id,
       userId,
       platform: 'qq',
       status: 'connected',
       plaintextCredentials: serializedCredentials,
-      cursor: keepCursor,
+      cursor: nextCursor,
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
     bumpPlatformEpoch(userId, 'qq');
-
-    let baselineEstablished = keepCursor !== null;
-    {
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
-        if (decrypted) {
-          if (keepCursor === null) {
-            const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
-            const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
-            if (
-              isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
-              afterBaseline &&
-              afterBaseline.id === saved.id &&
-              afterBaseline.updatedAt === saved.updatedAt &&
-              afterBaseline.credentials === serializedCredentials
-            ) {
-              saved = deps.vaultStore.saveAccount({
-                id: saved.id,
-                userId,
-                platform: 'qq',
-                status: 'connected',
-                plaintextCredentials: serializedCredentials,
-                cursor: baseline.nextCursor,
-                lastVerifiedAt: verifiedAt,
-                now: verifiedAt
-              });
-              baselineEstablished = true;
-            }
-          } else {
-            // 已有游标：仍需做一次身份一致性校验（防串号），但不推进游标、不回灌历史
-            await qqSourceAdapter.fetchLikesSince(decrypted, keepCursor);
-          }
-        }
-      } catch (error) {
-        // 身份不一致：上游「我喜欢」属于其他 uin，绝不能保留本次绑定（防串号）
-        if (error instanceof DomainError && error.code === 'ACCOUNT_MISMATCH') {
-          const current = deps.vaultStore.getAccount(userId, 'qq');
-          const untouched =
-            current !== null &&
-            current.id === saved.id &&
-            current.updatedAt === saved.updatedAt &&
-            current.credentials === serializedCredentials;
-          if (!untouched) {
-            return sendError(
-              reply,
-              409,
-              'CONFLICT',
-              '检测到并发更新的 QQ 音乐凭据，本次连接未覆盖最新凭据'
-            );
-          }
-
-          if (latest === null) {
-            deps.vaultStore.deleteAccount?.(userId, 'qq');
-          } else {
-            deps.vaultStore.saveAccount({
-              id: latest.id,
-              userId,
-              platform: 'qq',
-              status: latest.status,
-              plaintextCredentials: latest.credentials,
-              cursor: latest.cursor,
-              lastVerifiedAt: latest.lastVerifiedAt,
-              now: Date.now()
-            });
-          }
-          bumpPlatformEpoch(userId, 'qq');
-          return sendError(
-            reply,
-            401,
-            'ACCOUNT_MISMATCH',
-            'QQ 音乐返回的账号标识与凭据不一致，已拒绝连接'
-          );
-        }
-        // 其他基线/身份校验拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
-      }
-    }
 
     deps.syncScheduler?.resumeSource('qq');
 

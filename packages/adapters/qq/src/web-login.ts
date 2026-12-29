@@ -47,6 +47,7 @@ const WS_RETRY_WINDOW_MS = 3_000;
 const WS_RETRY_DELAY_MS = 200;
 const MAX_WS_CONNECT_RETRIES = 5;
 const MAX_REJECTED_CREDENTIAL_FINGERPRINTS = 64;
+const TRANSIENT_ERROR_COOLDOWN_MS = 3_000;
 /** 允许回显给用户的失败原因白名单：仅本仓库自己产出的脱敏文案，绝不透传上游或第三方文本。 */
 const SAFE_REJECTION_REASONS = new Set([
   'QQ 音乐凭据格式无效或缺失',
@@ -452,11 +453,13 @@ interface InternalQqWebLoginSession {
   wsRetryTimer: ReturnType<typeof setTimeout> | null;
   cleanupStarted: boolean;
   cleanupPromise: Promise<void> | null;
+  browserClosed: boolean;
   finalizing: boolean;
   cookieJar: Map<string, string>;
   capturedUin: string | null;
   capturedQmKeyst: string | null;
   rejectedCredentialFingerprints: Set<string>;
+  transientRetryAfter: Map<string, number>;
   lastRejectionReason: string | null;
   attachedPageSessionIds: Set<string>;
   attachedTargetIds: Set<string>;
@@ -543,11 +546,13 @@ export class QqMusicWebLoginManager {
       wsRetryTimer: null,
       cleanupStarted: false,
       cleanupPromise: null,
+      browserClosed: false,
       finalizing: false,
       cookieJar: new Map(),
       capturedUin: null,
       capturedQmKeyst: null,
       rejectedCredentialFingerprints: new Set(),
+      transientRetryAfter: new Map(),
       lastRejectionReason: null,
       attachedPageSessionIds: new Set(),
       attachedTargetIds: new Set(),
@@ -959,6 +964,7 @@ export class QqMusicWebLoginManager {
         if (retrying || session.ws !== ws) {
           return;
         }
+        session.browserClosed = true;
         if (session.status === 'waiting' && !session.finalizing) {
           session.status = 'expired';
           session.message = appendRejectionReason(
@@ -1078,6 +1084,7 @@ export class QqMusicWebLoginManager {
     fingerprint: string,
     reason: unknown
   ): void {
+    session.transientRetryAfter.delete(fingerprint);
     session.rejectedCredentialFingerprints.add(fingerprint);
     while (session.rejectedCredentialFingerprints.size > MAX_REJECTED_CREDENTIAL_FINGERPRINTS) {
       const oldest = session.rejectedCredentialFingerprints.values().next().value;
@@ -1093,11 +1100,43 @@ export class QqMusicWebLoginManager {
     }
   }
 
+  /**
+   * 记录一份「校验链路临时异常」的退避冷却，不永久拉黑该指纹：
+   * 上游恢复且冷却期过后，同一份有效 Cookie 可自动重新校验。
+   */
+  private noteTransientCheckError(
+    session: InternalQqWebLoginSession,
+    fingerprint: string
+  ): void {
+    session.transientRetryAfter.delete(fingerprint);
+    session.transientRetryAfter.set(fingerprint, this.now() + TRANSIENT_ERROR_COOLDOWN_MS);
+    while (session.transientRetryAfter.size > MAX_REJECTED_CREDENTIAL_FINGERPRINTS) {
+      const oldest = session.transientRetryAfter.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      session.transientRetryAfter.delete(oldest);
+    }
+    session.lastRejectionReason = sanitizeRejectionReason(DEFAULT_REJECTION_REASON);
+    session.finalizing = false;
+    if (session.status === 'waiting') {
+      session.message = `已捕获到登录凭证但暂未通过 QQ 音乐校验（${session.lastRejectionReason}），请在浏览器中完成登录或重新登录，稍后会自动重试`;
+    }
+  }
+
+  private expireForClosedBrowser(session: InternalQqWebLoginSession): void {
+    session.status = 'expired';
+    session.message = appendRejectionReason(
+      '浏览器窗口已关闭，登录尚未完成',
+      session.lastRejectionReason
+    );
+  }
+
   private maybeFinalizeCredentials(session: InternalQqWebLoginSession): void {
     if (this.expireIfPastDeadline(session)) {
       return;
     }
-    if (session.finalizing || session.status !== 'waiting') {
+    if (session.finalizing || session.status !== 'waiting' || session.browserClosed) {
       return;
     }
     if (!session.capturedUin || !session.capturedQmKeyst) {
@@ -1110,6 +1149,13 @@ export class QqMusicWebLoginManager {
     if (session.rejectedCredentialFingerprints.has(probe.fingerprint)) {
       // 同一份 Cookie 已校验失败：既不早退也不重复打接口，静候用户完成登录
       return;
+    }
+    const retryAfter = session.transientRetryAfter.get(probe.fingerprint);
+    if (retryAfter !== undefined) {
+      if (this.now() < retryAfter) {
+        return;
+      }
+      session.transientRetryAfter.delete(probe.fingerprint);
     }
     session.finalizing = true;
     void this.finalizeCapturedCredentials(session, probe);
@@ -1130,13 +1176,17 @@ export class QqMusicWebLoginManager {
     try {
       checkResult = await this.checkAuthFn(probeCredentials);
     } catch {
-      // 校验链路异常（上游不可用/超时）不等于凭证无效：记录指纹后继续等待，避免误杀登录窗口
+      // 校验链路异常（上游不可用/超时）不等于凭证无效：仅短暂退避冷却，不永久拉黑该指纹
       if (!this.isSessionActive(session)) {
         this.expireIfPastDeadline(session);
         await this.cleanupSessionResources(session);
         return;
       }
-      this.noteRejectedCredentials(session, fingerprint, DEFAULT_REJECTION_REASON);
+      this.noteTransientCheckError(session, fingerprint);
+      if (session.browserClosed) {
+        this.expireForClosedBrowser(session);
+        await this.cleanupSessionResources(session);
+      }
       return;
     }
 
@@ -1150,6 +1200,10 @@ export class QqMusicWebLoginManager {
       // 典型场景：持久化浏览器目录里残留的旧失效 Cookie，或跳转中尚未写全的 Cookie。
       // 绝不立刻 failed / 关闭浏览器，否则用户没有机会完成登录。
       this.noteRejectedCredentials(session, fingerprint, checkResult.reason);
+      if (session.browserClosed) {
+        this.expireForClosedBrowser(session);
+        await this.cleanupSessionResources(session);
+      }
       return;
     }
 
@@ -1231,6 +1285,8 @@ export class QqMusicWebLoginManager {
       }
       session.allowedRequestIds.clear();
       session.cookieJar.clear();
+      session.rejectedCredentialFingerprints.clear();
+      session.transientRetryAfter.clear();
 
       if (session.ws) {
         try {
