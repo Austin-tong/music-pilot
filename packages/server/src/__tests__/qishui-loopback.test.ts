@@ -1256,4 +1256,65 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
       vaultStore.close();
     }
   });
+
+  it('来源平台汽水 AUTH_EXPIRED 响应文案区分来源与目标，不误导为目标平台授权已过期', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('22'.repeat(32), 'hex').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: serializeQishuiCredentials({
+        sessionId: 'expired_source_secret',
+        cookie: 'sessionid=expired_source_secret',
+        platformUserId: '778899',
+        nickname: '过期测试号',
+        device: { deviceId: '1234567890123456', installId: '123456789012345', aid: '386088' }
+      }),
+      cursor: null
+    });
+
+    const targetAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'AM', expiresAt: null }),
+      searchCatalog: () => Promise.resolve([]),
+      addToLibrary: (_acc, id) =>
+        Promise.resolve({ catalogTrackId: id, added: true, alreadyPresent: false })
+    };
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver: { resolve: () => Promise.reject(new Error('unused')) },
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: targetAdapter }
+    });
+    const qishuiSourceAdapter = new QishuiSourceAdapter({
+      fetchImpl: vi.fn(() => Promise.resolve(new Response('Unauthorized', { status: 401 }))) as unknown as typeof fetch
+    });
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      targetAdapters: { apple_music: targetAdapter },
+      qishuiSourceAdapter
+    });
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 1, pageSize: 50 }
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.body).not.toContain('expired_source_secret');
+      const message = res.json<{ error: { message: string } }>().error.message;
+      expect(message).toContain('来源平台');
+      expect(message).toContain('汽水音乐');
+      expect(message).not.toContain('目标平台');
+    } finally {
+      await app.close();
+      vaultStore.close();
+    }
+  });
 });

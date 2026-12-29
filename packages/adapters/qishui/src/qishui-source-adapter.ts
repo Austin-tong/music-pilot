@@ -445,21 +445,52 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     // 首次无游标：仅建立滚动锚点基线（baseline-only），不涌入历史老歌
     if (!baseline) {
-      const firstPage = await this.fetchLikesPage(
-        credentials,
-        platformUserId,
-        '',
-        this.pageSize,
-        fallbackCtx
-      );
-      const anchorIds = firstPage.items
-        .slice(0, DEFAULT_ANCHOR_WINDOW_SIZE)
-        .map((item) => item.platformTrackId);
+      let currentCursor = '';
+      const visitedCursors = new Set<string>();
+      let anchorIds: string[] = [];
+      let lastServerCursor: string | null = null;
+
+      for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
+        const page = await this.fetchLikesPage(
+          credentials,
+          platformUserId,
+          currentCursor,
+          this.pageSize,
+          fallbackCtx
+        );
+        lastServerCursor = page.serverCursor;
+
+        if (page.items.length > 0) {
+          anchorIds = page.items
+            .slice(0, DEFAULT_ANCHOR_WINDOW_SIZE)
+            .map((item) => item.platformTrackId);
+          break;
+        }
+
+        if (!page.hasMore) {
+          break;
+        }
+
+        if (
+          !page.serverCursor ||
+          page.serverCursor === currentCursor ||
+          visitedCursors.has(page.serverCursor)
+        ) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线分页游标无效或循环，请稍后重试');
+        }
+
+        visitedCursors.add(page.serverCursor);
+        currentCursor = page.serverCursor;
+        if (pageIndex === this.maxDeltaPages - 1) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线空页超过上限，请稍后重试');
+        }
+      }
+
       const topTrackId = anchorIds[0] ?? null;
       return {
         ...identity,
         items: [],
-        nextCursor: serializeBaselineCursor(topTrackId, firstPage.serverCursor, this.now(), anchorIds),
+        nextCursor: serializeBaselineCursor(topTrackId, lastServerCursor, this.now(), anchorIds),
         hasMore: false
       };
     }
@@ -614,22 +645,21 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const fallbackCtx: LikedPlaylistFallbackContext = { resolvedPlaylistId: null };
 
     if (explicitCursor !== undefined && explicitCursor !== null) {
-      const batch = await this.fetchLikesPage(
+      const visitedCursors = new Set<string>(explicitCursor ? [explicitCursor] : []);
+      const result = await this.fetchNextNonEmptyHistoryPage(
         credentials,
         platformUserId,
         explicitCursor,
         boundedSize,
-        fallbackCtx
+        fallbackCtx,
+        visitedCursors,
+        true
       );
-      const stalled =
-        batch.items.length === 0 ||
-        batch.serverCursor === null ||
-        batch.serverCursor === explicitCursor;
       return {
-        items: batch.items,
-        nextCursor: stalled ? null : batch.serverCursor,
-        hasMore: stalled ? false : batch.hasMore,
-        total: batch.total
+        items: result.items,
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        total: result.total
       };
     }
 
@@ -638,29 +668,26 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const visitedCursors = new Set<string>();
 
     for (let currentPage = 1; currentPage <= safePage; currentPage += 1) {
-      const batch = await this.fetchLikesPage(
+      const batch = await this.fetchNextNonEmptyHistoryPage(
         credentials,
         platformUserId,
         currentCursor,
         boundedSize,
-        fallbackCtx
+        fallbackCtx,
+        visitedCursors,
+        false
       );
-      const stalled =
-        batch.items.length === 0 ||
-        !batch.serverCursor ||
-        batch.serverCursor === currentCursor ||
-        visitedCursors.has(batch.serverCursor);
 
       if (currentPage === safePage) {
         return {
           items: batch.items,
-          nextCursor: stalled ? null : batch.serverCursor,
-          hasMore: stalled ? false : batch.hasMore,
+          nextCursor: batch.nextCursor,
+          hasMore: batch.hasMore,
           total: batch.total
         };
       }
 
-      if (!batch.hasMore || stalled || !batch.serverCursor) {
+      if (!batch.hasMore || !batch.nextCursor) {
         return {
           items: [],
           nextCursor: null,
@@ -668,8 +695,8 @@ export class QishuiSourceAdapter implements SourceAdapter {
           total: batch.total
         };
       }
-      visitedCursors.add(batch.serverCursor);
-      currentCursor = batch.serverCursor;
+      visitedCursors.add(batch.nextCursor);
+      currentCursor = batch.nextCursor;
     }
 
     return {
@@ -678,6 +705,73 @@ export class QishuiSourceAdapter implements SourceAdapter {
       hasMore: false,
       total: null
     };
+  }
+
+  private async fetchNextNonEmptyHistoryPage(
+    credentials: QishuiCredentials,
+    platformUserId: string,
+    startCursor: string,
+    count: number,
+    fallbackCtx: LikedPlaylistFallbackContext,
+    visitedCursors: Set<string>,
+    allowInitialStall: boolean
+  ): Promise<{
+    items: SourceTrackCandidate[];
+    nextCursor: string | null;
+    hasMore: boolean;
+    total: number | null;
+  }> {
+    let currentCursor = startCursor;
+
+    for (let step = 0; step < this.maxDeltaPages; step += 1) {
+      const batch = await this.fetchLikesPage(
+        credentials,
+        platformUserId,
+        currentCursor,
+        count,
+        fallbackCtx
+      );
+
+      const cursorStalled =
+        !batch.serverCursor ||
+        batch.serverCursor === currentCursor ||
+        visitedCursors.has(batch.serverCursor);
+
+      if (batch.items.length > 0) {
+        return {
+          items: batch.items,
+          nextCursor: cursorStalled ? null : batch.serverCursor,
+          hasMore: cursorStalled ? false : batch.hasMore,
+          total: batch.total
+        };
+      }
+
+      if (!batch.hasMore) {
+        return {
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+          total: batch.total
+        };
+      }
+
+      if (cursorStalled || !batch.serverCursor) {
+        if (allowInitialStall && step === 0) {
+          return {
+            items: [],
+            nextCursor: null,
+            hasMore: false,
+            total: batch.total
+          };
+        }
+        throw new DomainError('UPSTREAM_ERROR', '汽水历史分页游标无效或循环，请稍后重试');
+      }
+
+      visitedCursors.add(batch.serverCursor);
+      currentCursor = batch.serverCursor;
+    }
+
+    throw new DomainError('UPSTREAM_ERROR', '汽水历史分页空页超过上限，请稍后重试');
   }
 
   private requireCredentials(account: DecryptedPlatformAccount): QishuiCredentials {
@@ -844,11 +938,18 @@ export class QishuiSourceAdapter implements SourceAdapter {
     );
     this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
 
-    if (!Array.isArray(payload.media_resources)) {
+    const hasMore = payload.has_more === true;
+    const isDeclaredEmptyPlaylist =
+      payload.media_resources === undefined &&
+      !hasMore &&
+      payload.playlist?.count_tracks === 0;
+    if (!Array.isArray(payload.media_resources) && !isDeclaredEmptyPlaylist) {
       throw new DomainError('UPSTREAM_ERROR', '汽水喜爱列表响应缺少有效条目列表');
     }
 
-    const rawItems = payload.media_resources as QishuiMediaResourceItem[];
+    const rawItems = Array.isArray(payload.media_resources)
+      ? (payload.media_resources as QishuiMediaResourceItem[])
+      : [];
     const items: SourceTrackCandidate[] = [];
     for (const entry of rawItems) {
       if (!entry || typeof entry !== 'object') {
@@ -872,7 +973,6 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const rawNext = asText(payload.next_cursor ?? payload.cursor);
     const nextCursor = rawNext.length > 0 ? rawNext : null;
-    const hasMore = payload.has_more === true;
     const total = parseNonNegativeSafeInt(
       payload.playlist?.count_tracks ??
         payload.playlist?.resource_cnt?.track_cnt ??
