@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+"""music-pilot v2 确定性浏览器 E2E 驱动（Playwright Chromium）。
+
+由 `run-e2e.mjs` 编排调用，每个 phase 对应一个独立浏览器进程：
+
+- `main`    场景 1（双端三页布局与触控健康）、场景 2（筛选 / 详情抽屉换绑 / 最近红心横条复位）、
+            场景 3（AI 开关持久化 + 同步触发与幂等）
+- `auth`    场景 4（管理员口令鉴权闭环，独立 --with-auth 实例）
+- `persist` 场景 5 前半（真实 OS 进程重启后曲目与设置完整保留）
+- `scan`    场景 5 后半（服务端日志与 SQLite 明文列的敏感串扫描）
+
+所有断言只走真实用户路径（浏览器点选 / 公开 HTTP 路由）与只读 SQLite 核对，
+绝不调用内部 setter 或绕过 Seam。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+DESKTOP = {"width": 1280, "height": 800}
+MOBILE = {"width": 390, "height": 844}
+DEFAULT_TIMEOUT_MS = 15_000
+
+# 预置演示曲目（与 verify-server.mjs 的 seedDemoData 保持一致；实际 id 以启动元数据为准）
+FALLBACK_SEED_IDS = {
+    "晴天": "11111111-1111-4111-8111-111111111101",
+    "稻香": "11111111-1111-4111-8111-111111111102",
+    "夜曲": "11111111-1111-4111-8111-111111111103",
+    "七里香": "11111111-1111-4111-8111-111111111104",
+}
+
+
+def require(condition: object, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def open_db(db_path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(db_path, timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def query(con: sqlite3.Connection, sql: str, *params: object) -> list[dict]:
+    return [dict(row) for row in con.execute(sql, params).fetchall()]
+
+
+class Recorder:
+    """收集 pageerror / console error / 非预期 HTTP 失败响应。"""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.page_errors: list[str] = []
+        self.console_errors: list[str] = []
+        self.bad_responses: list[dict] = []
+
+    def attach(self, page) -> None:
+        page.on("pageerror", lambda err: self.page_errors.append(str(err)))
+        page.on("console", self._on_console)
+        page.on("response", self._on_response)
+
+    def _on_console(self, msg) -> None:
+        if msg.type == "error":
+            self.console_errors.append(msg.text)
+
+    def _on_response(self, response) -> None:
+        if response.status >= 400:
+            self.bad_responses.append(
+                {
+                    "method": response.request.method,
+                    "url": response.url,
+                    "status": response.status,
+                }
+            )
+
+    def unexpected(self, allow) -> list[dict]:
+        return [item for item in self.bad_responses if not allow(item)]
+
+
+class Runner:
+    def __init__(self, phase: str, evidence_dir: str) -> None:
+        self.phase = phase
+        self.evidence_dir = Path(evidence_dir)
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        self.steps: list[dict] = []
+        self.screenshots: list[str] = []
+        self.failed = False
+
+    def shot(self, page, name: str) -> str:
+        path = self.evidence_dir / f"{name}.png"
+        page.screenshot(path=str(path), full_page=True)
+        self.screenshots.append(str(path))
+        return str(path)
+
+    def step(self, name: str, fn) -> None:
+        started = time.time()
+        try:
+            detail = fn()
+            self.steps.append(
+                {
+                    "name": name,
+                    "ok": True,
+                    "detail": detail,
+                    "ms": int((time.time() - started) * 1000),
+                }
+            )
+            print(f"  PASS  {name}", flush=True)
+        except Exception as exc:  # noqa: BLE001 - 需要把任何失败都转成结构化报告
+            self.failed = True
+            self.steps.append(
+                {
+                    "name": name,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "trace": traceback.format_exc(limit=8),
+                    "ms": int((time.time() - started) * 1000),
+                }
+            )
+            print(f"  FAIL  {name}: {type(exc).__name__}: {exc}", flush=True)
+            raise
+
+    def result(self) -> dict:
+        return {
+            "phase": self.phase,
+            "ok": not self.failed,
+            "steps": self.steps,
+            "screenshots": self.screenshots,
+        }
+
+
+def assert_no_overflow(page, label: str) -> dict:
+    metrics = page.evaluate(
+        "() => ({ scrollWidth: document.documentElement.scrollWidth,"
+        " innerWidth: window.innerWidth })"
+    )
+    require(
+        metrics["scrollWidth"] <= metrics["innerWidth"],
+        f"{label}: 横向溢出 scrollWidth={metrics['scrollWidth']} > innerWidth={metrics['innerWidth']}",
+    )
+    return metrics
+
+
+def wait_toast(page, text: str, timeout: int = DEFAULT_TIMEOUT_MS) -> str:
+    locator = page.locator(".toast-float", has_text=text).first
+    locator.wait_for(state="visible", timeout=timeout)
+    return locator.inner_text()
+
+
+def goto_vault(page, url: str) -> None:
+    page.goto(url, wait_until="networkidle")
+    page.get_by_role("heading", name="音乐库", level=1).wait_for(
+        state="visible", timeout=DEFAULT_TIMEOUT_MS
+    )
+
+
+def open_nav(page, aria_label: str, button_name: str, heading: str) -> None:
+    nav = page.locator(f'nav[aria-label="{aria_label}"]')
+    nav.get_by_role("button", name=button_name, exact=True).click()
+    page.get_by_role("heading", name=heading, level=1).wait_for(
+        state="visible", timeout=DEFAULT_TIMEOUT_MS
+    )
+    page.wait_for_timeout(250)
+
+
+def rebind_from_sheet(page, candidate_text: str, toast_title: str) -> None:
+    dialog = page.get_by_role("dialog", name="歌曲详情")
+    dialog.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    dialog.get_by_role("button", name="不对？挑一首替代").click()
+    row = dialog.locator(".cand-row").filter(has_text=candidate_text).first
+    row.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    row.get_by_role("button", name="选这首").click()
+    wait_toast(page, f"已替换为「{toast_title}」")
+
+
+def close_sheet(page) -> None:
+    dialog = page.get_by_role("dialog", name="歌曲详情")
+    for _ in range(4):
+        if dialog.count() == 0 or not dialog.is_visible():
+            return
+        try:
+            dialog.get_by_role("button", name="关闭").click(timeout=2000)
+        except Exception:  # noqa: BLE001 - 抽屉可能被重开，交给下一轮重试
+            pass
+        page.wait_for_timeout(350)
+    require(
+        dialog.count() == 0 or not dialog.is_visible(),
+        "歌曲详情抽屉未能关闭",
+    )
+
+
+def assert_target_row(con: sqlite3.Connection, canonical_id: str, catalog_id: str) -> dict:
+    rows = query(
+        con,
+        "SELECT platform, role, platform_track_id, sync_status, match_reason"
+        " FROM platform_items WHERE canonical_track_id = ? AND role = 'target'",
+        canonical_id,
+    )
+    require(len(rows) == 1, f"期望恰好 1 条目标记录，实际 {len(rows)} 条: {rows}")
+    row = rows[0]
+    require(row["platform"] == "apple_music", f"目标平台应为 apple_music: {row}")
+    require(
+        row["platform_track_id"] == catalog_id,
+        f"目标目录 id 应为 {catalog_id}，实际 {row['platform_track_id']}",
+    )
+    require(row["sync_status"] == "synced", f"目标记录状态应为 synced: {row}")
+    events = query(
+        con,
+        "SELECT resolution_stage, status, reason FROM sync_events"
+        " WHERE canonical_track_id = ? ORDER BY created_at DESC LIMIT 1",
+        canonical_id,
+    )
+    require(events and events[0]["status"] == "synced", f"最新同步事件应为 synced: {events}")
+    return {"target": row, "latestEvent": events[0] if events else None}
+
+
+# --------------------------------------------------------------------------- #
+# 场景 1 + 2 + 3
+# --------------------------------------------------------------------------- #
+
+
+def phase_main(cfg: dict, runner: Runner) -> dict:
+    url = cfg["url"]
+    con = open_db(cfg["dbPath"])
+    seed = {**FALLBACK_SEED_IDS, **(cfg.get("seedTrackIds") or {})}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True, executable_path=cfg.get("chromiumPath") or None
+        )
+        context = browser.new_context(viewport=DESKTOP)
+        page = context.new_page()
+        recorder = Recorder(url)
+        recorder.attach(page)
+
+        def s1_desktop() -> dict:
+            goto_vault(page, url)
+            page.locator(".song-row").filter(has_text="晴天").first.wait_for(
+                state="visible", timeout=DEFAULT_TIMEOUT_MS
+            )
+            metrics = {"音乐库": assert_no_overflow(page, "音乐库@1280x800")}
+            runner.shot(page, "s1-desktop-vault")
+            for label, heading, slug in (
+                ("同步动态", "同步动态", "activity"),
+                ("平台连接", "平台连接与设置", "connections"),
+            ):
+                open_nav(page, "主导航", label, heading)
+                metrics[label] = assert_no_overflow(page, f"{label}@1280x800")
+                runner.shot(page, f"s1-desktop-{slug}")
+            open_nav(page, "主导航", "音乐库", "音乐库")
+            return metrics
+
+        def s1_mobile() -> dict:
+            page.set_viewport_size(MOBILE)
+            page.wait_for_timeout(400)
+            metrics = {}
+            for label, heading, slug in (
+                ("音乐库", "音乐库", "vault"),
+                ("动态", "同步动态", "activity"),
+                ("连接", "平台连接与设置", "connections"),
+            ):
+                open_nav(page, "移动端主导航", label, heading)
+                metrics[label] = assert_no_overflow(page, f"{label}@390x844")
+                runner.shot(page, f"s1-mobile-{slug}")
+            open_nav(page, "移动端主导航", "音乐库", "音乐库")
+            return metrics
+
+        def s1_clean() -> dict:
+            require(not recorder.page_errors, f"出现 pageerror: {recorder.page_errors}")
+            require(
+                not recorder.console_errors,
+                f"出现 console error: {recorder.console_errors}",
+            )
+            bad = recorder.unexpected(lambda item: False)
+            require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
+            return {
+                "pageErrors": len(recorder.page_errors),
+                "consoleErrors": len(recorder.console_errors),
+                "badResponses": len(recorder.bad_responses),
+            }
+
+        def s2_filter_and_rebind() -> dict:
+            page.set_viewport_size(DESKTOP)
+            page.wait_for_timeout(300)
+            open_nav(page, "主导航", "音乐库", "音乐库")
+
+            search = page.get_by_label("搜索音乐库")
+            search.fill("夜曲")
+            page.wait_for_timeout(600)
+            require(
+                page.locator(".song-row").filter(has_text="夜曲").count() == 1,
+                "搜索「夜曲」应恰好命中 1 行",
+            )
+            require(
+                page.locator(".song-row").filter(has_text="晴天").count() == 0,
+                "搜索「夜曲」后不应再出现「晴天」",
+            )
+            runner.shot(page, "s2-search")
+
+            page.get_by_role("button", name="清空").click()
+            page.wait_for_timeout(600)
+            require(
+                page.locator(".song-row").count() == 4,
+                f"清空搜索后应恢复 4 首预置曲目，实际 {page.locator('.song-row').count()} 行",
+            )
+
+            page.locator("button.seg-pill", has_text="需留意").click()
+            page.wait_for_timeout(600)
+            titles = sorted(page.locator(".song-row .song-title").all_inner_texts())
+            require(
+                titles == sorted(["夜曲", "七里香"]),
+                f"「需留意」筛选应只剩 夜曲/七里香，实际 {titles}",
+            )
+            runner.shot(page, "s2-attention")
+
+            page.locator(".song-row").filter(has_text="七里香").first.click()
+            rebind_from_sheet(page, "七里香", "七里香")
+            runner.shot(page, "s2-rebind-qilixiang")
+            close_sheet(page)
+
+            db_proof = assert_target_row(con, seed["七里香"], "am-1004")
+
+            page.locator("button.seg-pill", has_text="全部").click()
+            page.wait_for_timeout(600)
+            row = page.locator(".song-row").filter(has_text="七里香").first
+            require(
+                row.locator("[aria-label='已同步']").count() == 1,
+                "换绑后「七里香」行应显示已同步（quiet-heart）",
+            )
+            runner.shot(page, "s2-after-rebind")
+            return {"titles": titles, "dbProof": db_proof}
+
+        def s2_recent_strip_reset() -> dict:
+            page.set_viewport_size(MOBILE)
+            page.wait_for_timeout(500)
+            page.locator("button.seg-pill", has_text="全部").click()
+            page.wait_for_timeout(600)
+
+            strip = page.locator(".h-strip")
+            strip.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            before = strip.evaluate(
+                "el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,"
+                " scrollLeft: el.scrollLeft })"
+            )
+            require(
+                before["scrollWidth"] > before["clientWidth"],
+                f"移动视口下最近红心横条应可横向滚动: {before}",
+            )
+            strip.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
+            page.wait_for_timeout(350)
+            scrolled = strip.evaluate("el => el.scrollLeft")
+            require(scrolled > 0, f"横条应已滚动到右侧，实际 scrollLeft={scrolled}")
+            runner.shot(page, "s2-strip-scrolled")
+
+            page.locator(".song-row").filter(has_text="夜曲").first.click()
+            rebind_from_sheet(page, "TWK970500103", "夜曲")
+
+            deadline = time.time() + 12
+            state = {"scrollLeft": -1, "first": None}
+            while time.time() < deadline:
+                state = page.evaluate(
+                    "() => { const el = document.querySelector('.h-strip');"
+                    " const first = document.querySelector('.h-card .h-card-title');"
+                    " return { scrollLeft: el ? el.scrollLeft : -1,"
+                    " first: first ? first.textContent : null }; }"
+                )
+                if state["scrollLeft"] == 0 and state["first"] == "夜曲":
+                    break
+                page.wait_for_timeout(150)
+            require(
+                state["scrollLeft"] == 0 and state["first"] == "夜曲",
+                f"换绑后最近红心横条应复位到最左且首项为「夜曲」，实际 {state}",
+            )
+
+            page.wait_for_timeout(800)
+            close_sheet(page)
+            final = page.evaluate(
+                "() => { const el = document.querySelector('.h-strip');"
+                " const first = document.querySelector('.h-card .h-card-title');"
+                " return { scrollLeft: el ? el.scrollLeft : -1,"
+                " first: first ? first.textContent : null }; }"
+            )
+            require(
+                final["scrollLeft"] == 0 and final["first"] == "夜曲",
+                f"关闭抽屉后横条仍应保持复位状态，实际 {final}",
+            )
+            runner.shot(page, "s2-strip-reset")
+            db_proof = assert_target_row(con, seed["夜曲"], "am-1003")
+            return {"before": before, "scrolled": scrolled, "after": final, "dbProof": db_proof}
+
+        def s3_ai_switch_persistence() -> dict:
+            page.set_viewport_size(DESKTOP)
+            page.wait_for_timeout(300)
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+
+            switch = page.get_by_role("switch", name="AI 智能版本识别")
+            switch.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            require(
+                switch.get_attribute("aria-checked") == "true",
+                "AI 智能版本识别默认应为开启",
+            )
+            switch.click()
+            page.wait_for_function(
+                "() => document.querySelector('[role=switch][aria-label=\"AI 智能版本识别\"]')"
+                "?.getAttribute('aria-checked') === 'false'",
+                timeout=DEFAULT_TIMEOUT_MS,
+            )
+            toast = wait_toast(page, "已关闭 AI 兜底，仅走复用记忆与精确直配")
+            rows = query(
+                con,
+                "SELECT ai_fallback_enabled FROM user_settings WHERE user_id = 'default-user'",
+            )
+            require(rows, "关闭 AI 开关后 user_settings 应已有落盘行")
+            require(
+                rows[0]["ai_fallback_enabled"] == 0,
+                f"ai_fallback_enabled 应落盘为 0，实际 {rows[0]['ai_fallback_enabled']}",
+            )
+            runner.shot(page, "s3-ai-off")
+
+            page.reload(wait_until="networkidle")
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            switch = page.get_by_role("switch", name="AI 智能版本识别")
+            require(
+                switch.get_attribute("aria-checked") == "false",
+                "刷新后 AI 智能版本识别应仍为关闭（持久化生效）",
+            )
+            rows_after = query(
+                con,
+                "SELECT ai_fallback_enabled FROM user_settings WHERE user_id = 'default-user'",
+            )
+            require(
+                rows_after and rows_after[0]["ai_fallback_enabled"] == 0,
+                f"刷新后 ai_fallback_enabled 仍应为 0: {rows_after}",
+            )
+            runner.shot(page, "s3-ai-off-after-reload")
+            return {"toast": toast, "db": rows_after}
+
+        def s3_sync_and_idempotency() -> dict:
+            page.locator("button.sync-pill").click()
+            first_toast = wait_toast(page, "已同步 1 首新红心歌曲")
+
+            new_rows = query(con, "SELECT id, title FROM canonical_tracks WHERE title = '简单爱'")
+            require(len(new_rows) == 1, f"同步后应新增 1 首「简单爱」，实际 {new_rows}")
+            new_id = new_rows[0]["id"]
+            first_proof = assert_target_row(con, new_id, "am-1005")
+            first_event = query(
+                con,
+                "SELECT resolution_stage, status, reason FROM sync_events"
+                " WHERE canonical_track_id = ? ORDER BY created_at DESC LIMIT 1",
+                new_id,
+            )[0]
+            require(
+                first_event["resolution_stage"] == "deterministic",
+                f"首次同步应走确定性直配，实际 {first_event}",
+            )
+            source_rows = query(
+                con,
+                "SELECT platform_track_id FROM platform_items"
+                " WHERE canonical_track_id = ? AND role = 'source'",
+                new_id,
+            )
+            require(
+                len(source_rows) == 1
+                and source_rows[0]["platform_track_id"] == "qs-simple-love-0001",
+                f"源记录应恰好 1 条且 id 为 qs-simple-love-0001: {source_rows}",
+            )
+            runner.shot(page, "s3-after-first-sync")
+
+            page.locator("button.sync-pill").click()
+            second_toast = wait_toast(page, "音乐库已是最新状态")
+
+            target_rows = query(
+                con,
+                "SELECT platform_track_id FROM platform_items"
+                " WHERE canonical_track_id = ? AND role = 'target'",
+                new_id,
+            )
+            require(
+                len(target_rows) == 1,
+                f"二次同步必须幂等：目标记录仍应恰好 1 条，实际 {target_rows}",
+            )
+            source_rows_again = query(
+                con,
+                "SELECT platform_track_id FROM platform_items"
+                " WHERE canonical_track_id = ? AND role = 'source'",
+                new_id,
+            )
+            require(
+                len(source_rows_again) == 1,
+                f"二次同步必须幂等：源记录仍应恰好 1 条，实际 {source_rows_again}",
+            )
+            total = query(con, "SELECT COUNT(*) AS n FROM canonical_tracks")
+            require(
+                total[0]["n"] == 5,
+                f"曲库总数应保持 5 首（4 预置 + 1 新增），实际 {total[0]['n']}",
+            )
+
+            # 幂等的真正证据：第二轮必须在流水线层直接跳过写入，而不是再写一遍目标库。
+            events = query(
+                con,
+                "SELECT resolution_stage, status, reason FROM sync_events"
+                " WHERE canonical_track_id = ? ORDER BY created_at ASC",
+                new_id,
+            )
+            require(
+                len(events) == 2,
+                f"两轮同步应恰好留下 2 条事件，实际 {len(events)} 条: {events}",
+            )
+            second_event = events[1]
+            require(
+                second_event["resolution_stage"] == "cache"
+                and second_event["status"] == "synced"
+                and "跳过写入" in second_event["reason"],
+                f"第二轮应命中缓存并跳过写入，实际 {second_event}",
+            )
+            runner.shot(page, "s3-after-second-sync")
+            return {
+                "firstToast": first_toast,
+                "secondToast": second_toast,
+                "newCanonicalId": new_id,
+                "firstProof": first_proof,
+                "firstEvent": first_event,
+                "secondEvent": second_event,
+                "canonicalTotal": total[0]["n"],
+            }
+
+        runner.step("场景1 桌面 1280x800 三页布局无横向溢出", s1_desktop)
+        runner.step("场景1 移动 390x844 三页布局无横向溢出", s1_mobile)
+        runner.step("场景1 零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
+        runner.step("场景2 搜索 + 需留意筛选 + 详情抽屉手动换绑（落库与状态切 synced）", s2_filter_and_rebind)
+        runner.step("场景2 最近红心横条在换绑后复位到最左", s2_recent_strip_reset)
+        runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence)
+        runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency)
+
+        context.close()
+        browser.close()
+    con.close()
+    return runner.result()
+
+
+# --------------------------------------------------------------------------- #
+# 场景 4
+# --------------------------------------------------------------------------- #
+
+
+def phase_auth(cfg: dict, runner: Runner) -> dict:
+    url = cfg["url"]
+    password = cfg["authPassword"]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True, executable_path=cfg.get("chromiumPath") or None
+        )
+        context = browser.new_context(viewport=DESKTOP)
+        page = context.new_page()
+        recorder = Recorder(url)
+        recorder.attach(page)
+        dialog = page.get_by_role("dialog", name="解锁音乐库控制台")
+
+        def s4_unauthenticated() -> dict:
+            res = context.request.get(f"{url}/v1/vault/tracks?limit=5")
+            require(res.status == 401, f"未登录访问曲库应返回 401，实际 {res.status}")
+            page.goto(url, wait_until="domcontentloaded")
+            dialog.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            require(
+                page.locator(".song-row").count() == 0,
+                "未解锁时不应渲染任何曲目行",
+            )
+            runner.shot(page, "s4-locked")
+            return {"tracksStatus": res.status}
+
+        def s4_wrong_password() -> dict:
+            page.get_by_label("管理员口令").fill("definitely-not-the-password")
+            page.get_by_role("button", name="解锁并进入").click()
+            error = page.locator(".inline-error").first
+            error.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            text = error.inner_text()
+            require(text.strip(), "错口令应展示非空错误提示")
+            require(dialog.is_visible(), "错口令后应仍保持锁定浮层")
+            require(page.locator(".song-row").count() == 0, "错口令后不应渲染曲目行")
+            runner.shot(page, "s4-wrong-password")
+            return {"error": text}
+
+        def s4_correct_password() -> dict:
+            page.get_by_label("管理员口令").fill(password)
+            page.get_by_role("button", name="解锁并进入").click()
+            dialog.wait_for(state="hidden", timeout=DEFAULT_TIMEOUT_MS)
+            page.locator(".song-row").filter(has_text="晴天").first.wait_for(
+                state="visible", timeout=DEFAULT_TIMEOUT_MS
+            )
+            res = context.request.get(f"{url}/v1/vault/tracks?limit=5")
+            require(res.status == 200, f"登录后访问曲库应返回 200，实际 {res.status}")
+            runner.shot(page, "s4-unlocked")
+            return {"tracksStatus": res.status}
+
+        def s4_logout() -> dict:
+            res = context.request.post(f"{url}/v1/auth/logout")
+            require(res.status == 200, f"登出应返回 200，实际 {res.status}")
+            page.reload(wait_until="domcontentloaded")
+            dialog.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            after = context.request.get(f"{url}/v1/vault/tracks?limit=5")
+            require(after.status == 401, f"登出后访问曲库应恢复 401，实际 {after.status}")
+            runner.shot(page, "s4-logged-out")
+            return {"logoutStatus": res.status, "tracksStatusAfter": after.status}
+
+        def s4_clean() -> dict:
+            require(not recorder.page_errors, f"出现 pageerror: {recorder.page_errors}")
+            allowed = {"/v1/vault/tracks", "/v1/auth/login", "/v1/activity", "/v1/settings",
+                       "/v1/connections", "/v1/targets"}
+            bad = recorder.unexpected(
+                lambda item: item["status"] == 401
+                and any(path in item["url"] for path in allowed)
+            )
+            require(not bad, f"出现非预期失败响应: {bad}")
+            return {"badResponses": len(recorder.bad_responses)}
+
+        runner.step("场景4 未登录 401 且控制台保持锁定", s4_unauthenticated)
+        runner.step("场景4 错误口令拒绝登录", s4_wrong_password)
+        runner.step("场景4 正确口令在浏览器浮层解锁进入控制台", s4_correct_password)
+        runner.step("场景4 登出后恢复拦截", s4_logout)
+        runner.step("场景4 零 pageerror 且无非预期失败响应", s4_clean)
+
+        context.close()
+        browser.close()
+    return runner.result()
+
+
+# --------------------------------------------------------------------------- #
+# 场景 5（前半）：重启后持久化
+# --------------------------------------------------------------------------- #
+
+
+def phase_persist(cfg: dict, runner: Runner) -> dict:
+    url = cfg["url"]
+    con = open_db(cfg["dbPath"])
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True, executable_path=cfg.get("chromiumPath") or None
+        )
+        context = browser.new_context(viewport=DESKTOP)
+        page = context.new_page()
+        recorder = Recorder(url)
+        recorder.attach(page)
+
+        def s5_tracks_survive() -> dict:
+            goto_vault(page, url)
+            titles = sorted(page.locator(".song-row .song-title").all_inner_texts())
+            expected = sorted(["晴天", "稻香", "夜曲", "七里香", "简单爱"])
+            require(titles == expected, f"重启后曲库应完整保留 {expected}，实际 {titles}")
+            for title in ("夜曲", "七里香"):
+                row = page.locator(".song-row").filter(has_text=title).first
+                require(
+                    row.locator("[aria-label='已同步']").count() == 1,
+                    f"重启后「{title}」应仍显示已同步",
+                )
+            runner.shot(page, "s5-tracks-after-restart")
+            return {"titles": titles}
+
+        def s5_settings_survive() -> dict:
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            switch = page.get_by_role("switch", name="AI 智能版本识别")
+            require(
+                switch.get_attribute("aria-checked") == "false",
+                "重启后 AI 智能版本识别应仍为关闭",
+            )
+            rows = query(
+                con,
+                "SELECT ai_fallback_enabled FROM user_settings WHERE user_id = 'default-user'",
+            )
+            require(
+                rows and rows[0]["ai_fallback_enabled"] == 0,
+                f"重启后 ai_fallback_enabled 仍应为 0: {rows}",
+            )
+            res = context.request.get(f"{url}/v1/settings")
+            require(res.status == 200, f"/v1/settings 应返回 200，实际 {res.status}")
+            body = res.json()
+            require(
+                body.get("aiFallbackEnabled") is False,
+                f"/v1/settings 应报告 aiFallbackEnabled=false: {body}",
+            )
+            runner.shot(page, "s5-settings-after-restart")
+            return {"settings": body}
+
+        def s5_clean() -> dict:
+            require(not recorder.page_errors, f"出现 pageerror: {recorder.page_errors}")
+            bad = recorder.unexpected(lambda item: False)
+            require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
+            return {"badResponses": len(recorder.bad_responses)}
+
+        runner.step("场景5 重启后曲目完整保留（含两次换绑结果）", s5_tracks_survive)
+        runner.step("场景5 重启后设置完整保留", s5_settings_survive)
+        runner.step("场景5 零 pageerror / 零非预期 4xx-5xx", s5_clean)
+
+        context.close()
+        browser.close()
+    con.close()
+    return runner.result()
+
+
+# --------------------------------------------------------------------------- #
+# 场景 5（后半）：敏感串扫描
+# --------------------------------------------------------------------------- #
+
+
+def phase_scan(cfg: dict, runner: Runner) -> dict:
+    secrets: list[str] = cfg["secrets"]
+    log_paths: list[str] = cfg.get("logPaths") or []
+    db_paths: list[str] = cfg.get("dbPaths") or []
+
+    def s5_scan_logs() -> dict:
+        findings = []
+        scanned = 0
+        for log_path in log_paths:
+            path = Path(log_path)
+            if not path.exists():
+                continue
+            scanned += 1
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for secret in secrets:
+                if secret and secret in text:
+                    findings.append({"source": log_path, "secret": "***"})
+        require(
+            not findings,
+            f"服务端日志泄露了敏感串: {findings}（已扫描 {scanned} 个日志文件）",
+        )
+        require(scanned > 0, f"未找到任何可扫描的服务端日志: {log_paths}")
+        return {"logFilesScanned": scanned, "secretsChecked": len(secrets)}
+
+    def s5_scan_sqlite() -> dict:
+        findings = []
+        scanned_tables = 0
+        for db_path in db_paths:
+            con = open_db(db_path)
+            try:
+                tables = [
+                    row["name"]
+                    for row in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        " AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                ]
+                for table in tables:
+                    scanned_tables += 1
+                    columns = [
+                        row["name"]
+                        for row in con.execute(f'PRAGMA table_info("{table}")').fetchall()
+                    ]
+                    if not columns:
+                        continue
+                    select = ", ".join(f'"{col}"' for col in columns)
+                    for row in con.execute(f"SELECT {select} FROM \"{table}\"").fetchall():
+                        for value in row:
+                            if not isinstance(value, str):
+                                continue
+                            for secret in secrets:
+                                if secret and secret in value:
+                                    findings.append(
+                                        {"source": f"{db_path}:{table}", "secret": "***"}
+                                    )
+            finally:
+                con.close()
+        require(
+            not findings,
+            f"SQLite 明文列泄露了敏感串: {findings}",
+        )
+        require(scanned_tables > 0, f"未扫描到任何 SQLite 表: {db_paths}")
+        return {"databases": len(db_paths), "tablesScanned": scanned_tables}
+
+    runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs)
+    runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite)
+    return runner.result()
+
+
+PHASES = {
+    "main": phase_main,
+    "auth": phase_auth,
+    "persist": phase_persist,
+    "scan": phase_scan,
+}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="music-pilot v2 确定性 E2E 驱动")
+    parser.add_argument("--phase", required=True, choices=sorted(PHASES))
+    parser.add_argument("--config", required=True, help="JSON 配置文件路径")
+    parser.add_argument("--out", required=True, help="结果 JSON 输出路径")
+    args = parser.parse_args()
+
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    runner = Runner(args.phase, cfg["evidenceDir"])
+    print(f"[e2e-driver] phase={args.phase}", flush=True)
+
+    payload: dict
+    try:
+        payload = PHASES[args.phase](cfg, runner)
+    except Exception as exc:  # noqa: BLE001 - 失败也要写出结构化报告
+        payload = runner.result()
+        payload["ok"] = False
+        payload["fatal"] = f"{type(exc).__name__}: {exc}"
+        payload["trace"] = traceback.format_exc(limit=10)
+
+    Path(args.out).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return 0 if payload.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

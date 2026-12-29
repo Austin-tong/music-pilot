@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -13,7 +13,9 @@ function parseArgs(argv) {
     evidenceDir: '',
     withAuth: false,
     password: '',
-    seedDemo: true
+    seedDemo: true,
+    masterKeyFile: '',
+    logRequests: true
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -22,9 +24,11 @@ function parseArgs(argv) {
     else if (arg === '--data-dir') opts.dataDir = argv[++i] ?? '';
     else if (arg === '--db-path') opts.dbPath = argv[++i] ?? '';
     else if (arg === '--evidence-dir') opts.evidenceDir = argv[++i] ?? '';
+    else if (arg === '--master-key-file') opts.masterKeyFile = argv[++i] ?? '';
     else if (arg === '--with-auth') opts.withAuth = true;
     else if (arg === '--password') opts.password = argv[++i] ?? '';
     else if (arg === '--no-seed') opts.seedDemo = false;
+    else if (arg === '--no-log') opts.logRequests = false;
   }
   return opts;
 }
@@ -46,7 +50,15 @@ const { createServer } = await import(serverUrl);
 const dataDir = resolve(opts.dataDir);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const dbPath = opts.dbPath ? resolve(opts.dbPath) : join(dataDir, 'music-pilot.sqlite');
-const masterKey = randomBytes(32).toString('base64');
+// 主密钥可跨进程重启复用（--master-key-file），保证同一临时 SQLite 内的加密凭据在重启后仍可解密。
+const masterKeyFile = opts.masterKeyFile ? resolve(opts.masterKeyFile) : '';
+let masterKey = masterKeyFile && existsSync(masterKeyFile) ? readFileSync(masterKeyFile, 'utf8').trim() : '';
+if (!masterKey) {
+  masterKey = randomBytes(32).toString('base64');
+  if (masterKeyFile) {
+    writeFileSync(masterKeyFile, `${masterKey}\n`, { encoding: 'utf8', mode: 0o600 });
+  }
+}
 const cipher = AesGcmSecretCipher.fromBase64Key(masterKey);
 const vaultStore = new SqliteVaultStore({ dbPath, cipher });
 const defaultUserId = 'default-user';
@@ -109,17 +121,31 @@ const mockCatalog = [
     artworkUrl: null,
     url: 'https://music.apple.com/cn/album/1004',
     variantKind: 'original'
+  },
+  {
+    catalogTrackId: 'am-1005',
+    title: '简单爱',
+    artist: '周杰伦',
+    album: '范特西',
+    releaseYear: 2001,
+    isrc: 'TWK970100105',
+    artworkUrl: null,
+    url: 'https://music.apple.com/cn/album/1005',
+    variantKind: 'original'
   }
 ];
 
+// Seam 5 要求每条目录候选都带 platform 字段。
+const toCatalogTrack = (item) => ({ platform: 'apple_music', ...item });
+
 const mockAppleMusicAdapter = {
   id: 'apple_music',
-  async verifyAccount() {
-    return { valid: true };
+  async checkAuth() {
+    return { valid: true, accountLabel: 'Apple Music 验证账号', expiresAt: null };
   },
   async searchCatalog(_account, query) {
     const q = String(query ?? '').trim().toLowerCase();
-    if (!q) return mockCatalog.slice(0, 3);
+    if (!q) return mockCatalog.slice(0, 3).map(toCatalogTrack);
     const tokens = q.split(/\s+/).filter(Boolean);
     const scored = mockCatalog
       .map((item) => {
@@ -132,32 +158,62 @@ const mockAppleMusicAdapter = {
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
       .map((entry) => entry.item);
-    return scored.length > 0 ? scored : mockCatalog.slice(0, 2);
+    return (scored.length > 0 ? scored : mockCatalog.slice(0, 2)).map(toCatalogTrack);
   },
+  // Seam 5 不变量：幂等、只增不删。已在库时必须返回 alreadyPresent: true。
   async addToLibrary(_account, catalogTrackId) {
+    const alreadyPresent = savedLibraryIds.has(catalogTrackId);
     savedLibraryIds.add(catalogTrackId);
-    return {
-      status: 'added',
-      catalogTrackId,
-      alreadyPresent: false
-    };
-  },
-  async listLibraryTrackIds() {
-    return Array.from(savedLibraryIds);
+    return { added: !alreadyPresent, alreadyPresent, catalogTrackId };
   }
 };
 
+// 确定性回环点赞页：1 首已在库（验证幂等跳过）+ 1 首全新（验证确定性直配与写入）。
+// nextCursor 恒为 null，因此 /v1/sync/run 不会写回游标，重复运行完全可复现。
+const MOCK_LIKED_ITEMS = [
+  {
+    platform: 'qishui',
+    platformTrackId: 'qs-11111111-1111-4111-8111-111111111101',
+    title: '晴天',
+    artist: '周杰伦',
+    album: '叶惠美',
+    isrc: 'TWK970300101',
+    durationMs: 269_000,
+    url: 'https://qishui.example/track/qingtian',
+    artworkUrl: null,
+    collectedAt: null,
+    releaseYear: 2003,
+    hintVariantKind: 'original'
+  },
+  {
+    platform: 'qishui',
+    platformTrackId: 'qs-simple-love-0001',
+    title: '简单爱',
+    artist: '周杰伦',
+    album: '范特西',
+    isrc: 'TWK970100105',
+    durationMs: 268_000,
+    url: 'https://qishui.example/track/simple-love',
+    artworkUrl: null,
+    collectedAt: null,
+    releaseYear: 2001,
+    hintVariantKind: 'original'
+  }
+];
+
 const mockQishuiAdapter = {
   id: 'qishui',
-  async verifyAccount() {
-    return { valid: true };
+  async checkAuth() {
+    return { valid: true, accountLabel: '汽水验证账号', expiresAt: null };
   },
-  async fetchLikedTracks() {
-    return {
-      tracks: [],
-      cursor: null,
-      hasMore: false
-    };
+  async fetchLikesSince() {
+    return { items: MOCK_LIKED_ITEMS.map((item) => ({ ...item })), nextCursor: null, hasMore: false };
+  },
+  async fetchAllLikesPaged(_account, page) {
+    if (page > 0) {
+      return { items: [], nextCursor: null, hasMore: false };
+    }
+    return { items: MOCK_LIKED_ITEMS.map((item) => ({ ...item })), nextCursor: null, hasMore: false };
   }
 };
 
@@ -333,7 +389,7 @@ const app = createServer({
   sourceAdapters,
   targetAdapters,
   aiConfigured: false,
-  logger: false,
+  logger: opts.logRequests,
   defaultUserId,
   auth: {
     adminPassword,

@@ -7,6 +7,51 @@ description: "Verify music-pilot v2 end to end: launch an isolated compiled serv
 
 本项目专属验证 skill 面向冷启动 Agent，用于在不接触任何真实音乐账号或外网平台的前提下，以隔离、可并行、可取证的方式驱动 `music-pilot` v2 的真实编译产物（Fastify 服务端 + `SqliteVaultStore` + `packages/web/dist` L1 暖光液态玻璃控制台）。
 
+## E2E 回归套件（一条命令，首选）
+
+日常回归**不要手写一次性脚手架**。仓库内已沉淀一条命令可重复执行的确定性浏览器 E2E 套件：
+
+```bash
+npm run build          # 首次或产物过期时；套件需要 dist/ 与 packages/web/dist/
+npm run test:e2e
+```
+
+可选参数（透传给 `.agents/skills/verify-music-pilot/scripts/run-e2e.mjs`）：
+
+```bash
+# 保留截图与报告供人工审阅
+npm run test:e2e -- --evidence-dir /tmp/verify-music-pilot-e2e-proof
+
+# 保留自动创建的临时证据目录
+npm run test:e2e -- --keep-evidence
+
+# 指定浏览器驱动（默认自动探测）
+npm run test:e2e -- --python /Users/tonry/.local/share/uv/tools/playwright/bin/python
+npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+- **退出码**：`0` 全部通过；`1` 存在失败步骤；`2` 环境不可用（缺构建产物或找不到可用 Chromium 驱动——**绝不静默假通过**）。
+- **自包含与隔离**：自动创建独立临时数据目录（含临时 SQLite、`server.log`、`master.key`）与空闲端口（`--port 0`）；临时目录经 `path-safety.mjs` 校验，**绝不触碰 `~/.music-pilot`**。
+- **零残留**：无论成功或失败，`finally` 一律按 `verify-instance.json` 记录的 PID 停止全部实例并删除临时数据目录；汇总行会报告 `残留进程 N / 残留临时目录 N`。
+- **浏览器驱动探测**：优先 `MUSICPILOT_E2E_PYTHON` / `--python`，其次仓库内与本机常见 Playwright Chromium 路径；全部不可用时以退出码 `2` 输出可操作的安装/指定提示。
+- **产物位置**：
+  - 默认：证据写入临时目录，跑完即删；
+  - `--evidence-dir <dir>` / `--keep-evidence`：保留 `report.json`、`report.md`、`phase-*.{config,result}.json` 与 22 张场景截图（命名见下）。
+
+### 场景覆盖范围
+
+| 场景 | 覆盖内容 | 关键断言 |
+| --- | --- | --- |
+| 1. 三页双端布局与触控健康 | 1280×800 与 390×844 走查音乐库 / 同步动态 / 平台连接 | 每页 `scrollWidth <= innerWidth`；全程零 `pageerror`、零 console error、零非预期 4xx/5xx |
+| 2. 音乐库筛选、换绑与横条复位 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑写入 SQLite 且状态切为 `synced`；最近红心横条在 `updatedAt` 重排后复位到最左 |
+| 3. AI 开关持久化 + 同步幂等 | 平台连接页点击 AI 开关、触发同步两次 | 开关落盘且刷新后保持；首轮新增写入、次轮命中缓存并「跳过写入」且零重复行 |
+| 4. 管理员口令鉴权闭环 | 独立 `--with-auth` 实例 | 未登录 401 且控制台锁定；错口令拒登；正确口令在浏览器浮层解锁；登出后恢复拦截 |
+| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite | 曲目（含换绑结果）与设置完整保留；服务端日志与 SQLite 明文列零模拟凭据/口令泄露 |
+
+截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`。
+
+后续的 Launch / Doctor / Drive / Evidence / Cleanup 章节用于**单步排查与自定义取证**，日常回归请直接用 `npm run test:e2e`。
+
 ## Launch
 
 先确保仓库已编译出 `dist/` 与 `packages/web/dist/`：
@@ -29,6 +74,7 @@ node .agents/skills/verify-music-pilot/scripts/launch.mjs \
 
 - 如需验证管理员口令鉴权浮层，追加 `--with-auth --password <pass>`（不传 `--password` 时默认使用 `verify-pass-123`）。
 - 如需空库冷启动测试，追加 `--no-seed`。
+- 如需**复用已有临时数据目录**验证进程重启持久化，追加 `--reuse-data-dir`（仍要求目录带有托管标记且通过 `path-safety.mjs`），并用 `--master-key-file <path>` 让新旧实例共享同一把 AES-256-GCM 主密钥（否则重启后凭据无法解密）。
 - **并行隔离**：每次运行使用不同的 `--data-dir`（及 `--port 0` 自动选空闲端口），多实例互不共享 SQLite 文件或 PID 记录。
 - **真正就绪判断**：`launch.mjs` 不会只检查 `/health`，而是依次确认：
   1. `GET /health` 返回 HTTP `200` 且 `{ status: "ok", database: "connected" }`；
@@ -103,7 +149,7 @@ orca browser tab close --page "$PAGE_ID"
   - 顶栏导航：`aria-label="主导航"` 下的按钮 `音乐库` / `同步动态` / `平台连接` / `立即同步`。
   - 音乐库检索：`aria-label="搜索音乐库"` 输入框、`清空` 按钮、`全部` / `需留意 (N)` 筛选胶囊。
   - 歌曲详情 Sheet：`role="dialog" aria-label="歌曲详情"`、`关闭`、`让 AI 重试`、`不对？挑一首替代`、`选这首`。
-  - 同步偏好开关：`role="switch" aria-label="自动静默同步"`、`role="switch" aria-label="AI 兜底识别"`。
+  - 同步偏好开关：`role="switch" aria-label="后台自动静默同步"`、`role="switch" aria-label="AI 智能版本识别"`。
   - 解锁浮层：`role="dialog"` 标题 `解锁音乐库控制台`、`aria-label="管理员口令"`、`解锁并进入`。
 
 ### 3. HTTP API 核查配方
@@ -161,7 +207,9 @@ node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir "$DATA_DIR
 
 | 脚本 | 作用 | 调用示例 |
 | --- | --- | --- |
-| `launch.mjs` | 校验路径安全、迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed]` |
+| `run-e2e.mjs` | **一条命令确定性 E2E 回归套件入口**（编排实例、驱动、清理与报告） | `node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [--evidence-dir <dir>] [--keep-evidence] [--port 0] [--python <path>] [--chromium <path>]` |
+| `e2e-driver.py` | 由 `run-e2e.mjs` 调用的 Playwright 驱动（`main` / `persist` / `auth` / `scan` 四阶段） | 由 `run-e2e.mjs` 自动调用，无需手动调用 |
+| `launch.mjs` | 校验路径安全、迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed] [--reuse-data-dir] [--master-key-file <path>]` |
 | `path-safety.mjs` | 规范化真实路径、拦截根目录/主目录/`~/.music-pilot`/重叠目录与托管标记校验 | 由 `launch.mjs` 与 `cleanup.mjs` 内部共用 |
 | `verify-server.mjs` | 由 `launch.mjs` 托管运行的编译后服务端（挂载回环 mock adapter） | 由 `launch.mjs` 自动拉起，无需手动调用 |
 | `doctor.mjs` | 只读健康检查（PID、`/health`、`/`、`/v1/auth/status`、SQLite 迁移） | `node .agents/skills/verify-music-pilot/scripts/doctor.mjs --data-dir <dir>` |

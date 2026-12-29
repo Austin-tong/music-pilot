@@ -11,15 +11,17 @@ import {
 function parseArgs(argv) {
   let stateFile = '';
   let dataDir = '';
+  let keepDataDir = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--state-file') stateFile = resolve(argv[++i]);
     else if (arg === '--data-dir') dataDir = resolve(argv[++i]);
+    else if (arg === '--keep-data-dir') keepDataDir = true;
   }
   if (!stateFile && dataDir) {
     stateFile = join(dataDir, 'verify-instance.json');
   }
-  return { stateFile, dataDir };
+  return { stateFile, dataDir, keepDataDir };
 }
 
 function isPidAlive(pid) {
@@ -90,7 +92,7 @@ const refusalReason =
   overlapReason ||
   (!hasMarker ? `missing managed marker file (${MANAGED_MARKER_FILE}) in dataDir: ${realDataDir}` : null);
 
-if (refusalReason) {
+if (refusalReason && !args.keepDataDir) {
   console.error(
     JSON.stringify(
       {
@@ -110,6 +112,26 @@ if (refusalReason) {
 }
 
 // 仅清理已校验为专属管理的临时 dataDir，严禁删除 evidenceDir
+if (args.keepDataDir) {
+  // 重启场景：只停进程，保留临时 dataDir 供下一代实例复用。
+  console.log(
+    JSON.stringify(
+      {
+        ok: stopResult.stopped,
+        pid: meta.pid,
+        stopResult,
+        dataDirRemoved: false,
+        dataDirKept: true,
+        dataDir: realDataDir,
+        evidencePreserved: null
+      },
+      null,
+      2
+    )
+  );
+  process.exit(stopResult.stopped ? 0 : 1);
+}
+
 rmSync(realDataDir, { recursive: true, force: true });
 const dataDirRemoved = !existsSync(realDataDir);
 
