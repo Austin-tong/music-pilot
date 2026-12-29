@@ -126,6 +126,7 @@ export function ConnectionsView({
     const scopeLabel = mode === 'since_date' ? `${sinceDate} 起` : '全部历史';
     let page = 1;
     let cursor: string | null = null;
+    let importSessionId: string | null = null;
     let totalImported = 0;
     let totalFailed = 0;
     let totalUnavailable = 0;
@@ -140,8 +141,12 @@ export function ConnectionsView({
           since: mode === 'since_date' ? sinceDate : undefined,
           page,
           pageSize: 50,
-          cursor
+          cursor,
+          importSessionId
         });
+        if (res.importSessionId) {
+          importSessionId = res.importSessionId;
+        }
         totalImported += res.importedCount;
         totalFailed += res.batch?.failed ?? 0;
         totalUnavailable += res.batch?.unavailable ?? 0;

@@ -2164,4 +2164,127 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('P3 手机端扫码 pending_recovery 态：隐藏保存二维码步骤并提供刷新按钮清空旧恢复区', async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('max-width'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    })) as unknown as typeof window.matchMedia;
+
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-qr-mob',
+              qrUrl: 'https://example.test/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/qs-qr-mob') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                message: '原汽水凭据已失效',
+                recoveryToken: 'mob-token-1'
+              }
+            }),
+            { status: 409 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+        await Promise.resolve();
+      });
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('相册存码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('需要确认本次登录的汽水账号');
+      expect(dialog.textContent).not.toContain('保存二维码到相册');
+      expect(dialog.textContent).not.toContain('点上方按钮把二维码存进相册');
+
+      const refreshBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('刷新二维码')
+      ) as HTMLButtonElement;
+      expect(refreshBtn).toBeDefined();
+      await act(async () => {
+        refreshBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dialog.textContent).not.toContain('需要确认本次登录的汽水账号');
+    } finally {
+      window.matchMedia = originalMatchMedia;
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

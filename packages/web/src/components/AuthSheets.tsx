@@ -976,7 +976,17 @@ export function QishuiAuthSheet({
 
             {isMobile ? (
               <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {qrState === 'expired' || qrState === 'failed' ? (
+                {qrState === 'pending_recovery' ? (
+                  <button
+                    type="button"
+                    className="btn-sec"
+                    style={{ width: '100%' }}
+                    disabled={busy}
+                    onClick={() => void startQr(true)}
+                  >
+                    刷新二维码
+                  </button>
+                ) : qrState === 'expired' || qrState === 'failed' ? (
                   <button
                     type="button"
                     className="btn-pri"
@@ -998,20 +1008,22 @@ export function QishuiAuthSheet({
                     <span>保存二维码到相册</span>
                   </button>
                 )}
-                <div className="mob-steps">
-                  <div className="mob-step">
-                    <span className="mob-step-num">1</span>
-                    <span>点上方按钮把二维码存进相册</span>
+                {qrState !== 'pending_recovery' ? (
+                  <div className="mob-steps">
+                    <div className="mob-step">
+                      <span className="mob-step-num">1</span>
+                      <span>点上方按钮把二维码存进相册</span>
+                    </div>
+                    <div className="mob-step">
+                      <span className="mob-step-num">2</span>
+                      <span>打开汽水音乐 App → 扫一扫</span>
+                    </div>
+                    <div className="mob-step">
+                      <span className="mob-step-num">3</span>
+                      <span>点右下角「相册」选刚存的图完成确认</span>
+                    </div>
                   </div>
-                  <div className="mob-step">
-                    <span className="mob-step-num">2</span>
-                    <span>打开汽水音乐 App → 扫一扫</span>
-                  </div>
-                  <div className="mob-step">
-                    <span className="mob-step-num">3</span>
-                    <span>点右下角「相册」选刚存的图完成确认</span>
-                  </div>
-                </div>
+                ) : null}
               </div>
             ) : (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>

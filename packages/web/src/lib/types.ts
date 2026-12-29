@@ -179,6 +179,7 @@ export interface ImportHistoryResponse {
   status?: string;
   aborted?: boolean;
   message?: string;
+  importSessionId?: string | null;
   page: number;
   pageSize: number;
   importedCount: number;

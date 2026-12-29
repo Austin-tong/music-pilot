@@ -1006,4 +1006,92 @@ describe('汽水旧版无 ID 且已失效绑定 409 恢复与断开连接', () =
       await f.close();
     }
   });
+
+  it('P1-1 跨页收口：第 1 页返回 importSessionId 后断开并换绑 B，第 2 页携带旧 importSessionId 直接中止且零源拉取/零写入', async () => {
+    const f = createFixture();
+    try {
+      f.vaultStore.saveAccount({
+        userId: f.userId,
+        platform: 'qishui',
+        status: 'connected',
+        cursor: serializeBaselineCursor('ANCHOR_A'),
+        plaintextCredentials: serializeQishuiCredentials({
+          platformUserId: 'qs-uid-a',
+          sessionId: 'sess_a',
+          cookie: 'sessionid=sess_a',
+          device: { deviceId: '100', installId: '200', aid: '386088' }
+        })
+      });
+      f.fetchLikesHook.mockImplementationOnce(() =>
+        Promise.resolve(likesResponse(['A_1'], 'cursor_after_a1'))
+      );
+
+      const page1Res = await f.app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: { page: 1, pageSize: 1, range: 'all', targetPlatform: 'apple_music' }
+      });
+      expect(page1Res.statusCode).toBe(200);
+      const page1 = page1Res.json<{
+        importedCount: number;
+        hasMore: boolean;
+        nextCursor: string | null;
+        importSessionId: string | null;
+      }>();
+      expect(page1.importedCount).toBe(1);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBe('cursor_after_a1');
+      expect(typeof page1.importSessionId).toBe('string');
+
+      // 两次请求之间断开 A 并换绑 B
+      const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+      expect(delRes.statusCode).toBe(200);
+      f.vaultStore.saveAccount({
+        userId: f.userId,
+        platform: 'qishui',
+        status: 'connected',
+        cursor: serializeBaselineCursor('ANCHOR_B'),
+        plaintextCredentials: serializeQishuiCredentials({
+          platformUserId: 'qs-uid-b',
+          sessionId: 'sess_b',
+          cookie: 'sessionid=sess_b',
+          device: { deviceId: '100', installId: '200', aid: '386088' }
+        })
+      });
+
+      const callsBefore = f.fetchLikesHook.mock.calls.length;
+      const writesBefore = f.writes.length;
+      const tracksBefore = f.vaultStore.queryTracks({ userId: f.userId }).total;
+
+      const page2Res = await f.app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui/import-history',
+        payload: {
+          page: 2,
+          pageSize: 1,
+          range: 'all',
+          cursor: page1.nextCursor,
+          importSessionId: page1.importSessionId,
+          targetPlatform: 'apple_music'
+        }
+      });
+      expect(page2Res.statusCode).toBe(200);
+      const page2 = page2Res.json<{
+        aborted?: boolean;
+        importedCount: number;
+        hasMore: boolean;
+        nextCursor: string | null;
+      }>();
+      expect(page2.aborted).toBe(true);
+      expect(page2.importedCount).toBe(0);
+      expect(page2.hasMore).toBe(false);
+      expect(page2.nextCursor).toBeNull();
+      // 零源拉取、零新增入库、零目标写入
+      expect(f.fetchLikesHook.mock.calls.length).toBe(callsBefore);
+      expect(f.writes.length).toBe(writesBefore);
+      expect(f.vaultStore.queryTracks({ userId: f.userId }).total).toBe(tracksBefore);
+    } finally {
+      await f.close();
+    }
+  });
 });

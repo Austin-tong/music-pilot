@@ -262,6 +262,7 @@ export class MusicPilotApi {
     page?: number;
     pageSize?: number;
     cursor?: string | null;
+    importSessionId?: string | null;
   }): Promise<ImportHistoryResponse> {
     return this.request<ImportHistoryResponse>('/v1/connections/qishui/import-history', {
       method: 'POST',
@@ -270,7 +271,8 @@ export class MusicPilotApi {
         since: payload.since || undefined,
         page: payload.page ?? 1,
         pageSize: payload.pageSize ?? 50,
-        cursor: payload.cursor ?? undefined
+        cursor: payload.cursor ?? undefined,
+        importSessionId: payload.importSessionId ?? undefined
       })
     });
   }

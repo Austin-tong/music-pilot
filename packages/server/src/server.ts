@@ -152,6 +152,9 @@ const QISHUI_RECOVERY_TOKEN_TTL_MS = 5 * 60_000;
 const QISHUI_RECOVERY_MAX_TOKENS_PER_USER = 5;
 const QISHUI_RECOVERY_MAX_TOKENS_TOTAL = 200;
 const QISHUI_RECOVERY_SWEEP_INTERVAL_MS = 60_000;
+const QISHUI_IMPORT_SESSION_TTL_MS = 30 * 60_000;
+const QISHUI_IMPORT_MAX_SESSIONS_PER_USER = 10;
+const QISHUI_IMPORT_MAX_SESSIONS_TOTAL = 200;
 const QISHUI_RECOVERY_TOKEN_INVALID_MESSAGE = '本次登录确认已失效，请重新扫码或重新点击保存';
 
 type QishuiRecoveryStrategy = 'reset_baseline' | 'keep_progress';
@@ -163,6 +166,13 @@ interface QishuiRecoveryEntry {
   epoch: number;
   expiresAt: number;
   used: boolean;
+}
+
+interface QishuiImportSessionEntry {
+  userId: string;
+  accountId: string;
+  epoch: number;
+  expiresAt: number;
 }
 
 class QishuiUnverifiedOwnerConflictError extends ConflictError {
@@ -372,6 +382,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   >();
   const qrPollInFlight = new Map<string, Promise<{ statusCode: number; body: unknown }>>();
   const qishuiRecoveryTokens = new Map<string, QishuiRecoveryEntry>();
+  const qishuiImportSessions = new Map<string, QishuiImportSessionEntry>();
   const qishuiUserEpochs = new Map<string, number>();
   const getQishuiEpoch = (userId: string): number => qishuiUserEpochs.get(userId) ?? 0;
   const bumpQishuiEpoch = (userId: string): number => {
@@ -380,7 +391,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return next;
   };
   const qishuiRecoverySweepTimer = setInterval(() => {
-    sweepExpiredQishuiRecoveryTokens();
+    const now = Date.now();
+    sweepExpiredQishuiRecoveryTokens(now);
+    sweepExpiredQishuiImportSessions(now);
   }, QISHUI_RECOVERY_SWEEP_INTERVAL_MS);
   qishuiRecoverySweepTimer.unref?.();
   const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
@@ -994,6 +1007,67 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
   }
 
+  function sweepExpiredQishuiImportSessions(now = Date.now()) {
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.expiresAt <= now) {
+        qishuiImportSessions.delete(id);
+      }
+    }
+  }
+
+  function clearQishuiUserMemorySessions(userId: string) {
+    for (const [sessionId, entry] of qrSessions.entries()) {
+      if (entry.userId === userId) {
+        qrSessions.delete(sessionId);
+      }
+    }
+    for (const [token, entry] of qishuiRecoveryTokens.entries()) {
+      if (entry.userId === userId) {
+        qishuiRecoveryTokens.delete(token);
+      }
+    }
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.userId === userId) {
+        qishuiImportSessions.delete(id);
+      }
+    }
+  }
+
+  function issueQishuiImportSession(userId: string, accountId: string, epoch: number): string {
+    const now = Date.now();
+    sweepExpiredQishuiImportSessions(now);
+
+    const userIds: string[] = [];
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.userId === userId) {
+        userIds.push(id);
+      }
+    }
+    while (userIds.length >= QISHUI_IMPORT_MAX_SESSIONS_PER_USER) {
+      const oldest = userIds.shift();
+      if (oldest) {
+        qishuiImportSessions.delete(oldest);
+      }
+    }
+    while (qishuiImportSessions.size >= QISHUI_IMPORT_MAX_SESSIONS_TOTAL) {
+      const oldestKey = qishuiImportSessions.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        qishuiImportSessions.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+
+    const importSessionId = randomBytes(18).toString('base64url');
+    qishuiImportSessions.set(importSessionId, {
+      userId,
+      accountId,
+      epoch,
+      expiresAt: now + QISHUI_IMPORT_SESSION_TTL_MS
+    });
+    return importSessionId;
+  }
+
   function issueQishuiRecoveryToken(
     userId: string,
     credentials: QishuiCredentials,
@@ -1540,16 +1614,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         return sendError(reply, 501, 'NOT_SUPPORTED', '当前存储后端不支持断开平台连接');
       }
       bumpQishuiEpoch(userId);
-      for (const [sessionId, entry] of qrSessions.entries()) {
-        if (entry.userId === userId) {
-          qrSessions.delete(sessionId);
-        }
-      }
-      for (const [token, entry] of qishuiRecoveryTokens.entries()) {
-        if (entry.userId === userId) {
-          qishuiRecoveryTokens.delete(token);
-        }
-      }
+      clearQishuiUserMemorySessions(userId);
       return reply.send({
         ok: true,
         disconnected: false,
@@ -1559,16 +1624,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const disconnected = deps.vaultStore.deleteAccount(userId, 'qishui');
     bumpQishuiEpoch(userId);
-    for (const [sessionId, entry] of qrSessions.entries()) {
-      if (entry.userId === userId) {
-        qrSessions.delete(sessionId);
-      }
-    }
-    for (const [token, entry] of qishuiRecoveryTokens.entries()) {
-      if (entry.userId === userId) {
-        qishuiRecoveryTokens.delete(token);
-      }
-    }
+    clearQishuiUserMemorySessions(userId);
     return reply.send({
       ok: true,
       disconnected,
@@ -1582,6 +1638,42 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const body = parseOrThrow(qishuiImportHistorySchema.safeParse(request.body ?? {}));
 
     const sourceSnapshot = deps.vaultStore.getAccount(userId, 'qishui');
+    const startEpoch = getQishuiEpoch(userId);
+
+    const buildAbortedImportResponse = (filterMode: 'timestamp' | 'recent_fallback' | 'all' = 'all') => ({
+      status: 'aborted' as const,
+      aborted: true,
+      page: body.page,
+      pageSize: body.pageSize,
+      importedCount: 0,
+      filterMode,
+      nextCursor: null,
+      hasMore: false,
+      total: null,
+      batch: null,
+      importSessionId: null,
+      message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
+    });
+
+    // 若携带了跨页 importSessionId，先在拉取源数据前核对绑定实例与代次，防止换绑后串号导入
+    if (body.importSessionId) {
+      sweepExpiredQishuiImportSessions();
+      const sessionEntry = qishuiImportSessions.get(body.importSessionId);
+      if (
+        !sessionEntry ||
+        !sourceSnapshot ||
+        sourceSnapshot.status !== 'connected' ||
+        sessionEntry.userId !== userId ||
+        sessionEntry.accountId !== sourceSnapshot.id ||
+        sessionEntry.epoch !== startEpoch
+      ) {
+        if (sessionEntry) {
+          qishuiImportSessions.delete(body.importSessionId);
+        }
+        return reply.send(buildAbortedImportResponse());
+      }
+    }
+
     if (!sourceSnapshot) {
       throw new NotFoundError('汽水音乐账号尚未连接');
     }
@@ -1591,6 +1683,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     if (sourceSnapshot.status !== 'connected') {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', '汽水音乐账号当前未处于已连接状态');
     }
+
+    const activeImportSessionId =
+      body.importSessionId ?? issueQishuiImportSession(userId, sourceSnapshot.id, startEpoch);
 
     const registeredTargets = deps.syncPipeline.listTargetPlatforms();
     const targetPlatform = body.targetPlatform ?? registeredTargets[0];
@@ -1621,20 +1716,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     // 取页期间若账号已断开或换绑，立即中止且零新增入库
     const afterFetch = deps.vaultStore.getAccount(userId, 'qishui');
-    if (!sameSourceVersion(sourceSnapshot, afterFetch)) {
-      return reply.send({
-        status: 'aborted',
-        aborted: true,
-        page: body.page,
-        pageSize: body.pageSize,
-        importedCount: 0,
-        filterMode: 'all',
-        nextCursor: null,
-        hasMore: false,
-        total: null,
-        batch: null,
-        message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
-      });
+    if (getQishuiEpoch(userId) !== startEpoch || !sameSourceVersion(sourceSnapshot, afterFetch)) {
+      qishuiImportSessions.delete(activeImportSessionId);
+      return reply.send(buildAbortedImportResponse());
     }
 
     const now = Date.now();
@@ -1681,22 +1765,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         });
       } catch (error) {
         if (error instanceof SourceChangedError) {
-          return reply.send({
-            status: 'aborted',
-            aborted: true,
-            page: body.page,
-            pageSize: body.pageSize,
-            importedCount: 0,
-            filterMode,
-            nextCursor: null,
-            hasMore: false,
-            total: null,
-            batch: null,
-            message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
-          });
+          qishuiImportSessions.delete(activeImportSessionId);
+          return reply.send(buildAbortedImportResponse(filterMode));
         }
         throw error;
       }
+    }
+
+    if (!batch.hasMore) {
+      qishuiImportSessions.delete(activeImportSessionId);
     }
 
     return reply.send({
@@ -1707,6 +1784,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,
+      importSessionId: batch.hasMore ? activeImportSessionId : null,
       batch: syncResult
     });
   });
