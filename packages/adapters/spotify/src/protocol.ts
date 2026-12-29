@@ -18,11 +18,32 @@ import {
 } from './oauth.js';
 
 export const DEFAULT_SPOTIFY_SEARCH_LIMIT = 10;
+export const DEFAULT_SPOTIFY_PATHFINDER_URL =
+  'https://api-partner.spotify.com/pathfinder/v2/query';
+export const DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH =
+  '08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0';
+export const DEFAULT_SPOTIFY_ACCOUNT_ATTRIBUTES_HASH =
+  '01805c22bd969e0b50158df8de742772f9f6b8c8dc8fd3ba874431f153acec0c';
+const DEFAULT_SPOTIFY_API_ORIGIN = 'https://api.spotify.com';
+const MARKET_CODE_RE = /^[A-Za-z]{2}$/;
 
 export interface SpotifyProtocolOptions {
   fetchImpl?: SpotifyFetch;
   timeoutMs?: number;
   searchLimit?: number;
+  /** 可选 Pathfinder 端点覆盖（便于离线回环单测）。 */
+  pathfinderUrl?: string;
+}
+
+export interface SpotifyPathfinderProfile {
+  platformUserId: string;
+  accountLabel: string;
+  market: string | null;
+}
+
+export interface SpotifyPathfinderQueryMeta {
+  sha256Hash: string;
+  version?: number;
 }
 
 /**
@@ -104,16 +125,219 @@ function mapHttpError(status: number, retryAfterHeader: string | null): DomainEr
 
 function resolveProtocolOptions(
   options?: SpotifyProtocolOptions
-): Required<SpotifyProtocolOptions> {
+): {
+  fetchImpl: SpotifyFetch;
+  timeoutMs: number;
+  searchLimit: number;
+  pathfinderUrl?: string;
+} {
   const rawLimit = options?.searchLimit ?? DEFAULT_SPOTIFY_SEARCH_LIMIT;
   const searchLimit = Math.min(50, Math.max(1, Math.trunc(rawLimit)));
   const rawTimeout = options?.timeoutMs ?? DEFAULT_SPOTIFY_TIMEOUT_MS;
   const timeoutMs = Math.max(1, Math.trunc(rawTimeout));
-  return {
+  const resolved: {
+    fetchImpl: SpotifyFetch;
+    timeoutMs: number;
+    searchLimit: number;
+    pathfinderUrl?: string;
+  } = {
     fetchImpl: options?.fetchImpl ?? globalThis.fetch,
     timeoutMs,
     searchLimit
   };
+  if (options?.pathfinderUrl) {
+    resolved.pathfinderUrl = options.pathfinderUrl;
+  }
+  return resolved;
+}
+
+/**
+ * 解析 Spotify Pathfinder `profileAttributes` 响应体。
+ *
+ * 真实响应形状（2026 Web Player）：
+ * `{ data: { me: { profile: { accountId, name, uri, username } } } }`
+ */
+export function parsePathfinderProfileResponse(
+  raw: unknown
+): SpotifyPathfinderProfile | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const data = isRecord(raw['data']) ? raw['data'] : raw;
+  const me = isRecord(data['me']) ? data['me'] : null;
+  const profile = me && isRecord(me['profile']) ? me['profile'] : null;
+  if (!profile) {
+    return null;
+  }
+
+  const accountId = asNonEmptyString(profile['accountId']);
+  const username = asNonEmptyString(profile['username']);
+  const uri = asNonEmptyString(profile['uri']);
+  const uriId = uri?.startsWith('spotify:user:')
+    ? asNonEmptyString(uri.slice('spotify:user:'.length))
+    : null;
+  const platformUserId = accountId ?? username ?? uriId;
+  if (!platformUserId) {
+    return null;
+  }
+  const accountLabel =
+    asNonEmptyString(profile['name']) ?? username ?? platformUserId;
+  return {
+    platformUserId,
+    accountLabel,
+    market: null
+  };
+}
+
+/**
+ * 解析 Spotify Pathfinder `accountAttributes` 响应体中的国家/市场代码。
+ *
+ * 真实响应形状（2026 Web Player）：
+ * `{ data: { me: { account: { country, product, ... } } } }`
+ */
+export function parsePathfinderAccountMarket(raw: unknown): string | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const data = isRecord(raw['data']) ? raw['data'] : raw;
+  const me = isRecord(data['me']) ? data['me'] : null;
+  const account = me && isRecord(me['account']) ? me['account'] : null;
+  const rawCountry = account ? asNonEmptyString(account['country']) : null;
+  return rawCountry && MARKET_CODE_RE.test(rawCountry)
+    ? rawCountry.toUpperCase()
+    : null;
+}
+
+export interface QueryPathfinderProfileInput {
+  accessToken: string;
+  clientToken: string;
+  appPlatform?: string;
+  spotifyAppVersion?: string;
+  profileQuery?: SpotifyPathfinderQueryMeta;
+  accountQuery?: SpotifyPathfinderQueryMeta;
+  pathfinderUrl?: string;
+  fetchImpl?: SpotifyFetch;
+  timeoutMs?: number;
+}
+
+/**
+ * 只读调用 Spotify Web Player Pathfinder `profileAttributes`（及可选 `accountAttributes`）。
+ *
+ * 背景：2026 年 Spotify 对 Web Player token 的 `api.spotify.com/v1/*` 持续返回 HTTP 429，
+ * 而官方 Web Player 自身使用 `api-partner.spotify.com/pathfinder/v2/query` 返回 HTTP 200。
+ */
+export async function querySpotifyPathfinderProfile(
+  input: QueryPathfinderProfileInput
+): Promise<{
+  status: 'ok';
+  profile: SpotifyPathfinderProfile;
+} | {
+  status: 'unauthorized';
+} | {
+  status: 'unavailable';
+}> {
+  const url = input.pathfinderUrl ?? DEFAULT_SPOTIFY_PATHFINDER_URL;
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = Math.max(
+    1,
+    Math.trunc(input.timeoutMs ?? DEFAULT_SPOTIFY_TIMEOUT_MS)
+  );
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${input.accessToken}`,
+    'client-token': input.clientToken,
+    'app-platform': input.appPlatform ?? 'WebPlayer',
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  };
+  if (input.spotifyAppVersion) {
+    headers['spotify-app-version'] = input.spotifyAppVersion;
+  }
+
+  const profileQuery = input.profileQuery ?? {
+    sha256Hash: DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH,
+    version: 1
+  };
+  const accountQuery = input.accountQuery ?? {
+    sha256Hash: DEFAULT_SPOTIFY_ACCOUNT_ATTRIBUTES_HASH,
+    version: 1
+  };
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    let profileRes: Response;
+    try {
+      profileRes = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          operationName: 'profileAttributes',
+          variables: {},
+          extensions: {
+            persistedQuery: {
+              version: profileQuery.version ?? 1,
+              sha256Hash: profileQuery.sha256Hash
+            }
+          }
+        }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (profileRes.status === 401 || profileRes.status === 403) {
+      return { status: 'unauthorized' };
+    }
+    if (!profileRes.ok) {
+      return { status: 'unavailable' };
+    }
+    const profileJson: unknown = await profileRes.json();
+    const profile = parsePathfinderProfileResponse(profileJson);
+    if (!profile) {
+      return { status: 'unavailable' };
+    }
+
+    // 尽力补全市场代码（失败不阻塞校验成功）
+    try {
+      const marketController = new AbortController();
+      const marketTimer = setTimeout(() => marketController.abort(), timeoutMs);
+      marketTimer.unref?.();
+      try {
+        const accountRes = await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            operationName: 'accountAttributes',
+            variables: {},
+            extensions: {
+              persistedQuery: {
+                version: accountQuery.version ?? 1,
+                sha256Hash: accountQuery.sha256Hash
+              }
+            }
+          }),
+          signal: marketController.signal
+        });
+        if (accountRes.ok) {
+          const accountJson: unknown = await accountRes.json();
+          const market = parsePathfinderAccountMarket(accountJson);
+          if (market) {
+            profile.market = market;
+          }
+        }
+      } finally {
+        clearTimeout(marketTimer);
+      }
+    } catch {
+      // 忽略市场代码查询失败
+    }
+
+    return { status: 'ok', profile };
+  } catch {
+    return { status: 'unavailable' };
+  }
 }
 
 /**
@@ -285,6 +509,38 @@ export async function checkSpotifyAuth(
           expiresAt: null,
           reason: 'Spotify 授权已过期或无权限'
         };
+      }
+
+      if (response.status === 429 && ctx.authMode === 'web_session' && ctx.clientToken) {
+        const canUsePathfinder =
+          resolved.pathfinderUrl !== undefined ||
+          ctx.apiBaseUrl.replace(/\/+$/, '') === DEFAULT_SPOTIFY_API_ORIGIN;
+        if (canUsePathfinder) {
+          const pf = await querySpotifyPathfinderProfile({
+            accessToken: ctx.accessToken,
+            clientToken: ctx.clientToken,
+            pathfinderUrl: resolved.pathfinderUrl,
+            fetchImpl: resolved.fetchImpl,
+            timeoutMs: resolved.timeoutMs
+          });
+          if (pf.status === 'ok') {
+            return {
+              valid: true,
+              accountLabel: pf.profile.accountLabel,
+              platformUserId: pf.profile.platformUserId,
+              expiresAt: ctx.expiresAt
+            };
+          }
+          if (pf.status === 'unauthorized') {
+            return {
+              valid: false,
+              accountLabel: null,
+              platformUserId: null,
+              expiresAt: null,
+              reason: 'Spotify 授权已过期或无权限'
+            };
+          }
+        }
       }
 
       if (!response.ok) {

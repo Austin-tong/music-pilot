@@ -20,6 +20,7 @@ import {
   parseSpotifyCredentials,
   searchSpotifyCatalog,
   serializeSpotifyCredentials,
+  verifySpotifyWebSession,
   type CdpWebSocketLike,
   type SpawnedBrowserHandle
 } from '../index.js';
@@ -688,5 +689,273 @@ describe('createSpotifyWebSessionRefresher 单飞互斥、失败冷却与过期�
     await expect(
       noRefresherAdapter.addToLibrary(expiring, 'track-abc')
     ).rejects.toBeInstanceOf(AuthExpiredError);
+  });
+});
+
+describe('2026 Web Player Pathfinder 兜底与 HTTP 429 回归', () => {
+  it('CDP 忽略 isAnonymous=true 的 /api/token，仅在 isAnonymous=false 后上报并凭 Pathfinder 响应在 /v1/me 429 下确认登录', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-pf-login-'));
+    tempDirs.push(dir);
+    const socket = new FakeCdpSocket();
+    const { handle, closeSpy } = makeBrowserHandle();
+    let meCalls = 0;
+
+    const fetchImpl: typeof globalThis.fetch = vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/me')) {
+        meCalls += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { status: 429, message: 'API rate limit exceeded' } }),
+            { status: 429, headers: { 'retry-after': '19', 'content-type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+
+    const manager = new SpotifyWebLoginManager({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      fetchImpl,
+      nudgeDelayMs: 0
+    });
+
+    const state = await manager.startSession('u1');
+    socket.emit('open');
+
+    // 先下发 sp_dc cookie
+    const getCookiesId = socket.findLastCommandId('Network.getCookies');
+    socket.emitCdp({
+      id: getCookiesId,
+      result: { cookies: [{ name: 'sp_dc', value: SP_DC, domain: '.spotify.com' }] }
+    });
+
+    // 1) 匿名 /api/token（isAnonymous: true）不应触发校验
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'tok-anon',
+        request: { url: 'https://open.spotify.com/api/token', headers: {} }
+      }
+    });
+    socket.emitCdp({ method: 'Network.loadingFinished', params: { requestId: 'tok-anon' } });
+    const anonBodyId = socket.findLastCommandId('Network.getResponseBody');
+    socket.emitCdp({
+      id: anonBodyId,
+      result: {
+        body: JSON.stringify({
+          clientId: 'client-id-placeholder',
+          accessToken: 'anon-bearer-token',
+          accessTokenExpirationTimestampMs: Date.now() + 3_600_000,
+          isAnonymous: true,
+          _notes: 'anonymous'
+        }),
+        base64Encoded: false
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(meCalls).toBe(0);
+    expect(manager.getSession('u1', state.sessionId)?.status).toBe('waiting');
+
+    // 2) 真实登录后，Web Player 调用 Pathfinder profileAttributes 与 accountAttributes
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'pf-profile',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: {
+            Authorization: `Bearer ${ACCESS_TOKEN_2}`,
+            'client-token': CLIENT_TOKEN,
+            'app-platform': 'WebPlayer',
+            'spotify-app-version': '1.3.17.472'
+          },
+          postData: JSON.stringify({
+            operationName: 'profileAttributes',
+            variables: {},
+            extensions: { persistedQuery: { version: 1, sha256Hash: 'hash-profile' } }
+          })
+        }
+      }
+    });
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'pf-account',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: {
+            Authorization: `Bearer ${ACCESS_TOKEN_2}`,
+            'client-token': CLIENT_TOKEN
+          },
+          postData: JSON.stringify({
+            operationName: 'accountAttributes',
+            variables: {},
+            extensions: { persistedQuery: { version: 1, sha256Hash: 'hash-account' } }
+          })
+        }
+      }
+    });
+    socket.emitCdp({ method: 'Network.loadingFinished', params: { requestId: 'pf-account' } });
+    const accBodyId = socket.findLastCommandId('Network.getResponseBody');
+    socket.emitCdp({
+      id: accBodyId,
+      result: {
+        body: JSON.stringify({
+          data: { me: { account: { country: 'in', product: 'FREE' } } }
+        }),
+        base64Encoded: false
+      }
+    });
+    socket.emitCdp({ method: 'Network.loadingFinished', params: { requestId: 'pf-profile' } });
+    const profBodyId = socket.findLastCommandId('Network.getResponseBody');
+    socket.emitCdp({
+      id: profBodyId,
+      result: {
+        body: JSON.stringify({
+          data: {
+            me: {
+              profile: {
+                accountId: 'acc1234567',
+                name: 'RealUser',
+                uri: 'spotify:user:realuser-uri',
+                username: 'realuser-uri'
+              }
+            }
+          }
+        }),
+        base64Encoded: false
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    const finalState = manager.getSession('u1', state.sessionId);
+    expect(finalState?.status).toBe('confirmed');
+    expect(finalState?.accountLabel).toBe('RealUser');
+    expect(finalState?.market).toBe('IN');
+    expect(meCalls).toBeGreaterThanOrEqual(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifySpotifyWebSession 与 checkSpotifyAuth 在 /v1/me 429 时直连 Pathfinder 兜底成功', async () => {
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/v1/me')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { status: 429, message: 'API rate limit exceeded' } }),
+              { status: 429, headers: { 'retry-after': '46', 'content-type': 'application/json' } }
+            )
+          );
+        }
+        if (url.endsWith('/pathfinder/v2/query')) {
+          const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+          const body = JSON.parse(rawBody) as { operationName?: string };
+          if (body.operationName === 'profileAttributes') {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  data: {
+                    me: {
+                      profile: {
+                        accountId: 'acc-pf-001',
+                        name: 'PfUser',
+                        uri: 'spotify:user:pf-user',
+                        username: 'pf-user'
+                      }
+                    }
+                  }
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              )
+            );
+          }
+          if (body.operationName === 'accountAttributes') {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ data: { me: { account: { country: 'US', product: 'FREE' } } } }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              )
+            );
+          }
+        }
+        return Promise.resolve(new Response('not found', { status: 404 }));
+      }
+    );
+
+    const verified = await verifySpotifyWebSession(
+      {
+        accessToken: ACCESS_TOKEN_1,
+        clientToken: CLIENT_TOKEN,
+        apiBaseUrl: 'https://api.spotify.test'
+      },
+      { fetchImpl, pathfinderUrl: 'https://api-partner.spotify.test/pathfinder/v2/query' }
+    );
+    expect(verified).toEqual({
+      valid: true,
+      accountLabel: 'PfUser',
+      platformUserId: 'acc-pf-001',
+      market: 'US'
+    });
+
+    const authCheck = await checkSpotifyAuth(
+      {
+        authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+        accessToken: ACCESS_TOKEN_1,
+        clientToken: CLIENT_TOKEN,
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: 'https://api.spotify.test'
+      },
+      { fetchImpl, pathfinderUrl: 'https://api-partner.spotify.test/pathfinder/v2/query' }
+    );
+    expect(authCheck.valid).toBe(true);
+    expect(authCheck.platformUserId).toBe('acc-pf-001');
+    expect(authCheck.accountLabel).toBe('PfUser');
+  });
+
+  it('HTTP 429 无 Pathfinder 可用时，提示限流中并遵守 Retry-After 退避', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-429-msg-'));
+    tempDirs.push(dir);
+    const socket = new FakeCdpSocket();
+    const { handle } = makeBrowserHandle();
+    const nowMs = 1_000_000;
+    const manager = new SpotifyWebLoginManager({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      now: () => nowMs,
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { status: 429, message: 'API rate limit exceeded' } }),
+            { status: 429, headers: { 'retry-after': '19', 'content-type': 'application/json' } }
+          )
+        ),
+      apiBaseUrl: 'https://api.spotify.test',
+      nudgeDelayMs: 0
+    });
+
+    const state = await manager.startSession('u1');
+    socket.emit('open');
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r1',
+        request: {
+          url: 'https://api.spotify.com/v1/me',
+          headers: { Authorization: `Bearer ${ACCESS_TOKEN_1}`, Cookie: `sp_dc=${SP_DC}` }
+        }
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const after = manager.getSession('u1', state.sessionId);
+    expect(after?.status).toBe('waiting');
+    expect(after?.message).toBe('Spotify 接口限流中，正在等待重试...');
   });
 });

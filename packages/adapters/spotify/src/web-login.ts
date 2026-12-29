@@ -12,13 +12,28 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { AuthExpiredError, DomainError } from '../../../core/src/index.js';
+import {
+  AuthExpiredError,
+  DomainError,
+  RateLimitedError
+} from '../../../core/src/index.js';
 import {
   DEFAULT_SPOTIFY_API_BASE_URL,
   SPOTIFY_AUTH_MODE_WEB_SESSION,
   type SpotifyWebSessionCredentials
 } from './credentials.js';
-import { DEFAULT_SPOTIFY_TIMEOUT_MS, type SpotifyFetch } from './oauth.js';
+import {
+  DEFAULT_SPOTIFY_TIMEOUT_MS,
+  parseRetryAfterMs,
+  type SpotifyFetch
+} from './oauth.js';
+import {
+  parsePathfinderAccountMarket,
+  parsePathfinderProfileResponse,
+  querySpotifyPathfinderProfile,
+  type SpotifyPathfinderProfile,
+  type SpotifyPathfinderQueryMeta
+} from './protocol.js';
 
 export const DEFAULT_SPOTIFY_WEB_LOGIN_URL = 'https://open.spotify.com';
 export const DEFAULT_SPOTIFY_WEB_LOGIN_TIMEOUT_MS = 3 * 60_000;
@@ -37,6 +52,7 @@ const WEB_LOGIN_TIMEOUT_MESSAGE =
   '未完成 Spotify 网页登录，随时可重新打开尝试';
 const WAITING_MESSAGE = '请在弹出的 Spotify 网页完成登录';
 const VERIFYING_MESSAGE = '正在验证账号与曲库状态...';
+const RATE_LIMITED_WAITING_MESSAGE = 'Spotify 接口限流中，正在等待重试...';
 const COOKIE_POLL_URLS = [
   'https://open.spotify.com',
   'https://api.spotify.com',
@@ -59,6 +75,8 @@ const MARKET_CODE_RE = /^[A-Za-z]{2}$/;
 /** Spotify 官方 token 端点（Web Player JS 产出 Bearer 的位置）。 */
 const TOKEN_ENDPOINT_PATH_RE = /\/api\/token(?:\b|\/|$)/i;
 const TOKEN_ENDPOINT_NAME_RE = /get_access_token/i;
+/** Spotify Web Player Pathfinder GraphQL 端点（2026 年官方网页主要数据通道）。 */
+const PATHFINDER_QUERY_PATH_RE = /\/pathfinder\/v2\/query(?:\b|\/|$)/i;
 
 export type SpotifyWebLoginSessionStatus =
   | 'waiting'
@@ -132,6 +150,18 @@ export interface SpotifyWebLoginCheckInput {
   accessToken: string;
   clientToken?: string;
   apiBaseUrl: string;
+  /** 从 CDP 捕获的 Pathfinder profileAttributes 结果（零硬编码哈希兜底）。 */
+  pathfinderProfile?: SpotifyPathfinderProfile;
+  /** 从 CDP 捕获的 Pathfinder accountAttributes 市场代码。 */
+  pathfinderMarket?: string;
+  /** 从 Web Player 请求头捕获的 app-platform 元数据。 */
+  appPlatform?: string;
+  /** 从 Web Player 请求头捕获的 spotify-app-version 元数据。 */
+  spotifyAppVersion?: string;
+  /** 从 Web Player 请求体捕获的 profileAttributes persistedQuery 元数据。 */
+  profileQuery?: SpotifyPathfinderQueryMeta;
+  /** 从 Web Player 请求体捕获的 accountAttributes persistedQuery 元数据。 */
+  accountQuery?: SpotifyPathfinderQueryMeta;
 }
 
 export type SpotifyWebLoginAuthChecker = (
@@ -622,10 +652,63 @@ function decodeResponseBody(
   }
 }
 
+function isPathfinderQueryUrl(rawUrl: string): boolean {
+  if (!isAllowedSpotifyUrl(rawUrl)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return PATHFINDER_QUERY_PATH_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+interface PathfinderOperationInfo {
+  operationName: string;
+  queryMeta: SpotifyPathfinderQueryMeta | null;
+}
+
+function parsePathfinderRequestPostData(
+  rawPostData: string
+): PathfinderOperationInfo | null {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawPostData);
+  } catch {
+    return null;
+  }
+  if (!isRecord(decoded)) {
+    return null;
+  }
+  const operationName = asNonEmptyString(decoded['operationName']);
+  if (!operationName) {
+    return null;
+  }
+  let queryMeta: SpotifyPathfinderQueryMeta | null = null;
+  const extensions = isRecord(decoded['extensions']) ? decoded['extensions'] : null;
+  const persistedQuery =
+    extensions && isRecord(extensions['persistedQuery'])
+      ? extensions['persistedQuery']
+      : null;
+  const sha256Hash = persistedQuery
+    ? asNonEmptyString(persistedQuery['sha256Hash'])
+    : null;
+  if (sha256Hash) {
+    const rawVersion = persistedQuery?.['version'];
+    queryMeta =
+      typeof rawVersion === 'number' && Number.isInteger(rawVersion) && rawVersion > 0
+        ? { sha256Hash, version: rawVersion }
+        : { sha256Hash };
+  }
+  return { operationName, queryMeta };
+}
+
 interface TokenEndpointPayload {
   accessToken: string | null;
   expiresAt: number | null;
   clientToken: string | null;
+  isAnonymous: boolean | null;
 }
 
 function parseTokenEndpointPayload(rawText: string): TokenEndpointPayload | null {
@@ -653,7 +736,9 @@ function parseTokenEndpointPayload(rawText: string): TokenEndpointPayload | null
   if (typeof expirationRaw === 'number' && Number.isFinite(expirationRaw) && expirationRaw > 0) {
     expiresAt = Math.trunc(expirationRaw);
   }
-  return { accessToken, expiresAt, clientToken };
+  const isAnonymous =
+    typeof decoded['isAnonymous'] === 'boolean' ? decoded['isAnonymous'] : null;
+  return { accessToken, expiresAt, clientToken, isAnonymous };
 }
 
 // ───────────────────────────── CDP 会话采集器 ─────────────────────────────
@@ -666,6 +751,12 @@ export interface SpotifyCapturedCandidate {
   /** 已登录 Cookie：缺失即视为未登录（匿名 guest token 不得通过）。 */
   spDc: string;
   fingerprint: string;
+  pathfinderProfile?: SpotifyPathfinderProfile;
+  pathfinderMarket?: string;
+  appPlatform?: string;
+  spotifyAppVersion?: string;
+  profileQuery?: SpotifyPathfinderQueryMeta;
+  accountQuery?: SpotifyPathfinderQueryMeta;
 }
 
 interface SpotifyCdpCollectorOptions {
@@ -684,7 +775,11 @@ const TRANSIENT_FINGERPRINT_COOLDOWN_MS = 3_000;
 interface SpotifyCdpCollector {
   start(): void;
   markFailed(fingerprint: string): void;
-  markTransientFailure(fingerprint: string, cooldownMs?: number): void;
+  markTransientFailure(
+    fingerprint: string,
+    cooldownMs?: number,
+    checkedWithProfile?: boolean
+  ): void;
   dispose(): void;
 }
 
@@ -709,6 +804,13 @@ function createSpotifyCdpCollector(
   let capturedExpiresAt: number | null = null;
   let capturedClientToken: string | null = null;
   let capturedSpDc: string | null = null;
+  let capturedIsAnonymous: boolean | null = null;
+  let capturedAppPlatform: string | null = null;
+  let capturedSpotifyAppVersion: string | null = null;
+  let capturedProfileQuery: SpotifyPathfinderQueryMeta | null = null;
+  let capturedAccountQuery: SpotifyPathfinderQueryMeta | null = null;
+  let capturedPathfinderProfile: SpotifyPathfinderProfile | null = null;
+  let capturedPathfinderMarket: string | null = null;
 
   const reportedFingerprints = new Set<string>();
   const failedFingerprints = new Set<string>();
@@ -717,6 +819,10 @@ function createSpotifyCdpCollector(
   const attachedTargetIds = new Set<string>();
   const trackedRequestIds = new Set<string>();
   const tokenRequestIds = new Map<string, string | undefined>();
+  const pathfinderRequestIds = new Map<
+    string,
+    { sessionId: string | undefined; operationName: 'profileAttributes' | 'accountAttributes' }
+  >();
   const connectStartedAt = options.now();
 
   const clearTimers = (): void => {
@@ -741,6 +847,9 @@ function createSpotifyCdpCollector(
     if (!capturedAccessToken || !capturedSpDc) {
       return;
     }
+    if (capturedIsAnonymous === true) {
+      return;
+    }
     const fingerprint = fingerprintOf(capturedAccessToken, capturedSpDc);
     if (reportedFingerprints.has(fingerprint) || failedFingerprints.has(fingerprint)) {
       return;
@@ -753,13 +862,32 @@ function createSpotifyCdpCollector(
       transientFailedFingerprints.delete(fingerprint);
     }
     reportedFingerprints.add(fingerprint);
-    options.onCandidate({
+    const candidate: SpotifyCapturedCandidate = {
       accessToken: capturedAccessToken,
       expiresAt: capturedExpiresAt,
       clientToken: capturedClientToken,
       spDc: capturedSpDc,
       fingerprint
-    });
+    };
+    if (capturedPathfinderProfile) {
+      candidate.pathfinderProfile = capturedPathfinderProfile;
+    }
+    if (capturedPathfinderMarket) {
+      candidate.pathfinderMarket = capturedPathfinderMarket;
+    }
+    if (capturedAppPlatform) {
+      candidate.appPlatform = capturedAppPlatform;
+    }
+    if (capturedSpotifyAppVersion) {
+      candidate.spotifyAppVersion = capturedSpotifyAppVersion;
+    }
+    if (capturedProfileQuery) {
+      candidate.profileQuery = capturedProfileQuery;
+    }
+    if (capturedAccountQuery) {
+      candidate.accountQuery = capturedAccountQuery;
+    }
+    options.onCandidate(candidate);
   };
 
   const connectWs = (attempt: number): void => {
@@ -938,7 +1066,14 @@ function createSpotifyCdpCollector(
             return;
           }
           if (payload.accessToken) {
+            if (payload.accessToken !== capturedAccessToken) {
+              capturedIsAnonymous = payload.isAnonymous;
+            } else if (payload.isAnonymous !== null) {
+              capturedIsAnonymous = payload.isAnonymous;
+            }
             capturedAccessToken = payload.accessToken;
+          } else if (payload.isAnonymous !== null) {
+            capturedIsAnonymous = payload.isAnonymous;
           }
           if (payload.expiresAt !== null) {
             capturedExpiresAt = payload.expiresAt;
@@ -947,6 +1082,53 @@ function createSpotifyCdpCollector(
             capturedClientToken = payload.clientToken;
           }
           maybeReportCandidate();
+          return;
+        }
+        if (commandKind === 'getPathfinderProfileBody' || commandKind === 'getPathfinderAccountBody') {
+          const body = asNonEmptyString(result['body']);
+          if (!body) {
+            return;
+          }
+          const text = decodeResponseBody(
+            body,
+            result['base64Encoded'] === true
+          );
+          if (!text) {
+            return;
+          }
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (commandKind === 'getPathfinderProfileBody') {
+            const profile = parsePathfinderProfileResponse(parsedJson);
+            if (profile) {
+              const hadProfile = capturedPathfinderProfile !== null;
+              capturedPathfinderProfile = capturedPathfinderMarket
+                ? { ...profile, market: capturedPathfinderMarket }
+                : profile;
+              // 若此前因 /v1/me 限流处于短暂冷却期，拿到真实 Pathfinder profile 后立即允许重校
+              if (!hadProfile && capturedAccessToken && capturedSpDc) {
+                const fp = fingerprintOf(capturedAccessToken, capturedSpDc);
+                transientFailedFingerprints.delete(fp);
+                reportedFingerprints.delete(fp);
+              }
+              maybeReportCandidate();
+            }
+          } else {
+            const market = parsePathfinderAccountMarket(parsedJson);
+            if (market) {
+              capturedPathfinderMarket = market;
+              if (capturedPathfinderProfile) {
+                capturedPathfinderProfile = {
+                  ...capturedPathfinderProfile,
+                  market
+                };
+              }
+            }
+          }
           return;
         }
         return;
@@ -997,6 +1179,29 @@ function createSpotifyCdpCollector(
           if (isTokenEndpointUrl(reqUrl)) {
             tokenRequestIds.set(requestId, cdpSessionId);
           }
+          if (isPathfinderQueryUrl(reqUrl)) {
+            const postData = asNonEmptyString(req?.['postData']);
+            if (postData) {
+              const opInfo = parsePathfinderRequestPostData(postData);
+              if (opInfo?.operationName === 'profileAttributes') {
+                if (opInfo.queryMeta) {
+                  capturedProfileQuery = opInfo.queryMeta;
+                }
+                pathfinderRequestIds.set(requestId, {
+                  sessionId: cdpSessionId,
+                  operationName: 'profileAttributes'
+                });
+              } else if (opInfo?.operationName === 'accountAttributes') {
+                if (opInfo.queryMeta) {
+                  capturedAccountQuery = opInfo.queryMeta;
+                }
+                pathfinderRequestIds.set(requestId, {
+                  sessionId: cdpSessionId,
+                  operationName: 'accountAttributes'
+                });
+              }
+            }
+          }
         }
         const headers = isRecord(req?.['headers']) ? req['headers'] : null;
         if (headers) {
@@ -1026,17 +1231,33 @@ function createSpotifyCdpCollector(
 
       if (method === 'Network.loadingFinished') {
         const requestId = asNonEmptyString(params['requestId']) ?? '';
-        if (!requestId || !tokenRequestIds.has(requestId)) {
+        if (!requestId) {
           return;
         }
-        const ownerSession = tokenRequestIds.get(requestId);
-        tokenRequestIds.delete(requestId);
-        sendCdp(
-          'Network.getResponseBody',
-          { requestId },
-          ownerSession,
-          'getTokenBody'
-        );
+        if (tokenRequestIds.has(requestId)) {
+          const ownerSession = tokenRequestIds.get(requestId);
+          tokenRequestIds.delete(requestId);
+          sendCdp(
+            'Network.getResponseBody',
+            { requestId },
+            ownerSession,
+            'getTokenBody'
+          );
+          return;
+        }
+        const pfInfo = pathfinderRequestIds.get(requestId);
+        if (pfInfo) {
+          pathfinderRequestIds.delete(requestId);
+          sendCdp(
+            'Network.getResponseBody',
+            { requestId },
+            pfInfo.sessionId,
+            pfInfo.operationName === 'profileAttributes'
+              ? 'getPathfinderProfileBody'
+              : 'getPathfinderAccountBody'
+          );
+          return;
+        }
         return;
       }
     });
@@ -1046,11 +1267,26 @@ function createSpotifyCdpCollector(
         readHeaderCaseInsensitive(headers, 'authorization')
       );
       if (bearer) {
+        if (bearer !== capturedAccessToken) {
+          // 新的 Bearer 到来时重置匿名标记，等对应 /api/token 响应体或校验接口判定
+          capturedIsAnonymous = null;
+        }
         capturedAccessToken = bearer;
       }
       const clientToken = readHeaderCaseInsensitive(headers, 'client-token');
       if (clientToken) {
         capturedClientToken = clientToken;
+      }
+      const appPlatform = readHeaderCaseInsensitive(headers, 'app-platform');
+      if (appPlatform) {
+        capturedAppPlatform = appPlatform;
+      }
+      const spotifyAppVersion = readHeaderCaseInsensitive(
+        headers,
+        'spotify-app-version'
+      );
+      if (spotifyAppVersion) {
+        capturedSpotifyAppVersion = spotifyAppVersion;
       }
       const spDc = extractCookieValue(
         readHeaderCaseInsensitive(headers, 'cookie'),
@@ -1108,9 +1344,16 @@ function createSpotifyCdpCollector(
     },
     markTransientFailure(
       fingerprint: string,
-      cooldownMs = TRANSIENT_FINGERPRINT_COOLDOWN_MS
+      cooldownMs = TRANSIENT_FINGERPRINT_COOLDOWN_MS,
+      checkedWithProfile = false
     ): void {
       reportedFingerprints.delete(fingerprint);
+      if (capturedPathfinderProfile && !checkedWithProfile) {
+        // 校验进行期间刚捕获到 Pathfinder profileAttributes：立即重校，不再白等 Retry-After 冷却
+        transientFailedFingerprints.delete(fingerprint);
+        maybeReportCandidate();
+        return;
+      }
       transientFailedFingerprints.set(fingerprint, options.now() + cooldownMs);
     },
     dispose(): void {
@@ -1121,6 +1364,7 @@ function createSpotifyCdpCollector(
       transientFailedFingerprints.clear();
       trackedRequestIds.clear();
       tokenRequestIds.clear();
+      pathfinderRequestIds.clear();
       attachedPageSessionIds.clear();
       attachedTargetIds.clear();
       const socket = ws;
@@ -1141,10 +1385,14 @@ function createSpotifyCdpCollector(
 export interface VerifySpotifyWebSessionOptions {
   fetchImpl?: SpotifyFetch;
   timeoutMs?: number;
+  /** 可选 Pathfinder 端点覆盖（便于离线回环单测）。 */
+  pathfinderUrl?: string;
 }
 
 /**
- * 严格登录态校验：调用 GET /v1/me。
+ * 严格登录态校验：优先调用 GET /v1/me；当遭遇 HTTP 429（2026 年 Spotify Web Player token
+ * 在 api.spotify.com/v1/* 上的全局限流）时，无缝回退到官方 Web Player 的 Pathfinder
+ * `profileAttributes`（优先复用 CDP 捕获的已验证响应，否则直连 Pathfinder）。
  *
  * - 401/403 → 未登录（open.spotify.com 未登录时签发的匿名 guest Bearer 在此被拒绝）。
  * - 200 但缺少真实用户 `id` → 视为未登录。
@@ -1173,6 +1421,7 @@ export async function verifySpotifyWebSession(
   };
 
   try {
+    const normalizedApiBaseUrl = input.apiBaseUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {
       Authorization: `Bearer ${input.accessToken}`,
       Accept: 'application/json'
@@ -1182,12 +1431,55 @@ export async function verifySpotifyWebSession(
     }
 
     const response = await fetchImpl(
-      `${input.apiBaseUrl.replace(/\/+$/, '')}/v1/me`,
+      `${normalizedApiBaseUrl}/v1/me`,
       { method: 'GET', headers, signal: controller.signal }
     );
 
     if (response.status === 401 || response.status === 403) {
       return invalid;
+    }
+    if (response.status === 429) {
+      // 优先使用 CDP 在已登录浏览器会话中捕获到的真实 profileAttributes 响应（零硬编码哈希）
+      if (input.pathfinderProfile) {
+        return {
+          valid: true,
+          accountLabel: input.pathfinderProfile.accountLabel,
+          platformUserId: input.pathfinderProfile.platformUserId,
+          market: input.pathfinderMarket ?? input.pathfinderProfile.market ?? null
+        };
+      }
+      // 否则在有 clientToken 时尝试直连官方 Web Player Pathfinder 端点
+      const canUsePathfinder =
+        options.pathfinderUrl !== undefined ||
+        normalizedApiBaseUrl === DEFAULT_SPOTIFY_API_BASE_URL;
+      if (input.clientToken && canUsePathfinder) {
+        const pf = await querySpotifyPathfinderProfile({
+          accessToken: input.accessToken,
+          clientToken: input.clientToken,
+          appPlatform: input.appPlatform,
+          spotifyAppVersion: input.spotifyAppVersion,
+          profileQuery: input.profileQuery,
+          accountQuery: input.accountQuery,
+          pathfinderUrl: options.pathfinderUrl,
+          fetchImpl,
+          timeoutMs
+        });
+        if (pf.status === 'ok') {
+          return {
+            valid: true,
+            accountLabel: pf.profile.accountLabel,
+            platformUserId: pf.profile.platformUserId,
+            market: input.pathfinderMarket ?? pf.profile.market ?? null
+          };
+        }
+        if (pf.status === 'unauthorized') {
+          return invalid;
+        }
+      }
+      throw new RateLimitedError(
+        parseRetryAfterMs(response.headers.get('retry-after')),
+        'Spotify 账号校验触发限流，请稍后重试'
+      );
     }
     if (!response.ok) {
       throw new DomainError(
@@ -1270,6 +1562,38 @@ interface InternalWebLoginSession {
  *
  * 任何日志、返回值与异常文案均严禁包含 token / cookie 原文。
  */
+function buildCheckInputFromCandidate(
+  candidate: SpotifyCapturedCandidate,
+  apiBaseUrl: string
+): SpotifyWebLoginCheckInput {
+  const checkInput: SpotifyWebLoginCheckInput = {
+    accessToken: candidate.accessToken,
+    apiBaseUrl
+  };
+  if (candidate.clientToken) {
+    checkInput.clientToken = candidate.clientToken;
+  }
+  if (candidate.pathfinderProfile) {
+    checkInput.pathfinderProfile = candidate.pathfinderProfile;
+  }
+  if (candidate.pathfinderMarket) {
+    checkInput.pathfinderMarket = candidate.pathfinderMarket;
+  }
+  if (candidate.appPlatform) {
+    checkInput.appPlatform = candidate.appPlatform;
+  }
+  if (candidate.spotifyAppVersion) {
+    checkInput.spotifyAppVersion = candidate.spotifyAppVersion;
+  }
+  if (candidate.profileQuery) {
+    checkInput.profileQuery = candidate.profileQuery;
+  }
+  if (candidate.accountQuery) {
+    checkInput.accountQuery = candidate.accountQuery;
+  }
+  return checkInput;
+}
+
 export class SpotifyWebLoginManager {
   private readonly dataDir: string;
   private readonly targetUrl: string;
@@ -1554,27 +1878,33 @@ export class SpotifyWebLoginManager {
     session.message = VERIFYING_MESSAGE;
     let checkResult: SpotifyWebLoginCheckResult;
     try {
-      const checkInput: SpotifyWebLoginCheckInput = {
-        accessToken: candidate.accessToken,
-        apiBaseUrl: this.apiBaseUrl
-      };
-      if (candidate.clientToken) {
-        checkInput.clientToken = candidate.clientToken;
-      }
+      const checkInput = buildCheckInputFromCandidate(candidate, this.apiBaseUrl);
       checkResult = await this.checkAuthFn(checkInput);
-    } catch {
-      // 上游临时网络/5xx 异常：短暂冷却 3s 后允许重校，绝不永久拉黑该指纹
-      session.collector?.markTransientFailure(
-        candidate.fingerprint,
-        TRANSIENT_FINGERPRINT_COOLDOWN_MS
-      );
+    } catch (error) {
+      // 限流时遵守 Retry-After 并给出明确提示，避免无意义高频重试或误导回「请完成登录」
+      const cooldownMs =
+        error instanceof RateLimitedError
+          ? Math.max(
+              TRANSIENT_FINGERPRINT_COOLDOWN_MS,
+              Math.min(error.retryAfterMs, 60_000)
+            )
+          : TRANSIENT_FINGERPRINT_COOLDOWN_MS;
       session.finalizing = false;
       if (await this.convergePendingFailure(session)) {
         return;
       }
       if (session.status === 'waiting') {
-        session.message = WAITING_MESSAGE;
+        session.message =
+          error instanceof RateLimitedError
+            ? RATE_LIMITED_WAITING_MESSAGE
+            : WAITING_MESSAGE;
       }
+      // 先解除 finalizing 再触发 markTransientFailure，确保期间到达的 Pathfinder profile 能立即重校
+      session.collector?.markTransientFailure(
+        candidate.fingerprint,
+        cooldownMs,
+        candidate.pathfinderProfile !== undefined
+      );
       return;
     }
 
@@ -1909,13 +2239,10 @@ export function createSpotifyWebSessionRefresher(
                 return;
               }
               settled = true;
-              const checkInput: SpotifyWebLoginCheckInput = {
-                accessToken: candidate.accessToken,
+              const checkInput = buildCheckInputFromCandidate(
+                candidate,
                 apiBaseUrl
-              };
-              if (candidate.clientToken) {
-                checkInput.clientToken = candidate.clientToken;
-              }
+              );
               void (async () => {
                 try {
                   const check = await checkAuthFn(checkInput);
