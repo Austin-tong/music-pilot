@@ -527,7 +527,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return sendError(reply, 409, error.code, error.message);
     }
     if (error instanceof AuthExpiredError) {
-      return sendError(reply, 401, error.code, '目标平台授权已过期，请重新连接');
+      const sourceLabel =
+        error.platform === 'qishui'
+          ? '汽水音乐'
+          : error.platform === 'netease'
+            ? '网易云音乐'
+            : error.platform === 'qq'
+              ? 'QQ 音乐'
+              : null;
+      const message = sourceLabel
+        ? `来源平台（${sourceLabel}）授权已过期，请重新连接`
+        : '目标平台授权已过期，请重新连接';
+      return sendError(reply, 401, error.code, message);
     }
     if (error instanceof RateLimitedError) {
       return sendError(reply, 429, error.code, '平台请求触发限流，请稍后重试');

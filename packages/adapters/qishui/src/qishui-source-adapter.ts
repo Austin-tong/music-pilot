@@ -79,12 +79,81 @@ interface QishuiMixedCollectionItem {
 
 interface QishuiCollectionPayload {
   status_code?: unknown;
+  status_info?: unknown;
   mixed_collections?: unknown;
   has_more?: unknown;
   cursor?: unknown;
   next_cursor?: unknown;
   total_num?: unknown;
   total?: unknown;
+}
+
+interface QishuiPlaylistSummary {
+  id?: unknown;
+  title?: unknown;
+  type?: unknown;
+  count_tracks?: unknown;
+  resource_cnt?: {
+    track_cnt?: unknown;
+  };
+}
+
+interface QishuiMyPlaylistsPayload {
+  status_code?: unknown;
+  status_info?: unknown;
+  playlists?: unknown;
+  has_more?: unknown;
+  next_cursor?: unknown;
+  cursor?: unknown;
+}
+
+interface QishuiMediaResourceItem {
+  id?: unknown;
+  type?: unknown;
+  playable?: QishuiRawTrack;
+  track?: QishuiRawTrack;
+  entity?: {
+    track?: QishuiRawTrack;
+    track_wrapper?: {
+      track?: QishuiRawTrack;
+    };
+  };
+  collected_at?: unknown;
+  created_at?: unknown;
+  add_time?: unknown;
+  like_time?: unknown;
+}
+
+interface QishuiPlaylistDetailPayload {
+  status_code?: unknown;
+  status_info?: unknown;
+  media_resources?: unknown;
+  has_more?: unknown;
+  cursor?: unknown;
+  next_cursor?: unknown;
+  total_num?: unknown;
+  total?: unknown;
+  playlist?: QishuiPlaylistSummary;
+}
+
+interface LikesPageResultInternal {
+  items: SourceTrackCandidate[];
+  serverCursor: string | null;
+  hasMore: boolean;
+  total: number | null;
+  skippedNonTrack?: boolean;
+}
+
+interface LikedPlaylistFallbackContext {
+  resolvedPlaylistId: string | null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseNonNegativeSafeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 const DEFAULT_PAGE_SIZE = 50;
@@ -373,18 +442,56 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const identity = verifiedIdentity(credentials, platformUserId);
     const baseline = parseBaselineCursor(cursor);
+    const fallbackCtx: LikedPlaylistFallbackContext = { resolvedPlaylistId: null };
 
     // 首次无游标：仅建立滚动锚点基线（baseline-only），不涌入历史老歌
     if (!baseline) {
-      const firstPage = await this.fetchLikesPage(credentials, platformUserId, '', this.pageSize);
-      const anchorIds = firstPage.items
-        .slice(0, DEFAULT_ANCHOR_WINDOW_SIZE)
-        .map((item) => item.platformTrackId);
+      let currentCursor = '';
+      const visitedCursors = new Set<string>();
+      let anchorIds: string[] = [];
+      let lastServerCursor: string | null = null;
+
+      for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
+        const page = await this.fetchLikesPage(
+          credentials,
+          platformUserId,
+          currentCursor,
+          this.pageSize,
+          fallbackCtx
+        );
+        lastServerCursor = page.serverCursor;
+
+        if (page.items.length > 0) {
+          anchorIds = page.items
+            .slice(0, DEFAULT_ANCHOR_WINDOW_SIZE)
+            .map((item) => item.platformTrackId);
+          break;
+        }
+
+        if (!page.hasMore) {
+          break;
+        }
+
+        if (
+          !page.serverCursor ||
+          page.serverCursor === currentCursor ||
+          visitedCursors.has(page.serverCursor)
+        ) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线分页游标无效或循环，请稍后重试');
+        }
+
+        visitedCursors.add(page.serverCursor);
+        currentCursor = page.serverCursor;
+        if (pageIndex === this.maxDeltaPages - 1) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线空页超过上限，请稍后重试');
+        }
+      }
+
       const topTrackId = anchorIds[0] ?? null;
       return {
         ...identity,
         items: [],
-        nextCursor: serializeBaselineCursor(topTrackId, firstPage.serverCursor, this.now(), anchorIds),
+        nextCursor: serializeBaselineCursor(topTrackId, lastServerCursor, this.now(), anchorIds),
         hasMore: false
       };
     }
@@ -407,7 +514,13 @@ export class QishuiSourceAdapter implements SourceAdapter {
     let interval = scan?.interval ?? 1;
 
     for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
-      const page = await this.fetchLikesPage(credentials, platformUserId, serverCursor, this.pageSize);
+      const page = await this.fetchLikesPage(
+        credentials,
+        platformUserId,
+        serverCursor,
+        this.pageSize,
+        fallbackCtx
+      );
       lastServerCursor = page.serverCursor;
 
       for (const item of page.items) {
@@ -530,18 +643,24 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const credentials = this.requireCredentials(account);
     const platformUserId = credentials.platformUserId ?? (await this.fetchMe(credentials)).userId;
     const boundedSize = Math.min(Math.max(1, pageSize), 100);
+    const fallbackCtx: LikedPlaylistFallbackContext = { resolvedPlaylistId: null };
 
     if (explicitCursor !== undefined && explicitCursor !== null) {
-      const batch = await this.fetchLikesPage(credentials, platformUserId, explicitCursor, boundedSize);
-      const stalled =
-        batch.items.length === 0 ||
-        batch.serverCursor === null ||
-        batch.serverCursor === explicitCursor;
+      const visitedCursors = new Set<string>(explicitCursor ? [explicitCursor] : []);
+      const result = await this.fetchNextNonEmptyHistoryPage(
+        credentials,
+        platformUserId,
+        explicitCursor,
+        boundedSize,
+        fallbackCtx,
+        visitedCursors,
+        true
+      );
       return {
-        items: batch.items,
-        nextCursor: stalled ? null : batch.serverCursor,
-        hasMore: stalled ? false : batch.hasMore,
-        total: batch.total
+        items: result.items,
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        total: result.total
       };
     }
 
@@ -550,23 +669,26 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const visitedCursors = new Set<string>();
 
     for (let currentPage = 1; currentPage <= safePage; currentPage += 1) {
-      const batch = await this.fetchLikesPage(credentials, platformUserId, currentCursor, boundedSize);
-      const stalled =
-        batch.items.length === 0 ||
-        !batch.serverCursor ||
-        batch.serverCursor === currentCursor ||
-        visitedCursors.has(batch.serverCursor);
+      const batch = await this.fetchNextNonEmptyHistoryPage(
+        credentials,
+        platformUserId,
+        currentCursor,
+        boundedSize,
+        fallbackCtx,
+        visitedCursors,
+        false
+      );
 
       if (currentPage === safePage) {
         return {
           items: batch.items,
-          nextCursor: stalled ? null : batch.serverCursor,
-          hasMore: stalled ? false : batch.hasMore,
+          nextCursor: batch.nextCursor,
+          hasMore: batch.hasMore,
           total: batch.total
         };
       }
 
-      if (!batch.hasMore || stalled || !batch.serverCursor) {
+      if (!batch.hasMore || !batch.nextCursor) {
         return {
           items: [],
           nextCursor: null,
@@ -574,8 +696,8 @@ export class QishuiSourceAdapter implements SourceAdapter {
           total: batch.total
         };
       }
-      visitedCursors.add(batch.serverCursor);
-      currentCursor = batch.serverCursor;
+      visitedCursors.add(batch.nextCursor);
+      currentCursor = batch.nextCursor;
     }
 
     return {
@@ -584,6 +706,73 @@ export class QishuiSourceAdapter implements SourceAdapter {
       hasMore: false,
       total: null
     };
+  }
+
+  private async fetchNextNonEmptyHistoryPage(
+    credentials: QishuiCredentials,
+    platformUserId: string,
+    startCursor: string,
+    count: number,
+    fallbackCtx: LikedPlaylistFallbackContext,
+    visitedCursors: Set<string>,
+    allowInitialStall: boolean
+  ): Promise<{
+    items: SourceTrackCandidate[];
+    nextCursor: string | null;
+    hasMore: boolean;
+    total: number | null;
+  }> {
+    let currentCursor = startCursor;
+
+    for (let step = 0; step < this.maxDeltaPages; step += 1) {
+      const batch = await this.fetchLikesPage(
+        credentials,
+        platformUserId,
+        currentCursor,
+        count,
+        fallbackCtx
+      );
+
+      const cursorStalled =
+        !batch.serverCursor ||
+        batch.serverCursor === currentCursor ||
+        visitedCursors.has(batch.serverCursor);
+
+      if (batch.items.length > 0) {
+        return {
+          items: batch.items,
+          nextCursor: cursorStalled ? null : batch.serverCursor,
+          hasMore: cursorStalled ? false : batch.hasMore,
+          total: batch.total
+        };
+      }
+
+      if (!batch.hasMore) {
+        return {
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+          total: batch.total
+        };
+      }
+
+      if (cursorStalled || !batch.serverCursor) {
+        if (allowInitialStall && step === 0 && !batch.skippedNonTrack) {
+          return {
+            items: [],
+            nextCursor: null,
+            hasMore: false,
+            total: batch.total
+          };
+        }
+        throw new DomainError('UPSTREAM_ERROR', '汽水历史分页游标无效或循环，请稍后重试');
+      }
+
+      visitedCursors.add(batch.serverCursor);
+      currentCursor = batch.serverCursor;
+    }
+
+    throw new DomainError('UPSTREAM_ERROR', '汽水历史分页空页超过上限，请稍后重试');
   }
 
   private requireCredentials(account: DecryptedPlatformAccount): QishuiCredentials {
@@ -623,13 +812,18 @@ export class QishuiSourceAdapter implements SourceAdapter {
     credentials: QishuiCredentials,
     platformUserId: string,
     serverCursor: string,
-    count: number
-  ): Promise<{
-    items: SourceTrackCandidate[];
-    serverCursor: string | null;
-    hasMore: boolean;
-    total: number | null;
-  }> {
+    count: number,
+    fallbackCtx: LikedPlaylistFallbackContext
+  ): Promise<LikesPageResultInternal> {
+    if (fallbackCtx.resolvedPlaylistId) {
+      return this.fetchLikedPlaylistDetailPage(
+        credentials,
+        fallbackCtx.resolvedPlaylistId,
+        serverCursor,
+        count
+      );
+    }
+
     const url = new URL('/luna/pc/user/collection/mixed', this.baseUrl);
     url.searchParams.set('user_id', platformUserId);
     url.searchParams.set('cursor', serverCursor);
@@ -648,6 +842,14 @@ export class QishuiSourceAdapter implements SourceAdapter {
       '汽水喜爱列表响应格式异常'
     );
     this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
+
+    // 真实汽水接口对部分账号会返回仅含 status_info 的空信封（省略 status_code 与 mixed_collections），
+    // 此时回退到「我喜欢的音乐」歌单详情接口（/luna/pc/me/playlist -> /luna/pc/playlist/detail）。
+    if (payload.mixed_collections === undefined && isPlainObject(payload.status_info)) {
+      const playlistId = await this.resolveLikedPlaylistId(credentials);
+      fallbackCtx.resolvedPlaylistId = playlistId;
+      return this.fetchLikedPlaylistDetailPage(credentials, playlistId, serverCursor, count);
+    }
 
     // 畸形响应校验：必须显式包含 mixed_collections 数组（空列表应为 []），否则绝不建空基线
     if (!Array.isArray(payload.mixed_collections)) {
@@ -668,17 +870,125 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const rawNext = asText(payload.next_cursor ?? payload.cursor);
     const nextCursor = rawNext.length > 0 ? rawNext : null;
     const hasMore = payload.has_more === true;
-    const rawTotal = payload.total_num ?? payload.total;
-    const total =
-      typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0
-        ? rawTotal
-        : null;
+    const total = parseNonNegativeSafeInt(payload.total_num ?? payload.total);
 
     return {
       items,
       serverCursor: nextCursor,
       hasMore,
       total
+    };
+  }
+
+  private async resolveLikedPlaylistId(credentials: QishuiCredentials): Promise<string> {
+    const url = new URL('/luna/pc/me/playlist', this.baseUrl);
+    url.searchParams.set('cursor', '');
+    url.searchParams.set('count', '50');
+    applyQishuiPcQueryParams(url, credentials);
+
+    const response = await this.fetchImpl(url.toString(), {
+      method: 'GET',
+      headers: buildQishuiPcHeaders(credentials.cookie)
+    });
+
+    this.assertHttpStatus(response);
+    const payload = await this.readJsonObject<QishuiMyPlaylistsPayload>(
+      response,
+      '汽水喜爱列表响应格式异常'
+    );
+    this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
+
+    if (!Array.isArray(payload.playlists)) {
+      throw new DomainError('UPSTREAM_ERROR', '汽水喜爱列表响应缺少有效条目列表');
+    }
+
+    const playlists = payload.playlists as QishuiPlaylistSummary[];
+    const liked =
+      playlists.find((entry) => entry && typeof entry === 'object' && entry.type === 1) ??
+      playlists.find(
+        (entry) => entry && typeof entry === 'object' && asText(entry.title) === '我喜欢的音乐'
+      );
+    const playlistId = liked ? asIdString(liked.id) : '';
+    if (!playlistId) {
+      throw new DomainError('UPSTREAM_ERROR', '汽水喜爱列表响应缺少有效条目列表');
+    }
+    return playlistId;
+  }
+
+  private async fetchLikedPlaylistDetailPage(
+    credentials: QishuiCredentials,
+    playlistId: string,
+    serverCursor: string,
+    count: number
+  ): Promise<LikesPageResultInternal> {
+    const url = new URL('/luna/pc/playlist/detail', this.baseUrl);
+    url.searchParams.set('playlist_id', playlistId);
+    url.searchParams.set('cursor', serverCursor);
+    url.searchParams.set('count', String(count));
+    applyQishuiPcQueryParams(url, credentials);
+
+    const response = await this.fetchImpl(url.toString(), {
+      method: 'GET',
+      headers: buildQishuiPcHeaders(credentials.cookie)
+    });
+
+    this.assertHttpStatus(response);
+    const payload = await this.readJsonObject<QishuiPlaylistDetailPayload>(
+      response,
+      '汽水喜爱列表响应格式异常'
+    );
+    this.assertEnvelopeStatus(payload.status_code, response.headers.get('retry-after'));
+
+    const hasMore = payload.has_more === true;
+    const isDeclaredEmptyPlaylist =
+      payload.media_resources === undefined &&
+      !hasMore &&
+      payload.playlist?.count_tracks === 0;
+    if (!Array.isArray(payload.media_resources) && !isDeclaredEmptyPlaylist) {
+      throw new DomainError('UPSTREAM_ERROR', '汽水喜爱列表响应缺少有效条目列表');
+    }
+
+    const rawItems = Array.isArray(payload.media_resources)
+      ? (payload.media_resources as QishuiMediaResourceItem[])
+      : [];
+    const items: SourceTrackCandidate[] = [];
+    let skippedNonTrack = false;
+    for (const entry of rawItems) {
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      if (typeof entry.type === 'string' && entry.type !== 'track') {
+        skippedNonTrack = true;
+        continue;
+      }
+      const rawTrack =
+        entry.entity?.track_wrapper?.track ??
+        entry.entity?.track ??
+        entry.track ??
+        entry.playable;
+      if (rawTrack && typeof rawTrack === 'object') {
+        const parsed = parseTrackItem(rawTrack, entry);
+        if (parsed) {
+          items.push(parsed);
+        }
+      }
+    }
+
+    const rawNext = asText(payload.next_cursor ?? payload.cursor);
+    const nextCursor = rawNext.length > 0 ? rawNext : null;
+    const total = parseNonNegativeSafeInt(
+      payload.playlist?.count_tracks ??
+        payload.playlist?.resource_cnt?.track_cnt ??
+        payload.total_num ??
+        payload.total
+    );
+
+    return {
+      items,
+      serverCursor: nextCursor,
+      hasMore,
+      total,
+      ...(skippedNonTrack ? { skippedNonTrack: true } : {})
     };
   }
 
