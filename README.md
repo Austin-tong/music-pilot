@@ -9,15 +9,7 @@
 
 </div>
 
-<!-- 可在 GitHub 网页编辑器直接拖入 music-pilot-launch-16x9.mp4 替换为原生内嵌视频 -->
-
-<p align="center">
-  <a href="https://music-pilot-ak5.pages.dev">
-    <img src="docs/assets/hero-hub.png" alt="Music Pilot：汽水音乐、网易云音乐、QQ 音乐的红心收藏，汇入 Apple Music 与 Spotify。点击观看 26 秒演示视频" width="100%" />
-  </a>
-</p>
-
-<p align="center"><sub>点击封面，观看 26 秒演示视频</sub></p>
+https://github.com/user-attachments/assets/02e909d1-02a8-4aff-982e-7683af188d0a
 
 ---
 
@@ -58,6 +50,12 @@ AI 用你自己的密钥（BYOK），支持 DeepSeek、任意 OpenAI 兼容接�
 **绝不删改你原有的曲库**——只往里加新歌，不会把你自己整理好的歌单搞乱。
 
 账号凭据加密后存在本机的单文件 SQLite 里，不上传任何第三方服务器。数据是你的，密钥也是你的。
+
+## 实机操作演示（34 秒）
+
+从汽水点红心，到统一音乐库检索、换绑与平台设置——完整控制台操作一遍看全。
+
+https://github.com/user-attachments/assets/3dda5a2d-ee33-45f5-92b7-5466e2e9e7f0
 
 ## 快速上手
 
