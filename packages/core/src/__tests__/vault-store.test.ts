@@ -737,4 +737,273 @@ describe('SqliteVaultStore (VaultStore Seam)', () => {
     expect(store.queryTracks({ userId: 'user-a', keyword: 'Love\\Remix' }).total).toBe(1);
     expect(store.queryTracks({ userId: 'user-a', keyword: 'Été' }).total).toBe(1);
   });
+
+  it('Bug C: queryTracks 默认按首次入库时间 createdAt 倒序、id 倒序，不被下游同步 updatedAt 打乱', () => {
+    const t1 = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'First-Oldest',
+      artist: 'Artist 1',
+      now: 1_000
+    });
+    const t2 = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Second-Middle',
+      artist: 'Artist 2',
+      now: 2_000
+    });
+    const t3 = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Third-Newest',
+      artist: 'Artist 3',
+      now: 3_000
+    });
+
+    // 模拟下游 Spotify 同步更新或手动换绑刷新了旧歌的 updatedAt
+    store.rebindTargetItem({
+      userId: 'user-a',
+      canonicalTrackId: t1.id,
+      platform: 'spotify',
+      newPlatformTrackId: 'sp-1',
+      rawTitle: 'First-Oldest',
+      rawArtist: 'Artist 1',
+      syncStatus: 'synced',
+      now: 99_000
+    });
+    store.upsertCanonicalTrack({
+      id: t2.id,
+      userId: 'user-a',
+      title: 'Second-Middle',
+      artist: 'Artist 2',
+      now: 88_000
+    });
+
+    const page = store.queryTracks({ userId: 'user-a', limit: 10, offset: 0 });
+    expect(page.total).toBe(3);
+    expect(page.items.map((item) => item.canonical.id)).toEqual([t3.id, t2.id, t1.id]);
+
+    // 同 createdAt 时间戳时按 id 倒序保持稳定
+    const tieA = store.upsertCanonicalTrack({
+      id: '00000000-0000-4000-8000-000000000001',
+      userId: 'user-a',
+      title: 'Tie-A',
+      artist: 'Artist',
+      now: 5_000
+    });
+    const tieB = store.upsertCanonicalTrack({
+      id: '00000000-0000-4000-8000-000000000002',
+      userId: 'user-a',
+      title: 'Tie-B',
+      artist: 'Artist',
+      now: 5_000
+    });
+    const pageWithTie = store.queryTracks({ userId: 'user-a', limit: 10, offset: 0 });
+    expect(pageWithTie.items.map((item) => item.canonical.id)).toEqual([
+      tieB.id,
+      tieA.id,
+      t3.id,
+      t2.id,
+      t1.id
+    ]);
+  });
+
+  it('Bug D: 多目标场景下只要任一目标仍为 unavailable/failed，即使另一目标已 synced 也保留在「需留意」且不重复计数', () => {
+    // 1. Apple Music 手动换绑 synced，但 Spotify 仍只有 unavailable 同步事件
+    const tSpUnavail = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '撞地球',
+      artist: '江砚歌'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSpUnavail.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 'qs-unavail-1',
+      rawTitle: '撞地球',
+      rawArtist: '江砚歌',
+      syncStatus: 'unavailable'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSpUnavail.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-1',
+      rawTitle: '撞地球',
+      rawArtist: '江砚歌',
+      syncStatus: 'synced'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tSpUnavail.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'apple_music',
+      resolutionStage: 'cache',
+      status: 'synced',
+      reason: '手动替代为撞地球'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tSpUnavail.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'agent',
+      status: 'unavailable',
+      reason: 'Spotify 暂无正版'
+    });
+
+    // 2. Apple Music synced，但 Spotify 存在 failed 目标条目
+    const tSpFailed = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '海鸥',
+      artist: 'Escape Plan'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSpFailed.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-2',
+      rawTitle: '海鸥',
+      rawArtist: 'Escape Plan',
+      syncStatus: 'synced'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSpFailed.id,
+      platform: 'spotify',
+      role: 'target',
+      platformTrackId: 'sp-2',
+      rawTitle: '海鸥',
+      rawArtist: 'Escape Plan',
+      syncStatus: 'failed'
+    });
+
+    // 3. 同时存在 Apple Music failed 与 Spotify unavailable -> 仅计入 failed，防止前端相加重复计数
+    const tBoth = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '双目标异常',
+      artist: 'Test'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tBoth.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'apple_music',
+      resolutionStage: 'deterministic',
+      status: 'failed',
+      reason: '写入失败'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tBoth.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'agent',
+      status: 'unavailable',
+      reason: '暂无正版'
+    });
+
+    // 4. Apple Music 原先 unavailable，手动换绑为 synced 且无其他目标未完成 -> 不再出现在 unavailable
+    const tResolved = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '已解决曲目',
+      artist: 'OK'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tResolved.id,
+      platform: 'qishui',
+      role: 'source',
+      platformTrackId: 'qs-resolved',
+      rawTitle: '已解决曲目',
+      rawArtist: 'OK',
+      syncStatus: 'unavailable'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tResolved.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'apple_music',
+      resolutionStage: 'agent',
+      status: 'unavailable',
+      reason: '首次暂无正版'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tResolved.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-resolved',
+      rawTitle: '已解决曲目',
+      rawArtist: 'OK',
+      syncStatus: 'synced'
+    });
+
+    const unavailRes = store.queryTracks({ userId: 'user-a', status: 'unavailable' });
+    const failedRes = store.queryTracks({ userId: 'user-a', status: 'failed' });
+    expect(unavailRes.items.map((item) => item.canonical.title)).toEqual(['撞地球']);
+    expect(failedRes.items.map((item) => item.canonical.title).sort()).toEqual(['双目标异常', '海鸥']);
+    expect(unavailRes.total + failedRes.total).toBe(3);
+
+    // 后续 Spotify 同步完成后，撞地球应从 unavailable 消失
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tSpUnavail.id,
+      platform: 'spotify',
+      role: 'target',
+      platformTrackId: 'sp-resolved-1',
+      rawTitle: '撞地球',
+      rawArtist: '江砚歌',
+      syncStatus: 'synced'
+    });
+    expect(store.queryTracks({ userId: 'user-a', status: 'unavailable' }).total).toBe(0);
+  });
+
+  it('Bug E: listSyncEvents 与 getTrackDetail 关联返回真实的 trackTitle 与 trackArtist', () => {
+    const track = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: 'Hong Kong (feat. 王菲季候風)',
+      artist: 'The Weeknd'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: track.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'cache',
+      status: 'synced',
+      reason: '命中已有来源映射缓存',
+      createdAt: 10_000
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: null,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'deterministic',
+      status: 'failed',
+      reason: '未入库曲目失败',
+      createdAt: 9_000
+    });
+
+    const events = store.listSyncEvents({ userId: 'user-a', limit: 10, offset: 0 });
+    expect(events.total).toBe(2);
+    expect(events.items[0]).toMatchObject({
+      resolutionStage: 'cache',
+      trackTitle: 'Hong Kong (feat. 王菲季候風)',
+      trackArtist: 'The Weeknd'
+    });
+    expect(events.items[1]).toMatchObject({
+      canonicalTrackId: null,
+      trackTitle: null,
+      trackArtist: null
+    });
+
+    const detail = store.getTrackDetail('user-a', track.id);
+    expect(detail?.recentEvents[0]).toMatchObject({
+      trackTitle: 'Hong Kong (feat. 王菲季候風)',
+      trackArtist: 'The Weeknd'
+    });
+  });
 });

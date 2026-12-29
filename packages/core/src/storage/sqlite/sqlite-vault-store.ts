@@ -103,11 +103,16 @@ function toPlatformItem(row: typeof platformItems.$inferSelect): PlatformItem {
   };
 }
 
-function toSyncEvent(row: typeof syncEvents.$inferSelect): SyncEvent {
+function toSyncEvent(
+  row: typeof syncEvents.$inferSelect,
+  trackMeta?: { title: string | null; artist: string | null }
+): SyncEvent {
   return {
     id: row.id,
     userId: row.userId,
     canonicalTrackId: row.canonicalTrackId,
+    trackTitle: trackMeta?.title ?? null,
+    trackArtist: trackMeta?.artist ?? null,
     sourcePlatform: row.sourcePlatform as PlatformId,
     targetPlatform: (row.targetPlatform as PlatformId | null) ?? null,
     resolutionStage: row.resolutionStage as ResolutionStage,
@@ -236,16 +241,49 @@ function buildStatusCondition(status: SyncStatus): SQL {
       AND pi.role = 'source'
       AND pi.sync_status = 'suppressed'
   )`;
+  const hasUnresolvedTargetFailedEvent = sql`EXISTS (
+    SELECT 1 FROM sync_events se
+    WHERE se.user_id = ${canonicalTracks.userId}
+      AND se.canonical_track_id = ${canonicalTracks.id}
+      AND se.target_platform IS NOT NULL
+      AND se.status = 'failed'
+      AND NOT EXISTS (
+        SELECT 1 FROM platform_items pi_ok INDEXED BY idx_platform_items_user_canonical
+        WHERE pi_ok.user_id = ${canonicalTracks.userId}
+          AND pi_ok.canonical_track_id = ${canonicalTracks.id}
+          AND pi_ok.role = 'target'
+          AND pi_ok.platform = se.target_platform
+          AND pi_ok.sync_status = 'synced'
+      )
+  )`;
+  const hasUnresolvedTargetUnavailableEvent = sql`EXISTS (
+    SELECT 1 FROM sync_events se
+    WHERE se.user_id = ${canonicalTracks.userId}
+      AND se.canonical_track_id = ${canonicalTracks.id}
+      AND se.target_platform IS NOT NULL
+      AND se.status = 'unavailable'
+      AND NOT EXISTS (
+        SELECT 1 FROM platform_items pi_ok INDEXED BY idx_platform_items_user_canonical
+        WHERE pi_ok.user_id = ${canonicalTracks.userId}
+          AND pi_ok.canonical_track_id = ${canonicalTracks.id}
+          AND pi_ok.role = 'target'
+          AND pi_ok.platform = se.target_platform
+          AND pi_ok.sync_status = 'synced'
+      )
+  )`;
+  const isFailed = sql`(${hasTargetFailed} OR ${hasUnresolvedTargetFailedEvent} OR (NOT ${hasTargetSynced} AND NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND ${hasSourceFailed}))`;
 
-  // 与 computeAggregateStatus 严格一一对应，保证状态划分互斥且完备
+  // 多目标语义：只要任意目标条目或未完成目标事件仍处于 failed / unavailable，
+  // 即使另一目标已 synced 也必须继续留在对应筛选与「需留意」计数中；
+  // failed 优先于 unavailable，保证 failed + unavailable 计数互斥不重复。
   if (status === 'synced') {
     return hasTargetSynced;
   }
   if (status === 'failed') {
-    return sql`(NOT ${hasTargetSynced} AND (${hasTargetFailed} OR (NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND ${hasSourceFailed})))`;
+    return isFailed;
   }
   if (status === 'unavailable') {
-    return sql`(NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND (${hasTargetUnavailable} OR ${hasSourceUnavailable}))`;
+    return sql`(NOT ${isFailed} AND (${hasTargetUnavailable} OR ${hasUnresolvedTargetUnavailableEvent} OR (NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND ${hasSourceUnavailable})))`;
   }
   if (status === 'suppressed') {
     return sql`(NOT ${hasTargetSynced} AND NOT ${hasTargetFailed} AND NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND NOT ${hasSourceFailed} AND ${hasSourceSuppressed})`;
@@ -693,7 +731,7 @@ export class SqliteVaultStore implements VaultStore {
         .select()
         .from(canonicalTracks)
         .where(whereClause)
-        .orderBy(desc(canonicalTracks.updatedAt), canonicalTracks.id)
+        .orderBy(desc(canonicalTracks.createdAt), desc(canonicalTracks.id))
         .limit(parsed.limit)
         .offset(parsed.offset)
         .all();
@@ -801,7 +839,9 @@ export class SqliteVaultStore implements VaultStore {
       .orderBy(desc(syncEvents.createdAt), syncEvents.id)
       .limit(50)
       .all()
-      .map(toSyncEvent);
+      .map((eventRow) =>
+        toSyncEvent(eventRow, { title: row.title, artist: row.artist })
+      );
 
     return {
       canonical: toCanonicalTrack(row),
@@ -1010,22 +1050,83 @@ export class SqliteVaultStore implements VaultStore {
     const parsed = parseOrThrow(listSyncEventsInputSchema.safeParse(input));
     const whereClause = eq(syncEvents.userId, parsed.userId);
 
-    const countRow = this.db
-      .select({ count: sql<number>`COUNT(*)` })
-      .from(syncEvents)
-      .where(whereClause)
-      .get();
-    const total = Number(countRow?.count ?? 0);
+    const readSnapshot = this.sqlite.transaction(() => {
+      const countRow = this.db
+        .select({ count: sql<number>`COUNT(*)` })
+        .from(syncEvents)
+        .where(whereClause)
+        .get();
+      const total = Number(countRow?.count ?? 0);
 
-    const rows = this.db
-      .select()
-      .from(syncEvents)
-      .where(whereClause)
-      .orderBy(desc(syncEvents.createdAt), syncEvents.id)
-      .limit(parsed.limit)
-      .offset(parsed.offset)
-      .all()
-      .map(toSyncEvent);
+      const joinedRows = this.db
+        .select({
+          event: syncEvents,
+          trackTitle: canonicalTracks.title,
+          trackArtist: canonicalTracks.artist
+        })
+        .from(syncEvents)
+        .leftJoin(
+          canonicalTracks,
+          and(
+            eq(syncEvents.canonicalTrackId, canonicalTracks.id),
+            eq(canonicalTracks.userId, parsed.userId)
+          )
+        )
+        .where(whereClause)
+        .orderBy(desc(syncEvents.createdAt), syncEvents.id)
+        .limit(parsed.limit)
+        .offset(parsed.offset)
+        .all();
+
+      const missingTrackIds = Array.from(
+        new Set(
+          joinedRows
+            .filter((r) => (!r.trackTitle || !r.trackArtist) && r.event.canonicalTrackId !== null)
+            .map((r) => r.event.canonicalTrackId as string)
+        )
+      );
+
+      const fallbackByTrackId = new Map<string, { title: string | null; artist: string | null }>();
+      if (missingTrackIds.length > 0) {
+        const sourceItems = this.db
+          .select({
+            canonicalTrackId: platformItems.canonicalTrackId,
+            rawTitle: platformItems.rawTitle,
+            rawArtist: platformItems.rawArtist
+          })
+          .from(platformItems)
+          .where(
+            and(
+              eq(platformItems.userId, parsed.userId),
+              eq(platformItems.role, 'source'),
+              inArray(platformItems.canonicalTrackId, missingTrackIds)
+            )
+          )
+          .all();
+
+        for (const item of sourceItems) {
+          if (!fallbackByTrackId.has(item.canonicalTrackId)) {
+            fallbackByTrackId.set(item.canonicalTrackId, {
+              title: item.rawTitle,
+              artist: item.rawArtist
+            });
+          }
+        }
+      }
+
+      return { total, joinedRows, fallbackByTrackId };
+    });
+
+    const { total, joinedRows, fallbackByTrackId } = readSnapshot.deferred();
+    const rows = joinedRows.map(({ event, trackTitle, trackArtist }) => {
+      const fallback = event.canonicalTrackId
+        ? fallbackByTrackId.get(event.canonicalTrackId)
+        : undefined;
+      return toSyncEvent(event, {
+        title: trackTitle ?? fallback?.title ?? null,
+        artist: trackArtist ?? fallback?.artist ?? null
+      });
+    });
 
     return {
       items: rows,
