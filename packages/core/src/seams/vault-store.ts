@@ -110,6 +110,10 @@ export interface UpdateUserSettingsInput {
   /** 明文 API Key（落盘前由 VaultStore 通过 SecretCipher 加密）；undefined 表示保留原密钥，null 或 clearLlmApiKey 表示清空。 */
   llmApiKey?: string | null;
   clearLlmApiKey?: boolean;
+  /** 非敏感公共 OAuth2 PKCE Client ID。 */
+  spotifyClientId?: string | null;
+  /** 非敏感网易云桥接服务地址。 */
+  neteaseBridgeUrl?: string | null;
   now?: number;
 }
 

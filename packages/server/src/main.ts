@@ -108,8 +108,7 @@ function start(): void {
   const syncScheduler = new SyncScheduler({
     vaultStore,
     syncPipeline,
-    sourceAdapters,
-    targetPlatform: 'apple_music'
+    sourceAdapters
   });
 
   const server = createServer({

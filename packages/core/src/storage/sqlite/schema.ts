@@ -153,5 +153,7 @@ export const userSettings = sqliteTable('user_settings', {
   llmBaseUrl: text('llm_base_url'),
   llmModelId: text('llm_model_id'),
   llmEncryptedApiKey: text('llm_encrypted_api_key'),
+  spotifyClientId: text('spotify_client_id'),
+  neteaseBridgeUrl: text('netease_bridge_url'),
   updatedAt: integer('updated_at').notNull()
 });

@@ -135,6 +135,8 @@ export interface UserSettings {
   llmModelId?: string | null;
   hasLlmApiKey?: boolean;
   llmApiKeyHint?: string | null;
+  spotifyClientId?: string | null;
+  neteaseBridgeUrl?: string | null;
   updatedAt: number;
 }
 

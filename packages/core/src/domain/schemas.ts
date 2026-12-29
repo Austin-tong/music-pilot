@@ -156,5 +156,7 @@ export const updateUserSettingsInputSchema = z.object({
   llmModelId: z.string().trim().nullable().optional(),
   llmApiKey: z.string().nullable().optional(),
   clearLlmApiKey: z.boolean().optional(),
+  spotifyClientId: z.string().trim().nullable().optional(),
+  neteaseBridgeUrl: z.string().trim().nullable().optional(),
   now: z.number().int().nonnegative().optional()
 });

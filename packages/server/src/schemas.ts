@@ -189,7 +189,17 @@ export const targetSearchQuerySchema = z.object({
 
 export const patchSettingsRequestSchema = z.object({
   autoSyncEnabled: z.boolean().optional(),
-  aiFallbackEnabled: z.boolean().optional()
+  aiFallbackEnabled: z.boolean().optional(),
+  spotifyClientId: z.string().trim().nullable().optional(),
+  neteaseBridgeUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '网易云桥接地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional()
 });
 
 export const patchLlmSettingsRequestSchema = z.object({
@@ -264,9 +274,25 @@ export const qqConnectRequestSchema = z
 
 export const qqImportHistorySchema = z.object({
   offset: z.number().int().min(0).optional(),
-  limit: z.number().int().min(1).max(100).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
   page: z.number().int().min(1).max(500).default(1),
   pageSize: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().trim().min(1).nullable().optional(),
+  importSessionId: z.string().trim().min(1).max(128).nullable().optional(),
+  range: z.enum(['3m', '1y', 'all', 'since']).optional(),
+  since: z
+    .string()
+    .trim()
+    .refine(
+      (val) => /^\d{4}-\d{2}-\d{2}$/.test(val),
+      '起始日期格式应为 YYYY-MM-DD'
+    )
+    .refine(
+      (val) => isValidRealPastOrTodayDate(val),
+      '起始日期不存在或晚于今天，请重新选择'
+    )
+    .optional(),
+  sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
   targetPlatform: platformIdSchema.optional(),
   dryRun: z.boolean().optional(),
   allowAgentFallback: z.boolean().optional(),
@@ -286,6 +312,23 @@ export const neteaseConnectRequestSchema = z.object({
 export const neteaseImportHistorySchema = z.object({
   page: z.number().int().min(1).max(500).default(1),
   pageSize: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().trim().min(1).nullable().optional(),
+  importSessionId: z.string().trim().min(1).max(128).nullable().optional(),
+  range: z.enum(['3m', '1y', 'all', 'since']).optional(),
+  since: z
+    .string()
+    .trim()
+    .refine(
+      (val) => /^\d{4}-\d{2}-\d{2}$/.test(val),
+      '起始日期格式应为 YYYY-MM-DD'
+    )
+    .refine(
+      (val) => isValidRealPastOrTodayDate(val),
+      '起始日期不存在或晚于今天，请重新选择'
+    )
+    .optional(),
+  sinceTimestamp: z.number().int().nonnegative().nullable().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
   targetPlatform: platformIdSchema.optional(),
   dryRun: z.boolean().optional(),
   allowAgentFallback: z.boolean().optional(),
@@ -299,9 +342,9 @@ const spotifyMarketSchema = z
   .regex(/^[A-Z]{2}$/, 'market 必须是两位字母国家/地区码（如 US、HK、JP）');
 
 export const spotifyOauthStartRequestSchema = z.object({
-  clientId: nonEmptyText,
+  clientId: nonEmptyText.optional(),
   clientSecret: nonEmptyText.optional(),
-  redirectUri: httpUrlSchema,
+  redirectUri: httpUrlSchema.optional(),
   market: spotifyMarketSchema.optional(),
   scope: z.string().trim().min(1).optional(),
   showDialog: z.boolean().optional(),

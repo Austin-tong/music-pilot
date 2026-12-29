@@ -1182,6 +1182,8 @@ export class SqliteVaultStore implements VaultStore {
         llmModelId: null,
         hasLlmApiKey: false,
         llmApiKeyHint: null,
+        spotifyClientId: null,
+        neteaseBridgeUrl: null,
         updatedAt: 0
       };
     }
@@ -1202,6 +1204,8 @@ export class SqliteVaultStore implements VaultStore {
       llmModelId: row.llmModelId ?? null,
       hasLlmApiKey: Boolean(row.llmEncryptedApiKey),
       llmApiKeyHint: apiKeyHint,
+      spotifyClientId: row.spotifyClientId ?? null,
+      neteaseBridgeUrl: row.neteaseBridgeUrl ?? null,
       updatedAt: row.updatedAt
     };
   }
@@ -1277,6 +1281,14 @@ export class SqliteVaultStore implements VaultStore {
         parsed.llmModelId !== undefined
           ? normalizeNullableSetting(parsed.llmModelId)
           : (existing?.llmModelId ?? null);
+      const spotifyClientId =
+        parsed.spotifyClientId !== undefined
+          ? normalizeNullableSetting(parsed.spotifyClientId)
+          : (existing?.spotifyClientId ?? null);
+      const neteaseBridgeUrl =
+        parsed.neteaseBridgeUrl !== undefined
+          ? normalizeNullableSetting(parsed.neteaseBridgeUrl)
+          : (existing?.neteaseBridgeUrl ?? null);
 
       let llmEncryptedApiKey: string | null = existing?.llmEncryptedApiKey ?? null;
       let plaintextKeyForHint: string | null = null;
@@ -1304,6 +1316,8 @@ export class SqliteVaultStore implements VaultStore {
             llmBaseUrl,
             llmModelId,
             llmEncryptedApiKey,
+            spotifyClientId,
+            neteaseBridgeUrl,
             updatedAt: now
           })
           .where(eq(userSettings.userId, parsed.userId))
@@ -1319,6 +1333,8 @@ export class SqliteVaultStore implements VaultStore {
             llmBaseUrl,
             llmModelId,
             llmEncryptedApiKey,
+            spotifyClientId,
+            neteaseBridgeUrl,
             updatedAt: now
           })
           .run();
@@ -1333,6 +1349,8 @@ export class SqliteVaultStore implements VaultStore {
         llmModelId,
         hasLlmApiKey: Boolean(llmEncryptedApiKey),
         llmApiKeyHint: formatApiKeyHint(plaintextKeyForHint),
+        spotifyClientId,
+        neteaseBridgeUrl,
         updatedAt: now
       };
     });
