@@ -1135,6 +1135,38 @@ describe('QishuiSourceAdapter', () => {
     await expect(loopAdapter.fetchHistoryBatch(makeAccount(validCreds), 1, 50, '')).rejects.toMatchObject({
       code: 'UPSTREAM_ERROR'
     });
+
+    // 回归 #19：显式传入游标 p2 时，若该页纯视频且 has_more=true 且 next_cursor 仍为 p2，必须抛 UPSTREAM_ERROR
+    const stalledVideoAdapter = new QishuiSourceAdapter({
+      fetchImpl: vi.fn((input: string | URL | Request) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+        if (url.pathname === '/luna/pc/user/collection/mixed') {
+          return Promise.resolve(Response.json({ status_info: { log_id: 'fake' } }));
+        }
+        if (url.pathname === '/luna/pc/me/playlist') {
+          return Promise.resolve(
+            Response.json({
+              status_info: { log_id: 'fake' },
+              playlists: [{ id: 'pl-liked', title: '我喜欢的音乐', type: 1 }]
+            })
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            status_info: { log_id: 'fake' },
+            has_more: true,
+            next_cursor: 'p2',
+            media_resources: [{ id: 'vid-stuck', type: 'video' }]
+          })
+        );
+      }) as unknown as typeof fetch
+    });
+    await expect(
+      stalledVideoAdapter.fetchHistoryBatch(makeAccount(validCreds), 1, 50, 'p2')
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: '汽水历史分页游标无效或循环，请稍后重试'
+    });
   });
 
   it('回归 #17：纯视频首页建基线续翻锚定首曲，列表未变再次同步零投递', async () => {

@@ -141,6 +141,7 @@ interface LikesPageResultInternal {
   serverCursor: string | null;
   hasMore: boolean;
   total: number | null;
+  skippedNonTrack?: boolean;
 }
 
 interface LikedPlaylistFallbackContext {
@@ -756,7 +757,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
       }
 
       if (cursorStalled || !batch.serverCursor) {
-        if (allowInitialStall && step === 0) {
+        if (allowInitialStall && step === 0 && !batch.skippedNonTrack) {
           return {
             items: [],
             nextCursor: null,
@@ -951,11 +952,13 @@ export class QishuiSourceAdapter implements SourceAdapter {
       ? (payload.media_resources as QishuiMediaResourceItem[])
       : [];
     const items: SourceTrackCandidate[] = [];
+    let skippedNonTrack = false;
     for (const entry of rawItems) {
       if (!entry || typeof entry !== 'object') {
         continue;
       }
       if (typeof entry.type === 'string' && entry.type !== 'track') {
+        skippedNonTrack = true;
         continue;
       }
       const rawTrack =
@@ -984,7 +987,8 @@ export class QishuiSourceAdapter implements SourceAdapter {
       items,
       serverCursor: nextCursor,
       hasMore,
-      total
+      total,
+      ...(skippedNonTrack ? { skippedNonTrack: true } : {})
     };
   }
 
