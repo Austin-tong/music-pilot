@@ -5,7 +5,8 @@ import {
   extractCookieFromSetCookieHeaders,
   hasMusicUCookie,
   isNeteaseUnikey,
-  normalizeBridgeBaseUrl
+  normalizeBridgeBaseUrl,
+  parseRetryAfterMs
 } from './credentials.js';
 import {
   createNeteaseTransport,
@@ -271,11 +272,12 @@ export class NeteaseQrLoginClient {
         ? (result.json as { code?: unknown }).code
         : undefined;
     if (result.status === 429 || payloadCode === 429 || payloadCode === -460) {
-      session.cooldownUntil = currentTime + this.rateLimitCooldownMs;
+      const retryAfterMs = parseRetryAfterMs(result.retryAfter, this.rateLimitCooldownMs);
+      session.cooldownUntil = currentTime + retryAfterMs;
       return {
         status: 'waiting',
         message: '网易云扫码请求触发限流，已进入冷却期',
-        retryAfterMs: this.rateLimitCooldownMs,
+        retryAfterMs,
         cooling: true
       };
     }

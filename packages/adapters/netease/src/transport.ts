@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -303,6 +304,102 @@ const EMBEDDED_MODULE_NAMES: NeteaseEmbeddedApiModuleName[] = [
 
 let cachedDefaultApi: NeteaseEmbeddedApi | null = null;
 let cachedRequestFn: NeteaseEmbeddedRequestFn | null = null;
+let cachedCreateOptionFn: ((query: Record<string, unknown>) => unknown) | null = null;
+let axiosInterceptorInstalled = false;
+
+interface UpstreamMetaCapture {
+  status: number | null;
+  retryAfter: string | null;
+  timedOut: boolean;
+}
+
+const upstreamMetaStore = new AsyncLocalStorage<UpstreamMetaCapture>();
+
+interface AxiosResponseLike {
+  status?: unknown;
+  headers?: Record<string, unknown>;
+}
+
+interface AxiosInstanceLike {
+  interceptors?: {
+    response?: {
+      use: (
+        onFulfilled: (response: AxiosResponseLike) => AxiosResponseLike,
+        onRejected: (error: unknown) => Promise<never>
+      ) => number;
+    };
+  };
+}
+
+function readHeaderString(headers: Record<string, unknown> | undefined, name: string): string | null {
+  if (!headers) {
+    return null;
+  }
+  const direct = headers[name] ?? headers[name.toLowerCase()];
+  if (typeof direct === 'string' && direct.trim().length > 0) {
+    return direct.trim();
+  }
+  if (typeof direct === 'number' && Number.isFinite(direct)) {
+    return String(direct);
+  }
+  return null;
+}
+
+/**
+ * 安装一次 Axios 响应拦截器，在 util/request.js 吞掉真实 HTTP 状态码与 Retry-After 前将其保存到
+ * 当前异步上下文（AsyncLocalStorage，并发安全）。
+ */
+function ensureAxiosMetaInterceptor(): void {
+  if (axiosInterceptorInstalled) {
+    return;
+  }
+  const nodeRequire = createRequire(import.meta.url);
+  const pkgRequire = createRequire(nodeRequire.resolve(`${EMBEDDED_PACKAGE_ROOT}/util/request.js`));
+  const axiosModule = pkgRequire('axios') as { default?: AxiosInstanceLike } & AxiosInstanceLike;
+  const axiosInstance = axiosModule.default ?? axiosModule;
+  const responseInterceptors = axiosInstance.interceptors?.response;
+  if (!responseInterceptors || typeof responseInterceptors.use !== 'function') {
+    return;
+  }
+  responseInterceptors.use(
+    (response) => {
+      const capture = upstreamMetaStore.getStore();
+      if (capture) {
+        const ra = readHeaderString(response.headers, 'retry-after');
+        if (ra) {
+          capture.retryAfter = ra;
+        }
+      }
+      return response;
+    },
+    (error: unknown) => {
+      const capture = upstreamMetaStore.getStore();
+      if (capture && error && typeof error === 'object') {
+        const resp = (error as { response?: AxiosResponseLike }).response;
+        if (resp && typeof resp.status === 'number' && Number.isFinite(resp.status)) {
+          capture.status = resp.status;
+          const ra = readHeaderString(resp.headers, 'retry-after');
+          if (ra) {
+            capture.retryAfter = ra;
+          }
+        } else {
+          const code = (error as { code?: unknown }).code;
+          const message = (error as { message?: unknown }).message;
+          if (
+            code === 'ECONNABORTED' ||
+            code === 'ETIMEDOUT' ||
+            code === 'ERR_CANCELED' ||
+            (typeof message === 'string' && /timeout|timed out|aborted/i.test(message))
+          ) {
+            capture.timedOut = true;
+          }
+        }
+      }
+      return Promise.reject(error instanceof Error ? error : new Error('Upstream request failed'));
+    }
+  );
+  axiosInterceptorInstalled = true;
+}
 
 /**
  * 内置库在加载 util/request.js 时会同步读取 os.tmpdir()/anonymous_token，
@@ -315,11 +412,25 @@ function ensureAnonymousTokenFile(): void {
   }
 }
 
+function loadDefaultCreateOption(): (query: Record<string, unknown>) => unknown {
+  if (cachedCreateOptionFn) {
+    return cachedCreateOptionFn;
+  }
+  const nodeRequire = createRequire(import.meta.url);
+  const loaded = nodeRequire(`${EMBEDDED_PACKAGE_ROOT}/util/option.js`) as unknown;
+  if (typeof loaded !== 'function') {
+    throw new DomainError('UPSTREAM_ERROR', '网易云内置传输层加载失败');
+  }
+  cachedCreateOptionFn = loaded as (query: Record<string, unknown>) => unknown;
+  return cachedCreateOptionFn;
+}
+
 function loadDefaultEmbeddedRequest(): NeteaseEmbeddedRequestFn {
   if (cachedRequestFn) {
     return cachedRequestFn;
   }
   ensureAnonymousTokenFile();
+  ensureAxiosMetaInterceptor();
   const nodeRequire = createRequire(import.meta.url);
   const loaded = nodeRequire(`${EMBEDDED_PACKAGE_ROOT}/util/request.js`) as unknown;
   if (typeof loaded !== 'function') {
@@ -329,6 +440,32 @@ function loadDefaultEmbeddedRequest(): NeteaseEmbeddedRequestFn {
   return cachedRequestFn;
 }
 
+/**
+ * 绕开 @neteasecloudmusicapienhanced/api/module/login_qr_check.js 中 catch 块引用未定义 result
+ * 导致 429/网络异常被吞成 ReferenceError 的上游缺陷，直接调用同一 request 通道。
+ */
+const safeLoginQrCheckModule: NeteaseEmbeddedApiModule = async (query, request) => {
+  const createOption = loadDefaultCreateOption();
+  const raw = await request(
+    '/api/login/qrcode/client/login',
+    { key: query['key'], type: 3 },
+    createOption(query)
+  );
+  const record = isRecord(raw) ? raw : {};
+  const body = isRecord(record['body']) ? record['body'] : {};
+  const cookies = Array.isArray(record['cookie'])
+    ? record['cookie'].filter((item): item is string => typeof item === 'string')
+    : [];
+  return {
+    status: 200,
+    body: {
+      ...body,
+      cookie: cookies.join(';')
+    },
+    cookie: cookies
+  };
+};
+
 function loadDefaultEmbeddedApi(): NeteaseEmbeddedApi {
   if (cachedDefaultApi) {
     return cachedDefaultApi;
@@ -336,6 +473,10 @@ function loadDefaultEmbeddedApi(): NeteaseEmbeddedApi {
   const nodeRequire = createRequire(import.meta.url);
   const api: Partial<NeteaseEmbeddedApi> = {};
   for (const name of EMBEDDED_MODULE_NAMES) {
+    if (name === 'login_qr_check') {
+      api[name] = safeLoginQrCheckModule;
+      continue;
+    }
     const loaded = nodeRequire(`${EMBEDDED_PACKAGE_ROOT}/module/${name}.js`) as unknown;
     if (typeof loaded !== 'function') {
       throw new DomainError('UPSTREAM_ERROR', '网易云内置传输层加载失败');
@@ -376,7 +517,28 @@ function isEmbeddedTimeoutAnswer(status: number, body: unknown): boolean {
   return status === 502 && /timeout|timed out|aborted/i.test(msg);
 }
 
-function normalizeEmbeddedResult(raw: unknown, timeoutMessage?: string): NeteaseTransportResult {
+function parseHttpStatusFromWrappedMsg(body: unknown): number | null {
+  if (!isRecord(body)) {
+    return null;
+  }
+  const msg =
+    typeof body['msg'] === 'string'
+      ? body['msg']
+      : typeof body['message'] === 'string'
+        ? body['message']
+        : '';
+  const match = /status code\s+(301|302|401|403|429)\b/i.exec(msg);
+  if (!match?.[1]) {
+    return null;
+  }
+  return Number(match[1]);
+}
+
+function normalizeEmbeddedResult(
+  raw: unknown,
+  timeoutMessage?: string,
+  capture?: UpstreamMetaCapture
+): NeteaseTransportResult {
   const record = isRecord(raw) ? raw : {};
   const hasBody = 'body' in record;
   const body = hasBody ? record['body'] : raw;
@@ -384,18 +546,27 @@ function normalizeEmbeddedResult(raw: unknown, timeoutMessage?: string): Netease
   let status =
     typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : 200;
 
-  if (isEmbeddedTimeoutAnswer(status, body)) {
+  if (capture?.timedOut || isEmbeddedTimeoutAnswer(status, body)) {
     throw new DomainError('UPSTREAM_TIMEOUT', timeoutMessage ?? '网易云内置直连请求超时');
   }
 
   // @neteasecloudmusicapienhanced/api 的 util/request.js 会将 -460 包装为 status=400，
-  // 将 Axios 拒绝的 401/403/429 包装为 status=502；此处结合 body.code 归一化状态码。
-  if (isRecord(body) && typeof body['code'] === 'number' && Number.isFinite(body['code'])) {
+  // 将 Axios 拒绝的 401/403/429 改写为 status=502 / body.code=502；
+  // 优先从拦截器捕获的真实 HTTP 状态码还原，其次从 body.code 与 body.msg 兜底还原。
+  if (status === 502 && capture?.status && capture.status >= 100 && capture.status < 600) {
+    status = capture.status;
+  } else if (isRecord(body) && typeof body['code'] === 'number' && Number.isFinite(body['code'])) {
     const bodyCode = body['code'];
     if (EMBEDDED_RATE_LIMIT_CODES.has(bodyCode)) {
       status = 429;
     } else if (EMBEDDED_AUTH_EXPIRED_CODES.has(bodyCode)) {
       status = bodyCode;
+    }
+  }
+  if (status === 502) {
+    const msgStatus = parseHttpStatusFromWrappedMsg(body);
+    if (msgStatus !== null) {
+      status = msgStatus;
     }
   }
 
@@ -410,7 +581,7 @@ function normalizeEmbeddedResult(raw: unknown, timeoutMessage?: string): Netease
     status,
     json: body,
     setCookie,
-    retryAfter: null
+    retryAfter: capture?.retryAfter ?? null
   };
 }
 
@@ -455,10 +626,14 @@ export class EmbeddedNeteaseTransport implements NeteaseTransport {
 
     const secrets = collectSecrets(request.cookie);
 
+    const capture: UpstreamMetaCapture = { status: null, retryAfter: null, timedOut: false };
+
     let raw: unknown;
     try {
-      raw = await withRedactedConsole(secrets, async () =>
-        Promise.resolve(moduleFn(query, requestFn))
+      raw = await upstreamMetaStore.run(capture, () =>
+        withRedactedConsole(secrets, async () =>
+          Promise.resolve(moduleFn(query, requestFn))
+        )
       );
     } catch (error) {
       // 上游 request 对非 200 状态以 answer 对象 reject：按普通响应交给上层统一映射
@@ -466,7 +641,7 @@ export class EmbeddedNeteaseTransport implements NeteaseTransport {
         raw = error;
       } else if (error instanceof DomainError) {
         throw error;
-      } else if (isAbortLikeError(error)) {
+      } else if (capture.timedOut || isAbortLikeError(error)) {
         throw new DomainError(
           'UPSTREAM_TIMEOUT',
           request.timeoutMessage ?? '网易云内置直连请求超时'
@@ -476,7 +651,7 @@ export class EmbeddedNeteaseTransport implements NeteaseTransport {
       }
     }
 
-    return normalizeEmbeddedResult(raw, request.timeoutMessage);
+    return normalizeEmbeddedResult(raw, request.timeoutMessage, capture);
   }
 }
 

@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 import { AuthExpiredError, DomainError, RateLimitedError } from '../../../../core/src/index.js';
 import {
@@ -275,6 +276,138 @@ describe('Netease transport seam', () => {
     expect(poll.status).toBe('waiting');
     if (poll.status === 'waiting') {
       expect(poll.cooling).toBe(true);
+    }
+  });
+
+  it('回归真实安装版依赖：替换 Axios adapter 验证 401/403/429(Retry-After)/-460 与 qr-login 429', async () => {
+    const nodeRequire = createRequire(import.meta.url);
+    const pkgRequire = createRequire(
+      nodeRequire.resolve('@neteasecloudmusicapienhanced/api/util/request.js')
+    );
+    const axiosMod = pkgRequire('axios') as {
+      default?: { defaults: { adapter: unknown } };
+      defaults?: { adapter: unknown };
+    };
+    const axiosInstance = axiosMod.default ?? axiosMod;
+    const defaults = axiosInstance.defaults as { adapter: unknown };
+    const originalAdapter = defaults.adapter;
+
+    type MockReply =
+      | { kind: 'reject'; status: number; headers?: Record<string, string>; data?: unknown }
+      | { kind: 'resolve'; status: number; headers?: Record<string, string>; data: unknown };
+
+    let nextReply: MockReply = { kind: 'reject', status: 500 };
+
+    defaults.adapter = (config: unknown) => {
+      if (nextReply.kind === 'resolve') {
+        return Promise.resolve({
+          status: nextReply.status,
+          statusText: 'OK',
+          headers: nextReply.headers ?? {},
+          data: nextReply.data,
+          config
+        });
+      }
+      const err = new Error(`Request failed with status code ${String(nextReply.status)}`) as Error & {
+        isAxiosError: boolean;
+        response: {
+          status: number;
+          statusText: string;
+          headers: Record<string, string>;
+          data: unknown;
+          config: unknown;
+        };
+      };
+      err.isAxiosError = true;
+      err.response = {
+        status: nextReply.status,
+        statusText: String(nextReply.status),
+        headers: nextReply.headers ?? {},
+        data: nextReply.data ?? { code: nextReply.status, msg: 'upstream error' },
+        config
+      };
+      return Promise.reject(err);
+    };
+
+    try {
+      const adapter = new NeteaseSourceAdapter();
+      const fakeAccount = {
+        id: 'acc-real-pkg',
+        userId: 'u-real',
+        platform: 'netease' as const,
+        status: 'connected' as const,
+        credentials: JSON.stringify({
+          cookie: 'MUSIC_U=real_pkg_secret_token',
+          uid: '123456',
+          bridgeBaseUrl: null
+        }),
+        cursor: null,
+        lastVerifiedAt: Date.now(),
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+
+      // 1) HTTP 401 -> AuthExpiredError
+      nextReply = { kind: 'reject', status: 401 };
+      await expect(adapter.verifyCookie('MUSIC_U=real_pkg_secret_token')).rejects.toBeInstanceOf(
+        AuthExpiredError
+      );
+
+      // 2) HTTP 403 -> AuthExpiredError
+      nextReply = { kind: 'reject', status: 403 };
+      await expect(adapter.verifyCookie('MUSIC_U=real_pkg_secret_token')).rejects.toBeInstanceOf(
+        AuthExpiredError
+      );
+
+      // 3) HTTP 429 with Retry-After -> RateLimitedError (保留 17s 退避)
+      nextReply = {
+        kind: 'reject',
+        status: 429,
+        headers: { 'retry-after': '17' }
+      };
+      try {
+        await adapter.fetchLikesSince(fakeAccount, null);
+        expect.fail('expected RateLimitedError for HTTP 429');
+      } catch (err) {
+        expect(err).toBeInstanceOf(RateLimitedError);
+        expect((err as RateLimitedError).retryAfterMs).toBe(17_000);
+      }
+
+      // 4) body.code = -460 -> RateLimitedError
+      nextReply = {
+        kind: 'resolve',
+        status: 200,
+        data: { code: -460, msg: 'Cheating' }
+      };
+      await expect(adapter.fetchLikesSince(fakeAccount, null)).rejects.toBeInstanceOf(
+        RateLimitedError
+      );
+
+      // 5) 真实 login_qr_check 路径遇 HTTP 429 + Retry-After -> waiting/cooling（绝不误转 failed）
+      const qrClient = new NeteaseQrLoginClient();
+      const fakeSession = {
+        sessionId: 'real-qr-429',
+        unikey: '12345678-1234-1234-1234-1234567890ab',
+        bridgeBaseUrl: null,
+        qrUrl: 'https://music.163.com/login?codekey=test',
+        qrImageDataUrl: null,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        cooldownUntil: 0
+      };
+      nextReply = {
+        kind: 'reject',
+        status: 429,
+        headers: { 'retry-after': '23' }
+      };
+      const poll = await qrClient.pollQrLogin(fakeSession);
+      expect(poll.status).toBe('waiting');
+      if (poll.status === 'waiting') {
+        expect(poll.cooling).toBe(true);
+        expect(poll.retryAfterMs).toBe(23_000);
+      }
+    } finally {
+      defaults.adapter = originalAdapter;
     }
   });
 });
