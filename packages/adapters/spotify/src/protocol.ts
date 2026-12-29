@@ -10,7 +10,7 @@ import {
   type AuthCheckResult,
   type TargetCatalogTrack
 } from '../../../core/src/index.js';
-import type { SpotifyRequestContext } from './credentials.js';
+import type { SpotifyAnyRequestContext } from './credentials.js';
 import {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
   parseRetryAfterMs,
@@ -25,14 +25,24 @@ export interface SpotifyProtocolOptions {
   searchLimit?: number;
 }
 
+/**
+ * 构造 Spotify Web API 请求头。
+ *
+ * - 两种鉴权模式都只发 `Authorization: Bearer <accessToken>`。
+ * - 网页登录会话模式（web_session）且捕获到 `clientToken` 时，额外附带 `client-token` 头，
+ *   与官方 Web Player 的请求形态保持一致；OAuth2 模式绝不附带该头。
+ */
 function buildHeaders(
-  ctx: SpotifyRequestContext,
+  ctx: SpotifyAnyRequestContext,
   hasJsonBody = false
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${ctx.accessToken}`,
     Accept: 'application/json'
   };
+  if (ctx.authMode === 'web_session' && ctx.clientToken) {
+    headers['client-token'] = ctx.clientToken;
+  }
   if (hasJsonBody) {
     headers['Content-Type'] = 'application/json';
   }
@@ -256,7 +266,7 @@ export function mapSpotifyTrackToCatalogTrack(
  * 401/403 返回 valid: false；HTTP 200 非合法 JSON 对象抛出 UPSTREAM_ERROR。
  */
 export async function checkSpotifyAuth(
-  ctx: SpotifyRequestContext,
+  ctx: SpotifyAnyRequestContext,
   options?: SpotifyProtocolOptions
 ): Promise<AuthCheckResult> {
   const resolved = resolveProtocolOptions(options);
@@ -296,6 +306,18 @@ export async function checkSpotifyAuth(
       const displayName = asNonEmptyString(decoded['display_name']);
       const userId = asNonEmptyString(decoded['id']);
 
+      // 网页登录会话模式必须拿到真实用户 id：open.spotify.com 未登录时也会签发匿名 guest Bearer，
+      // 绝不能把「HTTP 200 但无 id」误判为已登录。
+      if (ctx.authMode === 'web_session' && userId === null) {
+        return {
+          valid: false,
+          accountLabel: null,
+          platformUserId: null,
+          expiresAt: null,
+          reason: 'Spotify 网页登录态无效（未识别到已登录账号）'
+        };
+      }
+
       return {
         valid: true,
         accountLabel: displayName ?? userId ?? null,
@@ -310,7 +332,7 @@ export async function checkSpotifyAuth(
  * 正版目录检索：调用 GET /v1/search?q=...&type=track&limit=...（可选 market）。
  */
 export async function searchSpotifyCatalog(
-  ctx: SpotifyRequestContext,
+  ctx: SpotifyAnyRequestContext,
   query: string,
   options?: SpotifyProtocolOptions
 ): Promise<TargetCatalogTrack[]> {
@@ -375,7 +397,7 @@ export async function searchSpotifyCatalog(
  * 接受 200 / 201 / 204 为成功。
  */
 export async function addSpotifyTrackToLibrary(
-  ctx: SpotifyRequestContext,
+  ctx: SpotifyAnyRequestContext,
   catalogTrackId: string,
   options?: SpotifyProtocolOptions
 ): Promise<AddToLibraryResult> {

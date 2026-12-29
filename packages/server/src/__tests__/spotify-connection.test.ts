@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SpotifyTargetAdapter } from '../../../adapters/spotify/src/index.js';
+import { SpotifyTargetAdapter, SpotifyWebLoginManager } from '../../../adapters/spotify/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -786,6 +786,155 @@ describe('Spotify OAuth2 连接路由与 L3 离线回环活测 + Perf', () => {
       await new Promise<void>((resolve, reject) => {
         rejectRefreshedApi.close((err) => (err ? reject(err) : resolve()));
       });
+    }
+  });
+});
+
+describe('Spotify 一键网页登录路由生命周期与代次防复活', () => {
+  it('start -> get -> delete 完整生命周期且响应零泄密；start 途中 DELETE 触发代次防复活', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'music-pilot-sp-weblogin-route-'));
+    const dbFile = join(dir, 'vault.db');
+    const localVault = new SqliteVaultStore({
+      dbPath: dbFile,
+      cipher: new AesGcmSecretCipher(Buffer.from(MASTER_KEY, 'hex'))
+    });
+    const spotifyAdapter = new SpotifyTargetAdapter();
+    const pipeline = new SyncPipeline({
+      vaultStore: localVault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: localVault }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { spotify: spotifyAdapter }
+    });
+
+    const sessions = new Map<
+      string,
+      {
+        sessionId: string;
+        userId: string;
+        status: 'waiting' | 'confirmed' | 'expired' | 'failed';
+        message: string;
+        market: string | null;
+        accountLabel: string | null;
+        expiresAt: number;
+        tokenExpiresAt: number | null;
+      }
+    >();
+    const deferred: { release: (() => void) | null } = { release: null };
+    let delayNextStart = false;
+    let cancelCalls = 0;
+
+    const fakeManager = {
+      startSession: async (userId: string) => {
+        if (delayNextStart) {
+          await new Promise<void>((resolve) => {
+            deferred.release = resolve;
+          });
+          delayNextStart = false;
+        }
+        const session = {
+          sessionId: `sp-sess-${sessions.size + 1}`,
+          userId,
+          status: 'waiting' as const,
+          message: '请在弹出的 Spotify 网页完成登录',
+          market: null,
+          accountLabel: null,
+          expiresAt: Date.now() + 180_000,
+          tokenExpiresAt: null
+        };
+        sessions.set(session.sessionId, session);
+        const { userId: _omit, ...pub } = session;
+        return pub;
+      },
+      getSession: (userId: string, sessionId: string) => {
+        const s = sessions.get(sessionId);
+        if (!s || s.userId !== userId) return null;
+        const { userId: _omit, ...pub } = s;
+        return pub;
+      },
+      cancelSession: (userId: string, sessionId: string) => {
+        cancelCalls += 1;
+        const s = sessions.get(sessionId);
+        if (!s || s.userId !== userId) return Promise.resolve(null);
+        s.status = 'expired';
+        s.message = '已取消网页登录';
+        const { userId: _omit, ...pub } = s;
+        return Promise.resolve(pub);
+      },
+      cancelUserSessions: (userId: string) => {
+        for (const s of sessions.values()) {
+          if (s.userId === userId && s.status === 'waiting') {
+            s.status = 'expired';
+          }
+        }
+        return Promise.resolve();
+      },
+      closeAll: () => Promise.resolve()
+    } as unknown as SpotifyWebLoginManager;
+
+    const localServer = createServer({
+      vaultStore: localVault,
+      syncPipeline: pipeline,
+      targetAdapters: { spotify: spotifyAdapter },
+      spotifyWebLoginManager: fakeManager
+    });
+
+    await localServer.listen({ host: '127.0.0.1', port: 0 });
+    const addr = localServer.server.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('server address unavailable');
+    }
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1) start -> get -> delete
+      const startRes = await fetch(`${base}/v1/connections/spotify/web-login/start`, {
+        method: 'POST',
+        headers: { 'x-user-id': 'alice' }
+      });
+      expect(startRes.status).toBe(200);
+      const startJson = (await startRes.json()) as { sessionId: string; status: string };
+      expect(startJson.status).toBe('waiting');
+
+      const getRes = await fetch(
+        `${base}/v1/connections/spotify/web-login/${startJson.sessionId}`,
+        { headers: { 'x-user-id': 'alice' } }
+      );
+      expect(getRes.status).toBe(200);
+      const getText = await getRes.text();
+      expect(getText).not.toContain('sp_dc');
+      expect(getText).not.toContain('accessToken');
+
+      const delRes = await fetch(
+        `${base}/v1/connections/spotify/web-login/${startJson.sessionId}`,
+        { method: 'DELETE', headers: { 'x-user-id': 'alice' } }
+      );
+      expect(delRes.status).toBe(200);
+      expect(((await delRes.json()) as { status: string }).status).toBe('expired');
+      expect(cancelCalls).toBe(1);
+
+      // 2) start 途中 DELETE /v1/connections/spotify -> 启动完成后立即取消、绝不复活
+      delayNextStart = true;
+      const pendingStart = fetch(`${base}/v1/connections/spotify/web-login/start`, {
+        method: 'POST',
+        headers: { 'x-user-id': 'bob' }
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const disconnectRes = await fetch(`${base}/v1/connections/spotify`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': 'bob' }
+      });
+      expect(disconnectRes.status).toBe(200);
+      deferred.release?.();
+
+      const afterRes = await pendingStart;
+      expect(afterRes.status).toBe(200);
+      const afterJson = (await afterRes.json()) as { status: string };
+      expect(afterJson.status).toBe('expired');
+      expect(cancelCalls).toBe(2);
+    } finally {
+      await localServer.close();
+      localVault.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

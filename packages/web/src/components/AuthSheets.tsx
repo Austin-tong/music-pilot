@@ -1307,8 +1307,10 @@ export function QishuiAuthSheet({
 }
 
 /* =========================================================
-   Spotify 官方 OAuth2 PKCE 授权 Sheet
+   Spotify 一键网页登录 + 高级开发者 OAuth2 PKCE Sheet
    ========================================================= */
+type SpotifyWebStep = 'idle' | 'launching' | 'waiting' | 'verifying' | 'done' | 'headless_err';
+
 interface SpotifyAuthSheetProps {
   open: boolean;
   api: MusicPilotApi;
@@ -1347,30 +1349,70 @@ export function SpotifyAuthSheet({
 }: SpotifyAuthSheetProps) {
   const showDisconnect = hasBinding ?? connected;
   const hasSavedClientId = Boolean(savedClientId && savedClientId.trim().length > 0);
+  const [webStep, setWebStep] = useState<SpotifyWebStep>('idle');
+  const [webSessionId, setWebSessionId] = useState<string | null>(null);
+  const [webBadge, setWebBadge] = useState<string>('已连接');
+  const [webStatusNote, setWebStatusNote] = useState<string>('');
+  const [webError, setWebError] = useState<string>('');
+  const [webBusy, setWebBusy] = useState<boolean>(false);
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
   const [clientIdInput, setClientIdInput] = useState<string>(savedClientId ?? '');
-  const [configOpen, setConfigOpen] = useState<boolean>(false);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [formError, setFormError] = useState<string>('');
   const [copiedRedirect, setCopiedRedirect] = useState<boolean>(false);
   const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
   const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
+
   const prevOpenRef = useRef<boolean>(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const attemptIdRef = useRef<number>(0);
   const redirectUri = getDefaultSpotifyRedirectUri();
+
+  const stopPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  const nextAttempt = () => {
+    stopPolling();
+    attemptIdRef.current += 1;
+    return attemptIdRef.current;
+  };
 
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
-    if (!open || wasOpen) return;
+    if (!open) {
+      nextAttempt();
+      return;
+    }
+    if (wasOpen) {
+      if (callbackError) {
+        setAdvancedOpen(true);
+      }
+      return;
+    }
+    setWebStep('idle');
+    setWebSessionId(null);
+    setWebBadge('已连接');
+    setWebStatusNote('');
+    setWebError('');
+    setWebBusy(false);
+    setCopiedUrl(false);
     setClientIdInput(savedClientId ?? '');
-    setConfigOpen(false);
+    setAdvancedOpen(Boolean(callbackError));
     setFormError('');
     setAuthBusy(false);
     setSavingConfig(false);
     setCopiedRedirect(false);
     setDisconnectConfirmOpen(false);
     setDisconnectBusy(false);
-  }, [open, savedClientId]);
+  }, [open, savedClientId, callbackError]);
 
   useEffect(() => {
     if (!open) return;
@@ -1380,10 +1422,136 @@ export function SpotifyAuthSheet({
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      stopPolling();
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const formatSpotifyWebError = (rawMessage: string | undefined): string => {
+    const raw = (rawMessage ?? '').trim();
+    if (!raw) {
+      return '未完成 Spotify 网页登录，随时可重新打开尝试';
+    }
+    if (raw.includes('校验') || raw.includes('未识别') || raw.includes('有效')) {
+      return '未能读取到有效的 Spotify 登录状态，请确认已在网页中完成登录并重试';
+    }
+    if (raw.includes('取消') || raw.includes('超时') || raw.includes('关闭')) {
+      return '未完成 Spotify 网页登录，随时可重新打开尝试';
+    }
+    return sanitizeErrorMessage(raw, '未完成 Spotify 网页登录，随时可重新打开尝试');
+  };
+
+  const pollWebLogin = (activeSessionId: string, attemptId: number) => {
+    stopPolling();
+    pollTimerRef.current = window.setTimeout(async () => {
+      if (attemptIdRef.current !== attemptId) return;
+      try {
+        const res = await api.pollSpotifyWebLogin(activeSessionId);
+        if (attemptIdRef.current !== attemptId) return;
+        if (res.status === 'confirmed') {
+          stopPolling();
+          const badge = res.accountLabel
+            ? res.market
+              ? `${res.accountLabel} · ${formatStorefrontLabel(res.market)}`
+              : res.accountLabel
+            : formatStorefrontLabel(res.market);
+          setWebBadge(badge);
+          setWebStatusNote(`账号：${badge} · 登录态已安全加密保存`);
+          setWebStep('done');
+          setWebSessionId(null);
+          onToast('Spotify 已连接，将自动同步正版曲目');
+          await onConnected();
+          return;
+        }
+        if (res.status === 'expired' || res.status === 'failed') {
+          stopPolling();
+          setWebSessionId(null);
+          setWebStep('idle');
+          setWebError(formatSpotifyWebError(res.message));
+          return;
+        }
+        if (res.message.includes('验证')) {
+          setWebStep('verifying');
+        } else {
+          setWebStep('waiting');
+        }
+        pollWebLogin(activeSessionId, attemptId);
+      } catch {
+        if (attemptIdRef.current !== attemptId) return;
+        stopPolling();
+        setWebSessionId(null);
+        setWebStep('idle');
+        setWebError('未能读取到有效的 Spotify 登录状态，请确认已在网页中完成登录并重试');
+      }
+    }, 2000);
+  };
+
+  const handleStartWebLogin = async () => {
+    if (webBusy) return;
+    const attemptId = nextAttempt();
+    setWebBusy(true);
+    setWebError('');
+    setWebStep('launching');
+    try {
+      const res = await api.startSpotifyWebLogin();
+      if (attemptIdRef.current !== attemptId) return;
+      setWebSessionId(res.sessionId);
+      setWebStep('waiting');
+      pollWebLogin(res.sessionId, attemptId);
+    } catch (err) {
+      if (attemptIdRef.current !== attemptId) return;
+      setWebSessionId(null);
+      if (
+        err instanceof ApiError &&
+        (err.code === 'BROWSER_UNAVAILABLE' || err.message.includes('浏览器'))
+      ) {
+        setWebStep('headless_err');
+        setAdvancedOpen(true);
+      } else {
+        setWebStep('idle');
+        setWebError(
+          err instanceof ApiError
+            ? formatSpotifyWebError(err.message)
+            : '未完成 Spotify 网页登录，随时可重新打开尝试'
+        );
+      }
+    } finally {
+      if (attemptIdRef.current === attemptId) {
+        setWebBusy(false);
+      }
+    }
+  };
+
+  const handleCancelWebLogin = async () => {
+    const activeId = webSessionId;
+    nextAttempt();
+    setWebSessionId(null);
+    setWebStep('idle');
+    setWebError('未完成 Spotify 网页登录，随时可重新打开尝试');
+    if (activeId) {
+      try {
+        await api.cancelSpotifyWebLogin(activeId);
+      } catch {
+        // 会话可能已结束
+      }
+    }
+  };
+
+  const handleCopyUrl = async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(window.location.href);
+      }
+      setCopiedUrl(true);
+      onToast('已复制本页链接，可在电脑浏览器打开');
+      window.setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      onToast('请长按地址栏复制本页链接到电脑打开', 'error');
+    }
+  };
 
   const handleCopyRedirect = async () => {
     try {
@@ -1410,7 +1578,6 @@ export function SpotifyAuthSheet({
     setFormError('');
     try {
       await api.updateSettings({ spotifyClientId: trimmed });
-      setConfigOpen(false);
       onToast('Spotify 应用编号已保存');
       await onConnected();
     } catch (err) {
@@ -1448,18 +1615,22 @@ export function SpotifyAuthSheet({
       setAuthBusy(false);
       setFormError(
         err instanceof ApiError
-          ? sanitizeErrorMessage(err.message, '未能发起 Spotify 授权，请检查配置后重试')
-          : '未能发起 Spotify 授权，请检查配置后重试'
+          ? sanitizeErrorMessage(err.message, '官方授权未能完成，请检查应用编号与回调地址是否与 Spotify 后台一致')
+          : '官方授权未能完成，请检查应用编号与回调地址是否与 Spotify 后台一致'
       );
     }
   };
 
   const handleDisconnect = async () => {
     if (disconnectBusy) return;
+    nextAttempt();
     setDisconnectBusy(true);
     try {
       await api.disconnectSpotify();
       setDisconnectConfirmOpen(false);
+      setWebStep('idle');
+      setWebSessionId(null);
+      setWebError('');
       setFormError('');
       onToast('已断开 Spotify 连接');
       await onConnected();
@@ -1475,7 +1646,30 @@ export function SpotifyAuthSheet({
     }
   };
 
-  const renderClientIdForm = (submitLabel: string) => (
+  const webStepMap: Record<Exclude<SpotifyWebStep, 'idle' | 'headless_err'>, { idx: number; title: string; desc: string }> = {
+    launching: {
+      idx: 1,
+      title: '正在打开 Spotify 登录窗口...',
+      desc: '请稍等 2 秒，系统正在本机启动 Spotify 网页'
+    },
+    waiting: {
+      idx: 2,
+      title: '请在弹出的 Spotify 网页完成登录',
+      desc: '登录完成后窗口会自动关闭，免费与付费账号均可用'
+    },
+    verifying: {
+      idx: 3,
+      title: '正在验证账号与曲库状态...',
+      desc: '即将完成连接并开启静默同步'
+    },
+    done: {
+      idx: 4,
+      title: '已连接 Spotify',
+      desc: webStatusNote || `账号：${webBadge} · 登录态已安全加密保存`
+    }
+  };
+
+  const renderClientIdForm = () => (
     <form
       style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}
       onSubmit={(event) => void handleSaveClientId(event)}
@@ -1487,6 +1681,7 @@ export function SpotifyAuthSheet({
           type="text"
           autoComplete="off"
           className="inp mono"
+          style={{ minHeight: isMobile ? 44 : undefined }}
           placeholder="例如：8a1b2c3d4e5f..."
           value={clientIdInput}
           onChange={(event) => {
@@ -1503,12 +1698,13 @@ export function SpotifyAuthSheet({
             type="text"
             readOnly
             className="inp mono"
-            style={{ flex: 1, minWidth: 160 }}
+            style={{ flex: 1, minWidth: 160, minHeight: isMobile ? 44 : undefined }}
             value={redirectUri}
           />
           <button
             type="button"
             className="btn-sec"
+            style={{ minHeight: isMobile ? 44 : undefined }}
             onClick={() => void handleCopyRedirect()}
           >
             <CopyIcon />
@@ -1517,9 +1713,37 @@ export function SpotifyAuthSheet({
         </div>
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <button type="submit" className="btn-pri" disabled={savingConfig}>
-          {savingConfig ? '保存中...' : submitLabel}
+        <button
+          type="submit"
+          className={hasSavedClientId ? 'btn-sec' : 'btn-pri'}
+          style={{ minHeight: isMobile ? 44 : undefined }}
+          disabled={savingConfig}
+        >
+          {savingConfig ? '保存中...' : '保存应用配置'}
         </button>
+        {hasSavedClientId ? (
+          <button
+            type="button"
+            className="btn-pri"
+            style={{ minHeight: isMobile ? 44 : undefined }}
+            disabled={authBusy}
+            onClick={() => void handleStartOAuth()}
+          >
+            {authBusy ? (
+              <>
+                <span className="spinning">
+                  <SyncIcon />
+                </span>
+                <span>正在前往 Spotify...</span>
+              </>
+            ) : (
+              <>
+                <GlobeIcon />
+                <span>前往 Spotify 官方授权</span>
+              </>
+            )}
+          </button>
+        ) : null}
       </div>
     </form>
   );
@@ -1530,7 +1754,7 @@ export function SpotifyAuthSheet({
         className="sheet sheet-ext glass"
         role="dialog"
         aria-modal="true"
-        aria-label="Spotify 登录与授权"
+        aria-label="Spotify 登录与连接"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="sheet-handle" />
@@ -1544,7 +1768,7 @@ export function SpotifyAuthSheet({
           }}
         >
           <strong style={{ fontSize: 16, letterSpacing: '-0.015em' }}>
-            Spotify 登录与授权
+            Spotify 登录与连接
           </strong>
           <button type="button" className="icon-close" onClick={onClose} aria-label="关闭">
             <CloseIcon />
@@ -1552,86 +1776,163 @@ export function SpotifyAuthSheet({
         </div>
 
         <div className="sub-txt" style={{ marginBottom: 8 }}>
-          通过 Spotify 官方页面完成授权，安全自动续期，无需复制任何凭证。
+          直接打开 Spotify 网页完成登录，免费与付费账号均可用，自动静默续期，无需配置任何开发者应用。
         </div>
 
-        {callbackError ? (
-          <div className="notice-box notice-err" style={{ marginBottom: 10 }} role="alert">
+        {isMobile ? (
+          <div className="notice-box notice-warm" style={{ marginTop: 8 }}>
             <WarnIcon />
-            <div>{callbackError}</div>
+            <div style={{ flex: 1 }}>
+              <strong>一键网页登录需在运行服务的电脑上弹出 Spotify 窗口完成</strong>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 9 }}>
+                <button
+                  type="button"
+                  className="btn-pri"
+                  style={{ width: '100%', minHeight: 44 }}
+                  onClick={() => void handleCopyUrl()}
+                >
+                  <CopyIcon />
+                  <span>{copiedUrl ? '已复制本页链接' : '复制本页链接到电脑'}</span>
+                </button>
+              </div>
+              <div style={{ marginTop: 6, fontSize: 11.5, opacity: 0.9 }}>
+                在电脑浏览器打开完成登录后，手机端会自动同步已连接状态
+              </div>
+            </div>
+          </div>
+        ) : webStep === 'headless_err' ? (
+          <div className="notice-box notice-warm" style={{ marginTop: 8 }} role="alert">
+            <WarnIcon />
+            <div>
+              <strong>当前环境无法弹出登录窗口</strong>
+              <div style={{ marginTop: 3, lineHeight: 1.45 }}>
+                服务器处于无界面环境（Docker / NAS），无法直接打开浏览器。可在有桌面的电脑上打开本页完成一键登录，或展开下方高级设置改用自有 Spotify 开发者应用。
+              </div>
+            </div>
+          </div>
+        ) : webStep !== 'idle' ? (
+          <div className="auth-progress" role="status">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  fontWeight: 600,
+                  fontSize: 12.5,
+                  color: 'var(--mp-fg-primary)'
+                }}
+              >
+                {webStep === 'done' ? (
+                  <span style={{ color: '#047857' }}>
+                    <CheckIcon />
+                  </span>
+                ) : (
+                  <span
+                    className="dot pulsing"
+                    style={{ background: 'var(--mp-accent)', width: 8, height: 8 }}
+                  />
+                )}
+                <span>{webStepMap[webStep].title}</span>
+              </div>
+              {webStep !== 'done' ? (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ color: '#B91C1C' }}
+                  onClick={() => void handleCancelWebLogin()}
+                >
+                  取消
+                </button>
+              ) : (
+                <span
+                  className="q-pill"
+                  style={{ background: 'rgba(16,185,129,0.12)', color: '#047857' }}
+                >
+                  {webBadge}
+                </span>
+              )}
+            </div>
+            <div className="sub-txt" style={{ marginTop: 4 }}>
+              {webStepMap[webStep].desc}
+            </div>
+            <div className="step-dots" aria-hidden="true">
+              <div className={`step-pill ${webStepMap[webStep].idx > 1 ? 'done' : webStepMap[webStep].idx === 1 ? 'now' : ''}`} />
+              <div className={`step-pill ${webStepMap[webStep].idx > 2 ? 'done' : webStepMap[webStep].idx === 2 ? 'now' : ''}`} />
+              <div className={`step-pill ${webStepMap[webStep].idx > 3 ? 'done' : webStepMap[webStep].idx === 3 ? 'now' : ''}`} />
+              <div className={`step-pill ${webStepMap[webStep].idx >= 4 ? 'done' : ''}`} />
+            </div>
+            {webStep === 'done' ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                <button type="button" className="btn-sec btn-sm" onClick={() => void handleStartWebLogin()}>
+                  重新登录
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn-pri"
+              disabled={webBusy}
+              onClick={() => void handleStartWebLogin()}
+            >
+              <GlobeIcon />
+              <span>{connected ? '重新登录' : '一键打开网页登录'}</span>
+            </button>
+          </div>
+        )}
+
+        {webError ? (
+          <div className="notice-box notice-err" style={{ marginTop: 8 }} role="alert">
+            <WarnIcon />
+            <div>{webError}</div>
           </div>
         ) : null}
 
-        {hasSavedClientId ? (
-          <>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-              <button
-                type="button"
-                className="btn-pri"
-                style={{ width: isMobile ? '100%' : undefined }}
-                disabled={authBusy}
-                onClick={() => void handleStartOAuth()}
-              >
-                {authBusy ? (
-                  <>
-                    <span className="spinning">
-                      <SyncIcon />
-                    </span>
-                    <span>正在前往 Spotify...</span>
-                  </>
-                ) : (
-                  <>
-                    <GlobeIcon />
-                    <span>前往 Spotify 官方授权</span>
-                  </>
-                )}
-              </button>
-            </div>
+        <div style={{ marginTop: 12 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ paddingLeft: 2, minHeight: isMobile ? 44 : undefined }}
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((prev) => !prev)}
+          >
+            高级：使用自有 Spotify 开发者应用 {advancedOpen ? '▴' : '▾'}
+          </button>
 
-            {formError ? (
-              <div className="notice-box notice-err" style={{ marginTop: 10 }} role="alert">
+          {advancedOpen ? (
+            <div className="inline-panel" style={{ marginTop: 6, paddingTop: 10 }}>
+              <div className="notice-box notice-info">
                 <WarnIcon />
-                <div>{formError}</div>
+                <div style={{ lineHeight: 1.45 }}>
+                  仅限高级用户：Spotify 要求付费会员方可创建开发者应用且个人模式限 5 人；普通用户请直接使用上方一键网页登录。
+                </div>
               </div>
-            ) : null}
-
-            <div style={{ marginTop: 12 }}>
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ paddingLeft: 2 }}
-                aria-expanded={configOpen}
-                onClick={() => setConfigOpen((prev) => !prev)}
-              >
-                高级：修改 Spotify 应用配置 {configOpen ? '▴' : '▾'}
-              </button>
-              {configOpen ? (
-                <div className="inline-panel" style={{ marginTop: 6, paddingTop: 10 }}>
-                  {renderClientIdForm('保存应用配置')}
+              {callbackError ? (
+                <div className="notice-box notice-err" style={{ marginTop: 8 }} role="alert">
+                  <WarnIcon />
+                  <div>{callbackError}</div>
+                </div>
+              ) : null}
+              {renderClientIdForm()}
+              {formError ? (
+                <div className="notice-box notice-err" style={{ marginTop: 10 }} role="alert">
+                  <WarnIcon />
+                  <div>{formError}</div>
                 </div>
               ) : null}
             </div>
-          </>
-        ) : (
-          <div>
-            <div className="notice-box notice-warm">
-              <WarnIcon />
-              <div>
-                <strong>需要先填写 Spotify 应用编号</strong>
-                <div style={{ marginTop: 3, lineHeight: 1.45 }}>
-                  首次使用需在 Spotify 开发者后台创建一个应用并填入 Client ID，保存一次即可永久一键授权。
-                </div>
-              </div>
-            </div>
-            {renderClientIdForm('保存并继续授权')}
-            {formError ? (
-              <div className="notice-box notice-err" style={{ marginTop: 10 }} role="alert">
-                <WarnIcon />
-                <div>{formError}</div>
-              </div>
-            ) : null}
-          </div>
-        )}
+          ) : null}
+        </div>
 
         {showDisconnect ? (
           <DisconnectFooter

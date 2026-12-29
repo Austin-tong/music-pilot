@@ -268,8 +268,8 @@ export function App({ apiOverride }: AppProps = {}) {
     if (error) {
       const msg =
         error === 'access_denied'
-          ? '已取消 Spotify 授权，随时可重新连接'
-          : '授权未能完成，请检查回调地址是否与 Spotify 后台一致';
+          ? '已取消 Spotify 官方授权，随时可重新连接'
+          : '官方授权未能完成，请检查应用编号与回调地址是否与 Spotify 后台一致';
       setActiveTab('connections');
       setSpotifyCallbackError(msg);
       setExternalSheet('sp');
