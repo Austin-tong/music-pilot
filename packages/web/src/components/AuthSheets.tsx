@@ -1333,6 +1333,39 @@ function getDefaultSpotifyRedirectUri(): string {
   return `${window.location.origin}${window.location.pathname}`;
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 非 HTTPS / 权限拒绝时继续尝试 execCommand 兜底
+    }
+  }
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') {
+    return false;
+  }
+  let textarea: HTMLTextAreaElement | null = null;
+  try {
+    textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy') === true;
+  } catch {
+    return false;
+  } finally {
+    if (textarea && textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  }
+}
+
 export function SpotifyAuthSheet({
   open,
   api,
@@ -1350,7 +1383,6 @@ export function SpotifyAuthSheet({
   const showDisconnect = hasBinding ?? connected;
   const hasSavedClientId = Boolean(savedClientId && savedClientId.trim().length > 0);
   const [webStep, setWebStep] = useState<SpotifyWebStep>('idle');
-  const [webSessionId, setWebSessionId] = useState<string | null>(null);
   const [webBadge, setWebBadge] = useState<string>('已连接');
   const [webStatusNote, setWebStatusNote] = useState<string>('');
   const [webError, setWebError] = useState<string>('');
@@ -1369,6 +1401,19 @@ export function SpotifyAuthSheet({
   const prevOpenRef = useRef<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
   const attemptIdRef = useRef<number>(0);
+  const webSessionIdRef = useRef<string | null>(null);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const onClearCallbackErrorRef = useRef(onClearCallbackError);
+  onClearCallbackErrorRef.current = onClearCallbackError;
+
   const redirectUri = getDefaultSpotifyRedirectUri();
 
   const stopPolling = () => {
@@ -1384,11 +1429,22 @@ export function SpotifyAuthSheet({
     return attemptIdRef.current;
   };
 
+  const cancelActiveWebSession = () => {
+    const activeId = webSessionIdRef.current;
+    webSessionIdRef.current = null;
+    if (activeId) {
+      void api.cancelSpotifyWebLogin(activeId).catch(() => {
+        // 会话可能已结束
+      });
+    }
+  };
+
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = open;
     if (!open) {
       nextAttempt();
+      cancelActiveWebSession();
       return;
     }
     if (wasOpen) {
@@ -1398,7 +1454,7 @@ export function SpotifyAuthSheet({
       return;
     }
     setWebStep('idle');
-    setWebSessionId(null);
+    webSessionIdRef.current = null;
     setWebBadge('已连接');
     setWebStatusNote('');
     setWebError('');
@@ -1418,15 +1474,16 @@ export function SpotifyAuthSheet({
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      stopPolling();
+      nextAttempt();
+      cancelActiveWebSession();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -1447,12 +1504,13 @@ export function SpotifyAuthSheet({
   const pollWebLogin = (activeSessionId: string, attemptId: number) => {
     stopPolling();
     pollTimerRef.current = window.setTimeout(async () => {
-      if (attemptIdRef.current !== attemptId) return;
+      if (attemptIdRef.current !== attemptId || !isOpenRef.current) return;
       try {
         const res = await api.pollSpotifyWebLogin(activeSessionId);
-        if (attemptIdRef.current !== attemptId) return;
+        if (attemptIdRef.current !== attemptId || !isOpenRef.current) return;
         if (res.status === 'confirmed') {
           stopPolling();
+          webSessionIdRef.current = null;
           const badge = res.accountLabel
             ? res.market
               ? `${res.accountLabel} · ${formatStorefrontLabel(res.market)}`
@@ -1461,14 +1519,13 @@ export function SpotifyAuthSheet({
           setWebBadge(badge);
           setWebStatusNote(`账号：${badge} · 登录态已安全加密保存`);
           setWebStep('done');
-          setWebSessionId(null);
-          onToast('Spotify 已连接，将自动同步正版曲目');
-          await onConnected();
+          onToastRef.current('Spotify 已连接，将自动同步正版曲目');
+          await onConnectedRef.current();
           return;
         }
         if (res.status === 'expired' || res.status === 'failed') {
           stopPolling();
-          setWebSessionId(null);
+          webSessionIdRef.current = null;
           setWebStep('idle');
           setWebError(formatSpotifyWebError(res.message));
           return;
@@ -1480,9 +1537,9 @@ export function SpotifyAuthSheet({
         }
         pollWebLogin(activeSessionId, attemptId);
       } catch {
-        if (attemptIdRef.current !== attemptId) return;
+        if (attemptIdRef.current !== attemptId || !isOpenRef.current) return;
         stopPolling();
-        setWebSessionId(null);
+        webSessionIdRef.current = null;
         setWebStep('idle');
         setWebError('未能读取到有效的 Spotify 登录状态，请确认已在网页中完成登录并重试');
       }
@@ -1492,18 +1549,26 @@ export function SpotifyAuthSheet({
   const handleStartWebLogin = async () => {
     if (webBusy) return;
     const attemptId = nextAttempt();
+    cancelActiveWebSession();
     setWebBusy(true);
     setWebError('');
     setWebStep('launching');
     try {
       const res = await api.startSpotifyWebLogin();
-      if (attemptIdRef.current !== attemptId) return;
-      setWebSessionId(res.sessionId);
+      if (attemptIdRef.current !== attemptId || !isOpenRef.current) {
+        if (res.sessionId) {
+          void api.cancelSpotifyWebLogin(res.sessionId).catch(() => {
+            // 会话可能已结束
+          });
+        }
+        return;
+      }
+      webSessionIdRef.current = res.sessionId;
       setWebStep('waiting');
       pollWebLogin(res.sessionId, attemptId);
     } catch (err) {
-      if (attemptIdRef.current !== attemptId) return;
-      setWebSessionId(null);
+      if (attemptIdRef.current !== attemptId || !isOpenRef.current) return;
+      webSessionIdRef.current = null;
       if (
         err instanceof ApiError &&
         (err.code === 'BROWSER_UNAVAILABLE' || err.message.includes('浏览器'))
@@ -1525,44 +1590,35 @@ export function SpotifyAuthSheet({
     }
   };
 
-  const handleCancelWebLogin = async () => {
-    const activeId = webSessionId;
+  const handleCancelWebLogin = () => {
     nextAttempt();
-    setWebSessionId(null);
+    cancelActiveWebSession();
+    setWebBusy(false);
     setWebStep('idle');
     setWebError('未完成 Spotify 网页登录，随时可重新打开尝试');
-    if (activeId) {
-      try {
-        await api.cancelSpotifyWebLogin(activeId);
-      } catch {
-        // 会话可能已结束
-      }
-    }
   };
 
   const handleCopyUrl = async () => {
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(window.location.href);
-      }
+    const ok = await copyTextToClipboard(window.location.href);
+    if (ok) {
       setCopiedUrl(true);
-      onToast('已复制本页链接，可在电脑浏览器打开');
+      onToastRef.current('已复制本页链接，可在电脑浏览器打开');
       window.setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      onToast('请长按地址栏复制本页链接到电脑打开', 'error');
+    } else {
+      setCopiedUrl(false);
+      onToastRef.current('请长按地址栏复制本页链接到电脑打开', 'error');
     }
   };
 
   const handleCopyRedirect = async () => {
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(redirectUri);
-      }
+    const ok = await copyTextToClipboard(redirectUri);
+    if (ok) {
       setCopiedRedirect(true);
-      onToast('已复制回调地址');
+      onToastRef.current('已复制回调地址');
       window.setTimeout(() => setCopiedRedirect(false), 2000);
-    } catch {
-      onToast('请手动复制回调地址', 'error');
+    } else {
+      setCopiedRedirect(false);
+      onToastRef.current('请手动复制回调地址', 'error');
     }
   };
 
@@ -1578,8 +1634,8 @@ export function SpotifyAuthSheet({
     setFormError('');
     try {
       await api.updateSettings({ spotifyClientId: trimmed });
-      onToast('Spotify 应用编号已保存');
-      await onConnected();
+      onToastRef.current('Spotify 应用编号已保存');
+      await onConnectedRef.current();
     } catch (err) {
       setFormError(
         err instanceof ApiError
@@ -1600,7 +1656,7 @@ export function SpotifyAuthSheet({
     }
     setAuthBusy(true);
     setFormError('');
-    onClearCallbackError?.();
+    onClearCallbackErrorRef.current?.();
     try {
       const res = await api.startSpotifyOAuth({
         clientId: activeClientId,
@@ -1624,18 +1680,19 @@ export function SpotifyAuthSheet({
   const handleDisconnect = async () => {
     if (disconnectBusy) return;
     nextAttempt();
+    cancelActiveWebSession();
     setDisconnectBusy(true);
     try {
       await api.disconnectSpotify();
       setDisconnectConfirmOpen(false);
       setWebStep('idle');
-      setWebSessionId(null);
+      setWebBusy(false);
       setWebError('');
       setFormError('');
-      onToast('已断开 Spotify 连接');
-      await onConnected();
+      onToastRef.current('已断开 Spotify 连接');
+      await onConnectedRef.current();
     } catch (err) {
-      onToast(
+      onToastRef.current(
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
           : '断开连接失败，请稍后重试',

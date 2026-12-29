@@ -679,9 +679,12 @@ interface SpotifyCdpCollectorOptions {
   onFailure: (reason: 'ws-error' | 'ws-closed') => void;
 }
 
+const TRANSIENT_FINGERPRINT_COOLDOWN_MS = 3_000;
+
 interface SpotifyCdpCollector {
   start(): void;
   markFailed(fingerprint: string): void;
+  markTransientFailure(fingerprint: string, cooldownMs?: number): void;
   dispose(): void;
 }
 
@@ -709,6 +712,7 @@ function createSpotifyCdpCollector(
 
   const reportedFingerprints = new Set<string>();
   const failedFingerprints = new Set<string>();
+  const transientFailedFingerprints = new Map<string, number>();
   const attachedPageSessionIds = new Set<string>();
   const attachedTargetIds = new Set<string>();
   const trackedRequestIds = new Set<string>();
@@ -740,6 +744,13 @@ function createSpotifyCdpCollector(
     const fingerprint = fingerprintOf(capturedAccessToken, capturedSpDc);
     if (reportedFingerprints.has(fingerprint) || failedFingerprints.has(fingerprint)) {
       return;
+    }
+    const cooldownUntil = transientFailedFingerprints.get(fingerprint);
+    if (cooldownUntil !== undefined) {
+      if (options.now() < cooldownUntil) {
+        return;
+      }
+      transientFailedFingerprints.delete(fingerprint);
     }
     reportedFingerprints.add(fingerprint);
     options.onCandidate({
@@ -1092,11 +1103,22 @@ function createSpotifyCdpCollector(
       connectWs(0);
     },
     markFailed(fingerprint: string): void {
+      transientFailedFingerprints.delete(fingerprint);
       failedFingerprints.add(fingerprint);
+    },
+    markTransientFailure(
+      fingerprint: string,
+      cooldownMs = TRANSIENT_FINGERPRINT_COOLDOWN_MS
+    ): void {
+      reportedFingerprints.delete(fingerprint);
+      transientFailedFingerprints.set(fingerprint, options.now() + cooldownMs);
     },
     dispose(): void {
       disposed = true;
       clearTimers();
+      reportedFingerprints.clear();
+      failedFingerprints.clear();
+      transientFailedFingerprints.clear();
       trackedRequestIds.clear();
       tokenRequestIds.clear();
       attachedPageSessionIds.clear();
@@ -1236,6 +1258,7 @@ interface InternalWebLoginSession {
   cleanupStarted: boolean;
   cleanupPromise: Promise<void> | null;
   finalizing: boolean;
+  pendingFailureReason: 'ws-error' | 'ws-closed' | null;
 }
 
 /**
@@ -1323,7 +1346,8 @@ export class SpotifyWebLoginManager {
       timer: null,
       cleanupStarted: false,
       cleanupPromise: null,
-      finalizing: false
+      finalizing: false,
+      pendingFailureReason: null
     };
 
     this.sessions.set(sessionId, session);
@@ -1392,7 +1416,11 @@ export class SpotifyWebLoginManager {
         void this.verifyCandidate(session, candidate);
       },
       onFailure: (reason) => {
-        if (session.status !== 'waiting' || session.finalizing) {
+        if (session.status !== 'waiting') {
+          return;
+        }
+        if (session.finalizing) {
+          session.pendingFailureReason = reason;
           return;
         }
         session.status = reason === 'ws-closed' ? 'expired' : 'failed';
@@ -1495,6 +1523,25 @@ export class SpotifyWebLoginManager {
    * 防早退设计：匿名 guest token / 旧失效 token 校验失败时，只记录失败指纹并继续等待，
    * 绝不关闭浏览器窗口、绝不把会话翻成 failed——用户仍可在已弹出的窗口中完成登录。
    */
+  private async convergePendingFailure(
+    session: InternalWebLoginSession
+  ): Promise<boolean> {
+    if (!session.pendingFailureReason) {
+      return false;
+    }
+    const reason = session.pendingFailureReason;
+    session.pendingFailureReason = null;
+    if (session.status === 'waiting') {
+      session.status = reason === 'ws-closed' ? 'expired' : 'failed';
+      session.message =
+        reason === 'ws-closed'
+          ? '浏览器窗口已关闭，登录尚未完成'
+          : '浏览器调试连接异常中断，请重试';
+    }
+    await this.cleanupSessionResources(session);
+    return true;
+  }
+
   private async verifyCandidate(
     session: InternalWebLoginSession,
     candidate: SpotifyCapturedCandidate
@@ -1516,9 +1563,15 @@ export class SpotifyWebLoginManager {
       }
       checkResult = await this.checkAuthFn(checkInput);
     } catch {
-      // 网络抖动：记录失败指纹后继续等待，绝不误判失败并强行关窗
-      session.collector?.markFailed(candidate.fingerprint);
+      // 上游临时网络/5xx 异常：短暂冷却 3s 后允许重校，绝不永久拉黑该指纹
+      session.collector?.markTransientFailure(
+        candidate.fingerprint,
+        TRANSIENT_FINGERPRINT_COOLDOWN_MS
+      );
       session.finalizing = false;
+      if (await this.convergePendingFailure(session)) {
+        return;
+      }
       if (session.status === 'waiting') {
         session.message = WAITING_MESSAGE;
       }
@@ -1535,6 +1588,9 @@ export class SpotifyWebLoginManager {
       // 匿名 guest token 或已失效旧 token：记录失败指纹，继续等待用户真正登录
       session.collector?.markFailed(candidate.fingerprint);
       session.finalizing = false;
+      if (await this.convergePendingFailure(session)) {
+        return;
+      }
       if (session.status === 'waiting') {
         session.message = WAITING_MESSAGE;
       }

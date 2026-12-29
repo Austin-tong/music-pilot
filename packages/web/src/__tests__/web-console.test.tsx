@@ -3728,4 +3728,229 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it('回归(Codex review 145e8a1)：启动中取消/Esc 补发 DELETE 且解锁重试、等待中复制不中断轮询、无 clipboard 诚实提示', async () => {
+    const deleteCalls: string[] = [];
+    const pollCalls: string[] = [];
+    const deferredStart: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let delayStart = true;
+    let startSeq = 0;
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId: null }), { status: 200 }));
+      }
+      if (url === '/v1/connections/spotify/web-login/start' && init?.method === 'POST') {
+        startSeq += 1;
+        const sid = `sp-race-${startSeq}`;
+        const response = new Response(
+          JSON.stringify({
+            sessionId: sid,
+            status: 'waiting',
+            message: '请在弹出的 Spotify 网页完成登录',
+            market: null,
+            accountLabel: null,
+            expiresAt: Date.now() + 180_000,
+            tokenExpiresAt: null
+          }),
+          { status: 200 }
+        );
+        if (delayStart) {
+          delayStart = false;
+          return new Promise<Response>((resolve) => {
+            deferredStart.resolve = () => resolve(response);
+          });
+        }
+        return Promise.resolve(response);
+      }
+      if (url.startsWith('/v1/connections/spotify/web-login/') && init?.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              sessionId: url.split('/').pop(),
+              status: 'expired',
+              message: '已取消网页登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/connections/spotify/web-login/')) {
+        pollCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: url.split('/').pop(),
+              status: 'waiting',
+              message: '请在弹出的 Spotify 网页完成登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const openSp = () => {
+      const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+      ) as HTMLElement;
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    };
+    await act(async () => {
+      openSp();
+    });
+    await flushPromises();
+
+    // 1) 启动中点「取消」：按钮立即可重试，且迟到响应返回后立刻补发 DELETE
+    const startBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    const cancelBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.trim() === '取消'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    const retryBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+
+    // 释放迟到的 start 响应 -> 必须补发 DELETE /sp-race-1
+    await act(async () => {
+      deferredStart.resolve?.(new Response('{}', { status: 200 }));
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/spotify/web-login/sp-race-1');
+
+    // 2) 等待期间展开高级区点击「复制回调地址」触发 Toast 重渲染 -> 轮询绝不中断
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        retryBtn.click();
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级：使用自有 Spotify 开发者应用')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        advBtn.click();
+      });
+      const copyRedirectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('复制回调地址')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        copyRedirectBtn.click();
+      });
+      await Promise.resolve();
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_100);
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(pollCalls).toContain('/v1/connections/spotify/web-login/sp-race-2');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3) 等待中按 Esc 关闭弹窗 -> 立即发送 DELETE /sp-race-2
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/spotify/web-login/sp-race-2');
+
+    // 4) 移动端无 navigator.clipboard 时：execCommand 返回 false 不得误报「已复制」
+    const origMatchMedia = window.matchMedia;
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const origExecCommand = document.execCommand;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    document.execCommand = vi.fn(() => false);
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('640px'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }));
+    try {
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await flushPromises();
+      await act(async () => {
+        (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+      });
+      await flushPromises();
+      await act(async () => {
+        openSp();
+      });
+      await flushPromises();
+
+      const copyUrlBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('复制本页链接到电脑')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        copyUrlBtn.click();
+      });
+      await flushPromises();
+      expect(copyUrlBtn.textContent).not.toContain('已复制本页链接');
+      expect(container.textContent).toContain('请长按地址栏复制本页链接到电脑打开');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      document.execCommand = origExecCommand;
+      if (origClipboard) {
+        Object.defineProperty(navigator, 'clipboard', origClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      }
+    }
+  });
 });

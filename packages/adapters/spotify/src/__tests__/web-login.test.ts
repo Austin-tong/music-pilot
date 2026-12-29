@@ -410,6 +410,119 @@ describe('SpotifyWebLoginManager 防匿名误判、防早退与资源清理', ()
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(socket.closed).toBe(true);
   });
+
+  it('校验期间 WS 关闭且校验未通过时立即收敛为 expired 并清理资源', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-web-login-'));
+    tempDirs.push(dir);
+    const socket = new FakeCdpSocket();
+    const { handle, closeSpy } = makeBrowserHandle();
+    const deferred: { resolve: ((v: { valid: boolean; accountLabel: string | null; platformUserId: string | null; market: string | null }) => void) | null } = { resolve: null };
+
+    const manager = new SpotifyWebLoginManager({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      checkAuth: () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+      timeoutMs: 60_000,
+      nudgeDelayMs: 0
+    });
+
+    const state = await manager.startSession('u1');
+    socket.emit('open');
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r1',
+        request: {
+          url: 'https://api.spotify.com/v1/me',
+          headers: { Authorization: `Bearer ${ACCESS_TOKEN_1}`, Cookie: `sp_dc=${SP_DC}` }
+        }
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(manager.getSession('u1', state.sessionId)?.message).toContain('正在验证');
+
+    // finalizing 期间关闭窗口 -> 不立即中断，等待校验结果
+    socket.emit('close');
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 校验返回未通过 -> 立即收敛为 expired 并清理资源
+    deferred.resolve?.({ valid: false, accountLabel: null, platformUserId: null, market: null });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const after = manager.getSession('u1', state.sessionId);
+    expect(after?.status).toBe('expired');
+    expect(after?.message).toBe('浏览器窗口已关闭，登录尚未完成');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('上游临时网络异常仅冷却 3000ms，不永久拉黑凭据指纹，恢复后可重校成功', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-web-login-'));
+    tempDirs.push(dir);
+    const socket = new FakeCdpSocket();
+    const { handle, closeSpy } = makeBrowserHandle();
+    let nowMs = 1_000_000;
+    let calls = 0;
+
+    const manager = new SpotifyWebLoginManager({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      now: () => nowMs,
+      checkAuth: () => {
+        calls += 1;
+        if (calls === 1) {
+          return Promise.reject(new DomainError('UPSTREAM_ERROR', '临时网络抖动'));
+        }
+        return Promise.resolve({
+          valid: true,
+          accountLabel: 'Alice',
+          platformUserId: 'sp-alice',
+          market: 'US'
+        });
+      },
+      nudgeDelayMs: 0
+    });
+
+    const state = await manager.startSession('u1');
+    socket.emit('open');
+    const emitToken = (reqId: string) => {
+      socket.emitCdp({
+        method: 'Network.requestWillBeSent',
+        params: {
+          requestId: reqId,
+          request: {
+            url: 'https://api.spotify.com/v1/me',
+            headers: { Authorization: `Bearer ${ACCESS_TOKEN_1}`, Cookie: `sp_dc=${SP_DC}` }
+          }
+        }
+      });
+    };
+
+    emitToken('r1');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls).toBe(1);
+    expect(manager.getSession('u1', state.sessionId)?.status).toBe('waiting');
+
+    // 冷却期内（+1000ms）不重复触发
+    nowMs += 1_000;
+    emitToken('r2');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls).toBe(1);
+
+    // 超过 3000ms 冷却后允许重校并成功 confirmed
+    nowMs += 2_500;
+    emitToken('r3');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(calls).toBe(2);
+    expect(manager.getSession('u1', state.sessionId)?.status).toBe('confirmed');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('createSpotifyWebSessionRefresher 单飞互斥、失败冷却与过期处理', () => {
