@@ -13,6 +13,7 @@
 - `packages/adapters/{qishui,netease,qq,apple-music,spotify}`：来源只读与目标幂等适配器。
 - `scripts/local-start.mjs`：本机一键零配置启动入口（`npm start`）。
 - `.agents/skills/verify-music-pilot/`：隔离端到端验证脚本与用户视角功能地图。
+- `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`：项目长期取舍原则、产品目标与新需求实证调研入口。
 
 ## 3. 七条 Seam 边界铁律
 所有易变外部依赖必须通过 `packages/core/src/seams/` 下的 7 个接口访问：
@@ -37,4 +38,4 @@
 - `npm run build`
 - `npm test`
 
-SQLite 迁移入口：`npm run db:migrate`。端到端隔离验证见 `.agents/skills/verify-music-pilot/SKILL.md`。
+SQLite 迁移入口：`npm run db:migrate`。端到端隔离验证见 `.agents/skills/verify-music-pilot/SKILL.md`；长期取舍、产品目标与新需求实证调研见 `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`。
