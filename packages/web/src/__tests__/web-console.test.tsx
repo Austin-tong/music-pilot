@@ -934,7 +934,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url === '/v1/connections/qishui/qr/start') {
@@ -2450,7 +2458,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
@@ -2708,7 +2724,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url.includes('/import-history')) {
@@ -2801,7 +2825,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     await flushPromises();
     expect(importCalls[0]).toBe('/v1/connections/netease/import-history');
 
-    // 网易云 Sheet：BRIDGE_UNAVAILABLE 自动展开服务地址与手动凭证
+    // 网易云 Sheet：默认停在桌面「一键网页登录（推荐）」，切换「手机扫码登录」后若自定义桥返回 BRIDGE_UNAVAILABLE 自动展开高级设置
     const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
       a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
     ) as HTMLElement;
@@ -2809,7 +2833,17 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('尚未连上网易云连接服务');
+    expect(container.querySelector('#netease-bridge-url')).toBeNull();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('一键网页登录（推荐）');
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('手机扫码登录');
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('无法连上自定义连接桥');
     expect(container.querySelector('#netease-bridge-url')).not.toBeNull();
     // 底部断开按钮 + 原位确认条
     const neDisconnectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
@@ -3043,7 +3077,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
@@ -3122,7 +3164,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url === '/v1/connections/qq/web-login/start') {
@@ -3298,7 +3348,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 2) 打开网易云弹窗 -> 保存服务地址（PATCH 挂起）-> 关闭弹窗 -> PATCH 返回后不得重启扫码轮询
+    // 2) 打开网易云弹窗 -> 切到扫码并展开高级设置 -> 保存服务地址（PATCH 挂起）-> 关闭弹窗 -> PATCH 返回后不得重启扫码轮询
     const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
       a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
     ) as HTMLElement;
@@ -3306,6 +3356,22 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
+    if (!container.querySelector('#netease-bridge-url')) {
+      const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级设置')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        advBtn.click();
+      });
+      await flushPromises();
+    }
     const qrCallsBeforeSave = neteaseQrCalls.length;
     const bridgeInput = container.querySelector('#netease-bridge-url') as HTMLInputElement;
     await act(async () => {
@@ -3391,7 +3457,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       await flushPromises();
       if (!container.querySelector('#netease-bridge-url')) {
         const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
-          b.textContent?.includes('高级：服务地址与手动凭证')
+          b.textContent?.includes('高级设置')
         ) as HTMLButtonElement;
         await act(async () => {
           advBtn.click();
@@ -3510,9 +3576,16 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
     if (!container.querySelector('#netease-bridge-url')) {
       const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
-        b.textContent?.includes('高级：服务地址与手动凭证')
+        b.textContent?.includes('高级设置')
       ) as HTMLButtonElement;
       await act(async () => {
         advBtn.click();

@@ -300,12 +300,28 @@ export const qqImportHistorySchema = z.object({
 });
 
 export const neteaseQrStartRequestSchema = z.object({
-  bridgeBaseUrl: httpUrlSchema.optional()
+  bridgeBaseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '网易云桥接地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional()
 });
 
 export const neteaseConnectRequestSchema = z.object({
   cookie: nonEmptyText,
-  bridgeBaseUrl: httpUrlSchema.optional(),
+  bridgeBaseUrl: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === '' || /^https?:\/\/.+/.test(value),
+      '网易云桥接地址必须以 http:// 或 https:// 开头'
+    )
+    .nullable()
+    .optional(),
   likedPlaylistId: z.string().trim().min(1).nullable().optional()
 });
 

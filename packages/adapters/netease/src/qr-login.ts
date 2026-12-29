@@ -1,23 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import {
-  DEFAULT_NETEASE_BRIDGE_URL,
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   extractCookieFromSetCookieHeaders,
-  fetchWithBodyTimeout,
-  freshTimestamp,
   hasMusicUCookie,
   isNeteaseUnikey,
-  normalizeBridgeBaseUrl,
-  readSetCookieHeaders
+  normalizeBridgeBaseUrl
 } from './credentials.js';
+import {
+  createNeteaseTransport,
+  type NeteaseEmbeddedApi,
+  type NeteaseEmbeddedRequestFn,
+  type NeteaseTransport
+} from './transport.js';
 
 export const DEFAULT_NETEASE_QR_TTL_MS = 3 * 60_000;
 
 export interface NeteaseQrLoginSession {
   sessionId: string;
   unikey: string;
-  bridgeBaseUrl: string;
+  /** 显式配置的自定义外部桥地址；null 表示进程内内置直连 */
+  bridgeBaseUrl: string | null;
   qrUrl: string | null;
   qrImageDataUrl: string | null;
   createdAt: number;
@@ -40,7 +43,7 @@ export type NeteaseQrPollResult =
       status: 'confirmed';
       message: string;
       cookie: string;
-      bridgeBaseUrl: string;
+      bridgeBaseUrl: string | null;
     }
   | {
       status: 'expired';
@@ -52,8 +55,13 @@ export type NeteaseQrPollResult =
     };
 
 export interface NeteaseQrLoginOptions {
+  /** 测试注入 fetch：一旦注入即强制走 HTTP 桥 */
   fetchImpl?: typeof fetch;
-  defaultBridgeBaseUrl?: string;
+  /** 显式配置的自定义外部桥地址；缺省 / null 表示进程内内置直连（默认） */
+  defaultBridgeBaseUrl?: string | null;
+  /** 测试注入内置 api 模块（生产环境不传） */
+  embeddedApi?: NeteaseEmbeddedApi;
+  embeddedRequestFn?: NeteaseEmbeddedRequestFn;
   requestTimeoutMs?: number;
   rateLimitCooldownMs?: number;
   qrTtlMs?: number;
@@ -80,30 +88,29 @@ interface QrCheckPayload {
   cookie?: unknown;
 }
 
-function parseJsonObject<T>(bodyText: string, errorMessage: string): T {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(bodyText);
-  } catch {
+function parseJsonObject<T>(body: unknown, errorMessage: string): T {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new Error(errorMessage);
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(errorMessage);
-  }
-  return raw as T;
+  return body as T;
 }
 
 /**
- * 网易云音乐扫码登录客户端（面向本地 api-enhanced 桥，纯只读登录态获取）。
+ * 网易云音乐扫码登录客户端（纯只读登录态获取）。
  * 核心纪律：
+ * - 默认走进程内内置传输层直连官方接口，普通用户无需自建 / 另启任何 3000 端口连接桥；
+ *   仅当显式配置了自定义 bridgeBaseUrl（或测试注入 fetchImpl）时才走外部 HTTP 桥；
  * - 兼容标准 UUID unikey；
  * - 并发慢确认防重入，避免重复消费同一会话；
- * - 全程带防缓存 timestamp 与完整响应体超时控制（AbortController）；
+ * - HTTP 桥路径保留防缓存 timestamp 与完整响应体超时控制（AbortController）；
  * - 任何返回消息与错误绝不包含 cookie 原文。
  */
 export class NeteaseQrLoginClient {
   private readonly fetchImpl: typeof fetch;
-  private readonly defaultBridgeBaseUrl: string;
+  private readonly hasInjectedFetch: boolean;
+  private readonly defaultBridgeBaseUrl: string | null;
+  private readonly embeddedApi: NeteaseEmbeddedApi | undefined;
+  private readonly embeddedRequestFn: NeteaseEmbeddedRequestFn | undefined;
   private readonly requestTimeoutMs: number;
   private readonly rateLimitCooldownMs: number;
   private readonly qrTtlMs: number;
@@ -112,42 +119,54 @@ export class NeteaseQrLoginClient {
 
   constructor(options: NeteaseQrLoginOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.defaultBridgeBaseUrl = normalizeBridgeBaseUrl(
-      options.defaultBridgeBaseUrl ?? DEFAULT_NETEASE_BRIDGE_URL
-    );
+    this.hasInjectedFetch = options.fetchImpl !== undefined;
+    const rawDefaultBridge = options.defaultBridgeBaseUrl?.trim();
+    this.defaultBridgeBaseUrl =
+      rawDefaultBridge && rawDefaultBridge.length > 0
+        ? normalizeBridgeBaseUrl(rawDefaultBridge)
+        : null;
+    this.embeddedApi = options.embeddedApi;
+    this.embeddedRequestFn = options.embeddedRequestFn;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.rateLimitCooldownMs = options.rateLimitCooldownMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
     this.qrTtlMs = options.qrTtlMs ?? DEFAULT_NETEASE_QR_TTL_MS;
     this.now = options.now ?? (() => Date.now());
   }
 
-  async startQrLogin(bridgeBaseUrl?: string): Promise<NeteaseQrLoginSession> {
-    const resolvedBaseUrl = normalizeBridgeBaseUrl(bridgeBaseUrl ?? this.defaultBridgeBaseUrl);
+  private resolveBridgeBaseUrl(explicit?: string | null): string | null {
+    const trimmed = explicit?.trim();
+    if (trimmed && trimmed.length > 0) {
+      return normalizeBridgeBaseUrl(trimmed);
+    }
+    return this.defaultBridgeBaseUrl;
+  }
 
-    const keyUrl = new URL('/login/qr/key', resolvedBaseUrl);
-    keyUrl.searchParams.set('timestamp', String(freshTimestamp(this.now)));
+  private transportFor(bridgeBaseUrl: string | null): NeteaseTransport {
+    return createNeteaseTransport({
+      bridgeBaseUrl,
+      fetchImpl: this.hasInjectedFetch ? this.fetchImpl : undefined,
+      timeoutMs: this.requestTimeoutMs,
+      now: this.now,
+      embeddedApi: this.embeddedApi,
+      embeddedRequestFn: this.embeddedRequestFn
+    });
+  }
 
-    const keyRes = await fetchWithBodyTimeout(
-      this.fetchImpl,
-      keyUrl.toString(),
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Referer: 'https://music.163.com/',
-          'x-apicache-force-fetch': 'true'
-        }
-      },
-      this.requestTimeoutMs,
-      '网易云二维码 key 请求超时'
-    );
+  async startQrLogin(bridgeBaseUrl?: string | null): Promise<NeteaseQrLoginSession> {
+    const resolvedBaseUrl = this.resolveBridgeBaseUrl(bridgeBaseUrl);
+    const transport = this.transportFor(resolvedBaseUrl);
 
-    if (!keyRes.response.ok) {
-      throw new Error(`网易云二维码 key 申请失败（HTTP ${String(keyRes.response.status)}）`);
+    const keyResult = await transport.send({
+      path: '/login/qr/key',
+      timeoutMessage: '网易云二维码 key 请求超时'
+    });
+
+    if (keyResult.status < 200 || keyResult.status >= 300) {
+      throw new Error(`网易云二维码 key 申请失败（HTTP ${String(keyResult.status)}）`);
     }
 
     const keyPayload = parseJsonObject<QrKeyPayload>(
-      keyRes.bodyText,
+      keyResult.json,
       '网易云二维码 key 响应格式异常'
     );
     const unikey = keyPayload.data?.unikey;
@@ -155,32 +174,18 @@ export class NeteaseQrLoginClient {
       throw new Error('网易云未返回有效的 unikey');
     }
 
-    const createUrl = new URL('/login/qr/create', resolvedBaseUrl);
-    createUrl.searchParams.set('key', unikey.trim());
-    createUrl.searchParams.set('qrimg', 'true');
-    createUrl.searchParams.set('timestamp', String(freshTimestamp(this.now)));
+    const createResult = await transport.send({
+      path: '/login/qr/create',
+      query: { key: unikey.trim(), qrimg: 'true' },
+      timeoutMessage: '网易云二维码生成请求超时'
+    });
 
-    const createRes = await fetchWithBodyTimeout(
-      this.fetchImpl,
-      createUrl.toString(),
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Referer: 'https://music.163.com/',
-          'x-apicache-force-fetch': 'true'
-        }
-      },
-      this.requestTimeoutMs,
-      '网易云二维码生成请求超时'
-    );
-
-    if (!createRes.response.ok) {
-      throw new Error(`网易云二维码生成失败（HTTP ${String(createRes.response.status)}）`);
+    if (createResult.status < 200 || createResult.status >= 300) {
+      throw new Error(`网易云二维码生成失败（HTTP ${String(createResult.status)}）`);
     }
 
     const createPayload = parseJsonObject<QrCreatePayload>(
-      createRes.bodyText,
+      createResult.json,
       '网易云二维码生成响应格式异常'
     );
     const rawQrUrl =
@@ -245,26 +250,15 @@ export class NeteaseQrLoginClient {
     session: NeteaseQrLoginSession,
     currentTime: number
   ): Promise<NeteaseQrPollResult> {
-    const checkUrl = new URL('/login/qr/check', session.bridgeBaseUrl);
-    checkUrl.searchParams.set('key', session.unikey);
-    checkUrl.searchParams.set('timestamp', String(freshTimestamp(this.now)));
+    const transport = this.transportFor(session.bridgeBaseUrl);
 
-    let res: { response: Response; bodyText: string };
+    let result: Awaited<ReturnType<NeteaseTransport['send']>>;
     try {
-      res = await fetchWithBodyTimeout(
-        this.fetchImpl,
-        checkUrl.toString(),
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            Referer: 'https://music.163.com/',
-            'x-apicache-force-fetch': 'true'
-          }
-        },
-        this.requestTimeoutMs,
-        '网易云扫码状态查询超时'
-      );
+      result = await transport.send({
+        path: '/login/qr/check',
+        query: { key: session.unikey },
+        timeoutMessage: '网易云扫码状态查询超时'
+      });
     } catch {
       return {
         status: 'failed',
@@ -272,7 +266,7 @@ export class NeteaseQrLoginClient {
       };
     }
 
-    if (res.response.status === 429) {
+    if (result.status === 429) {
       session.cooldownUntil = currentTime + this.rateLimitCooldownMs;
       return {
         status: 'waiting',
@@ -282,16 +276,16 @@ export class NeteaseQrLoginClient {
       };
     }
 
-    if (!res.response.ok) {
+    if (result.status < 200 || result.status >= 300) {
       return {
         status: 'failed',
-        message: `网易云扫码轮询失败（HTTP ${String(res.response.status)}）`
+        message: `网易云扫码轮询失败（HTTP ${String(result.status)}）`
       };
     }
 
     let payload: QrCheckPayload;
     try {
-      payload = parseJsonObject<QrCheckPayload>(res.bodyText, '网易云扫码状态响应格式异常');
+      payload = parseJsonObject<QrCheckPayload>(result.json, '网易云扫码状态响应格式异常');
     } catch {
       return {
         status: 'failed',
@@ -321,7 +315,7 @@ export class NeteaseQrLoginClient {
     const bodyCookie = typeof payload.cookie === 'string' ? payload.cookie.trim() : '';
     const cookie = hasMusicUCookie(bodyCookie)
       ? bodyCookie
-      : extractCookieFromSetCookieHeaders(readSetCookieHeaders(res.response.headers));
+      : extractCookieFromSetCookieHeaders(result.setCookie);
 
     if (!hasMusicUCookie(cookie)) {
       return {
