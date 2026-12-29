@@ -34,9 +34,16 @@ export {
   type SpotifyTokenResult
 } from './oauth.js';
 export {
+  DEFAULT_SPOTIFY_ACCOUNT_ATTRIBUTES_HASH,
+  DEFAULT_SPOTIFY_ADD_TO_LIBRARY_HASH,
+  DEFAULT_SPOTIFY_PATHFINDER_URL,
+  DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH,
   DEFAULT_SPOTIFY_SEARCH_LIMIT,
+  DEFAULT_SPOTIFY_SEARCH_TRACKS_HASH,
+  SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE,
   addSpotifyTrackToLibrary,
   checkSpotifyAuth,
+  mapPathfinderTrackToCatalogTrack,
   mapSpotifyTrackToCatalogTrack,
   searchSpotifyCatalog,
   type SpotifyProtocolOptions

@@ -10,7 +10,10 @@ import {
   type AuthCheckResult,
   type TargetCatalogTrack
 } from '../../../core/src/index.js';
-import type { SpotifyAnyRequestContext } from './credentials.js';
+import type {
+  SpotifyAnyRequestContext,
+  SpotifyWebSessionRequestContext
+} from './credentials.js';
 import {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
   parseRetryAfterMs,
@@ -24,8 +27,15 @@ export const DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH =
   '08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0';
 export const DEFAULT_SPOTIFY_ACCOUNT_ATTRIBUTES_HASH =
   '01805c22bd969e0b50158df8de742772f9f6b8c8dc8fd3ba874431f153acec0c';
+export const DEFAULT_SPOTIFY_SEARCH_TRACKS_HASH =
+  'b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751';
+export const DEFAULT_SPOTIFY_ADD_TO_LIBRARY_HASH =
+  '896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148';
+export const SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE =
+  'Spotify 网页接口签名已更新（PERSISTED_QUERY_NOT_FOUND），请重新登录以刷新接口签名';
 const DEFAULT_SPOTIFY_API_ORIGIN = 'https://api.spotify.com';
 const MARKET_CODE_RE = /^[A-Za-z]{2}$/;
+const TRACK_URI_PREFIX = 'spotify:track:';
 
 export interface SpotifyProtocolOptions {
   fetchImpl?: SpotifyFetch;
@@ -234,6 +244,8 @@ export async function querySpotifyPathfinderProfile(
 } | {
   status: 'unauthorized';
 } | {
+  status: 'hash_mismatch';
+} | {
   status: 'unavailable';
 }> {
   const url = input.pathfinderUrl ?? DEFAULT_SPOTIFY_PATHFINDER_URL;
@@ -242,16 +254,12 @@ export async function querySpotifyPathfinderProfile(
     1,
     Math.trunc(input.timeoutMs ?? DEFAULT_SPOTIFY_TIMEOUT_MS)
   );
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${input.accessToken}`,
-    'client-token': input.clientToken,
-    'app-platform': input.appPlatform ?? 'WebPlayer',
-    'Content-Type': 'application/json',
-    Accept: 'application/json'
-  };
-  if (input.spotifyAppVersion) {
-    headers['spotify-app-version'] = input.spotifyAppVersion;
-  }
+  const headers = buildPathfinderHeaders({
+    accessToken: input.accessToken,
+    clientToken: input.clientToken,
+    appPlatform: input.appPlatform,
+    spotifyAppVersion: input.spotifyAppVersion
+  });
 
   const profileQuery = input.profileQuery ?? {
     sha256Hash: DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH,
@@ -294,6 +302,9 @@ export async function querySpotifyPathfinderProfile(
       return { status: 'unavailable' };
     }
     const profileJson: unknown = await profileRes.json();
+    if (isPersistedQueryNotFoundPayload(profileJson)) {
+      return { status: 'hash_mismatch' };
+    }
     const profile = parsePathfinderProfileResponse(profileJson);
     if (!profile) {
       return { status: 'unavailable' };
@@ -340,13 +351,222 @@ export async function querySpotifyPathfinderProfile(
   }
 }
 
+function isPersistedQueryNotFoundPayload(raw: unknown): boolean {
+  if (!isRecord(raw) || !Array.isArray(raw['errors'])) {
+    return false;
+  }
+  for (const entry of raw['errors']) {
+    if (!isRecord(entry)) {
+      continue;
+    }
+    const message = asNonEmptyString(entry['message']) ?? '';
+    const extensions = isRecord(entry['extensions']) ? entry['extensions'] : null;
+    const code = extensions ? (asNonEmptyString(extensions['code']) ?? '') : '';
+    if (
+      /PersistedQueryNotFound|PERSISTED_QUERY_NOT_FOUND/i.test(message) ||
+      /PersistedQueryNotFound|PERSISTED_QUERY_NOT_FOUND/i.test(code)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shouldUsePathfinder(
+  ctx: SpotifyAnyRequestContext,
+  resolved: { pathfinderUrl?: string }
+): ctx is SpotifyWebSessionRequestContext & { clientToken: string } {
+  if (ctx.authMode !== 'web_session' || !ctx.clientToken) {
+    return false;
+  }
+  return (
+    resolved.pathfinderUrl !== undefined ||
+    ctx.apiBaseUrl.replace(/\/+$/, '') === DEFAULT_SPOTIFY_API_ORIGIN
+  );
+}
+
+function buildPathfinderHeaders(input: {
+  accessToken: string;
+  clientToken: string;
+  appPlatform?: string;
+  spotifyAppVersion?: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${input.accessToken}`,
+    'client-token': input.clientToken,
+    'app-platform': input.appPlatform ?? 'WebPlayer',
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  };
+  if (input.spotifyAppVersion) {
+    headers['spotify-app-version'] = input.spotifyAppVersion;
+  }
+  return headers;
+}
+
+function extractTrackIdFromUri(uri: string | null): string | null {
+  if (!uri || !uri.startsWith(TRACK_URI_PREFIX)) {
+    return null;
+  }
+  return asNonEmptyString(uri.slice(TRACK_URI_PREFIX.length));
+}
+
+function toSpotifyTrackUri(catalogTrackId: string): string {
+  return catalogTrackId.startsWith(TRACK_URI_PREFIX)
+    ? catalogTrackId
+    : `${TRACK_URI_PREFIX}${catalogTrackId}`;
+}
+
+function parsePathfinderArtworkUrl(albumNode: Record<string, unknown> | null): string | null {
+  if (!albumNode) {
+    return null;
+  }
+  const coverArt = isRecord(albumNode['coverArt']) ? albumNode['coverArt'] : null;
+  const sources =
+    coverArt && Array.isArray(coverArt['sources']) ? coverArt['sources'] : null;
+  if (!sources) {
+    return null;
+  }
+  return parseSpotifyArtworkUrl({ images: sources });
+}
+
+/**
+ * 将 Spotify Pathfinder `searchTracks` 的单条 track item 映射为标准 TargetCatalogTrack。
+ *
+ * 真实响应路径（2026 Web Player）：
+ * `data.searchV2.tracksV2.items[i].item.data`
+ */
+export function mapPathfinderTrackToCatalogTrack(
+  entry: unknown
+): TargetCatalogTrack | null {
+  if (!isRecord(entry)) {
+    return null;
+  }
+  const itemNode = isRecord(entry['item']) ? entry['item'] : entry;
+  const data = isRecord(itemNode['data']) ? itemNode['data'] : itemNode;
+
+  const uri = asNonEmptyString(data['uri']);
+  const catalogTrackId = asNonEmptyString(data['id']) ?? extractTrackIdFromUri(uri);
+  const title = asNonEmptyString(data['name']);
+  if (!catalogTrackId || !title) {
+    return null;
+  }
+
+  const artistsNode = isRecord(data['artists']) ? data['artists'] : null;
+  const rawArtistItems =
+    artistsNode && Array.isArray(artistsNode['items']) ? artistsNode['items'] : [];
+  const artistNames: string[] = [];
+  for (const artistEntry of rawArtistItems) {
+    if (!isRecord(artistEntry)) {
+      continue;
+    }
+    const profile = isRecord(artistEntry['profile']) ? artistEntry['profile'] : null;
+    const name = profile ? asNonEmptyString(profile['name']) : null;
+    if (name) {
+      artistNames.push(name);
+    }
+  }
+  if (artistNames.length === 0) {
+    return null;
+  }
+
+  const albumNode = isRecord(data['albumOfTrack']) ? data['albumOfTrack'] : null;
+  const album = albumNode ? asNonEmptyString(albumNode['name']) : null;
+  const artworkUrl = parsePathfinderArtworkUrl(albumNode);
+  const dateNode =
+    albumNode && isRecord(albumNode['date']) ? albumNode['date'] : null;
+  const rawYear = dateNode?.['year'];
+  const releaseYear =
+    typeof rawYear === 'number' &&
+    Number.isInteger(rawYear) &&
+    rawYear >= 1900 &&
+    rawYear <= 2100
+      ? rawYear
+      : null;
+
+  return {
+    platform: 'spotify',
+    catalogTrackId,
+    title,
+    artist: artistNames.join(', '),
+    album,
+    releaseYear,
+    isrc: null,
+    url: `https://open.spotify.com/track/${catalogTrackId}`,
+    artworkUrl,
+    variantKind: detectVariantKind(title, album)
+  };
+}
+
+async function executePathfinderQuery(
+  ctx: SpotifyWebSessionRequestContext & { clientToken: string },
+  resolved: {
+    fetchImpl: SpotifyFetch;
+    timeoutMs: number;
+    pathfinderUrl?: string;
+  },
+  operationName: string,
+  defaultHash: string,
+  variables: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const url = resolved.pathfinderUrl ?? DEFAULT_SPOTIFY_PATHFINDER_URL;
+  const sha256Hash = ctx.pathfinderHashes?.[operationName] ?? defaultHash;
+  const headers = buildPathfinderHeaders({
+    accessToken: ctx.accessToken,
+    clientToken: ctx.clientToken,
+    appPlatform: ctx.appPlatform,
+    spotifyAppVersion: ctx.spotifyAppVersion
+  });
+
+  return executeSpotifyRequest(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        operationName,
+        variables,
+        extensions: {
+          persistedQuery: {
+            version: 1,
+            sha256Hash
+          }
+        }
+      })
+    },
+    resolved,
+    async (response) => {
+      if (!response.ok) {
+        throw mapHttpError(response.status, response.headers.get('retry-after'));
+      }
+      const rawText = await response.text();
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        throw new DomainError('UPSTREAM_ERROR', 'Spotify Pathfinder 响应格式无效');
+      }
+      if (!isRecord(decoded)) {
+        throw new DomainError('UPSTREAM_ERROR', 'Spotify Pathfinder 响应格式无效');
+      }
+      if (isPersistedQueryNotFoundPayload(decoded)) {
+        throw new DomainError(
+          'UPSTREAM_ERROR',
+          SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+        );
+      }
+      return decoded;
+    }
+  );
+}
+
 /**
  * 统一执行带完整响应体超时控制的 Spotify Web API 请求。
  * 任何异常均为脱敏固定文案，绝不包含 Token、请求头或上游原始响应体。
  */
 async function executeSpotifyRequest<T>(
   url: string,
-  init: { method: 'GET' | 'PUT'; headers: Record<string, string>; body?: string },
+  init: { method: 'GET' | 'PUT' | 'POST'; headers: Record<string, string>; body?: string },
   options: Required<Pick<SpotifyProtocolOptions, 'fetchImpl' | 'timeoutMs'>>,
   handler: (response: Response) => Promise<T>
 ): Promise<T> {
@@ -494,6 +714,55 @@ export async function checkSpotifyAuth(
   options?: SpotifyProtocolOptions
 ): Promise<AuthCheckResult> {
   const resolved = resolveProtocolOptions(options);
+
+  // web_session 模式下优先直接走 Pathfinder profileAttributes，避免每次先白撞 api.spotify.com/v1/me 触发 429
+  if (shouldUsePathfinder(ctx, resolved)) {
+    try {
+      const pf = await querySpotifyPathfinderProfile({
+        accessToken: ctx.accessToken,
+        clientToken: ctx.clientToken,
+        appPlatform: ctx.appPlatform,
+        spotifyAppVersion: ctx.spotifyAppVersion,
+        profileQuery: ctx.pathfinderHashes?.['profileAttributes']
+          ? { sha256Hash: ctx.pathfinderHashes['profileAttributes'], version: 1 }
+          : undefined,
+        accountQuery: ctx.pathfinderHashes?.['accountAttributes']
+          ? { sha256Hash: ctx.pathfinderHashes['accountAttributes'], version: 1 }
+          : undefined,
+        pathfinderUrl: resolved.pathfinderUrl,
+        fetchImpl: resolved.fetchImpl,
+        timeoutMs: resolved.timeoutMs
+      });
+      if (pf.status === 'ok') {
+        return {
+          valid: true,
+          accountLabel: pf.profile.accountLabel,
+          platformUserId: pf.profile.platformUserId,
+          expiresAt: ctx.expiresAt
+        };
+      }
+      if (pf.status === 'unauthorized') {
+        return {
+          valid: false,
+          accountLabel: null,
+          platformUserId: null,
+          expiresAt: null,
+          reason: 'Spotify 授权已过期或无权限'
+        };
+      }
+      if (pf.status === 'hash_mismatch') {
+        throw new DomainError(
+          'UPSTREAM_ERROR',
+          SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+        );
+      }
+    } catch (error) {
+      if (error instanceof DomainError) {
+        throw error;
+      }
+    }
+  }
+
   const url = `${ctx.apiBaseUrl}/v1/me`;
 
   return executeSpotifyRequest(
@@ -598,6 +867,45 @@ export async function searchSpotifyCatalog(
   }
 
   const resolved = resolveProtocolOptions(options);
+
+  if (shouldUsePathfinder(ctx, resolved)) {
+    const decoded = await executePathfinderQuery(
+      ctx,
+      resolved,
+      'searchTracks',
+      DEFAULT_SPOTIFY_SEARCH_TRACKS_HASH,
+      {
+        searchTerm: trimmedQuery,
+        offset: 0,
+        limit: resolved.searchLimit,
+        numberOfTopResults: resolved.searchLimit,
+        includePreReleases: false,
+        includeAlbumPreReleases: false,
+        includeAudiobooks: true,
+        includeAuthors: true,
+        includeEpisodeContentRatingsV2: true
+      }
+    );
+
+    const data = isRecord(decoded['data']) ? decoded['data'] : null;
+    const searchV2 = data && isRecord(data['searchV2']) ? data['searchV2'] : null;
+    const tracksV2 =
+      searchV2 && isRecord(searchV2['tracksV2']) ? searchV2['tracksV2'] : null;
+    const items =
+      tracksV2 && Array.isArray(tracksV2['items']) ? tracksV2['items'] : null;
+    if (!items || items.length === 0) {
+      return [];
+    }
+    const tracks: TargetCatalogTrack[] = [];
+    for (const item of items) {
+      const mapped = mapPathfinderTrackToCatalogTrack(item);
+      if (mapped) {
+        tracks.push(mapped);
+      }
+    }
+    return tracks;
+  }
+
   const params = new URLSearchParams({
     q: trimmedQuery,
     type: 'track',
@@ -663,6 +971,29 @@ export async function addSpotifyTrackToLibrary(
   }
 
   const resolved = resolveProtocolOptions(options);
+
+  if (shouldUsePathfinder(ctx, resolved)) {
+    const uri = toSpotifyTrackUri(trimmedId);
+    const decoded = await executePathfinderQuery(
+      ctx,
+      resolved,
+      'addToLibrary',
+      DEFAULT_SPOTIFY_ADD_TO_LIBRARY_HASH,
+      {
+        libraryItemUris: [uri],
+        interactionId: null
+      }
+    );
+    if (Array.isArray(decoded['errors']) && decoded['errors'].length > 0) {
+      throw new DomainError('UPSTREAM_ERROR', 'Spotify Pathfinder 写入曲库失败');
+    }
+    return {
+      added: true,
+      alreadyPresent: false,
+      catalogTrackId: trimmedId
+    };
+  }
+
   const url = `${ctx.apiBaseUrl}/v1/me/tracks`;
 
   return executeSpotifyRequest(

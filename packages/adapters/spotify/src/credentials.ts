@@ -76,6 +76,12 @@ export const spotifyWebSessionCredentialsSchema = z.object({
   spDc: z.string().trim().min(1, 'spDc 不能为空').optional(),
   market: spotifyMarketSchema.optional(),
   apiBaseUrl: httpUrlSchema.optional(),
+  /** Web Player 请求头元数据（非密钥），用于 Pathfinder 通道保持与官方网页一致。 */
+  appPlatform: z.string().trim().min(1).optional(),
+  /** Web Player 版本元数据（非密钥）。 */
+  spotifyAppVersion: z.string().trim().min(1).optional(),
+  /** 动态捕获的 Pathfinder persistedQuery 哈希映射（抗哈希轮换）。 */
+  pathfinderHashes: z.record(z.string(), z.string().trim().min(1)).optional(),
   /**
    * 去敏后的目标账号身份摘要（由服务端写入）。
    */
@@ -113,12 +119,18 @@ export interface SpotifyWebSessionRequestContext {
   authMode: typeof SPOTIFY_AUTH_MODE_WEB_SESSION;
   accessToken: string;
   expiresAt: number;
-  /** Web Player 应用级令牌：存在时请求 api.spotify.com 附带 client-token 头。 */
+  /** Web Player 应用级令牌：存在时请求附带 client-token 头。 */
   clientToken?: string;
   /** 已登录 Cookie（仅用于无头续期判定登录态，不随请求发送）。 */
   spDc?: string;
   market?: string;
   apiBaseUrl: string;
+  /** Web Player 请求头元数据（非密钥）。 */
+  appPlatform?: string;
+  /** Web Player 版本元数据（非密钥）。 */
+  spotifyAppVersion?: string;
+  /** 动态捕获的 Pathfinder persistedQuery 哈希映射。 */
+  pathfinderHashes?: Record<string, string>;
   /** 去敏后的目标账号身份摘要（透传保留，保证令牌轮换后仍能识别同账号）。 */
   platformAccountIdentity?: string;
 }
@@ -147,7 +159,7 @@ function stripTrailingSlash(url: string): string {
 function serializeWebSessionCredentials(
   credentials: SpotifyWebSessionCredentials
 ): string {
-  const payload: Record<string, string | number> = {
+  const payload: Record<string, string | number | Record<string, string>> = {
     authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
     accessToken: credentials.accessToken,
     expiresAt: credentials.expiresAt
@@ -163,6 +175,18 @@ function serializeWebSessionCredentials(
   }
   if (credentials.apiBaseUrl !== undefined) {
     payload['apiBaseUrl'] = stripTrailingSlash(credentials.apiBaseUrl);
+  }
+  if (credentials.appPlatform !== undefined) {
+    payload['appPlatform'] = credentials.appPlatform;
+  }
+  if (credentials.spotifyAppVersion !== undefined) {
+    payload['spotifyAppVersion'] = credentials.spotifyAppVersion;
+  }
+  if (
+    credentials.pathfinderHashes !== undefined &&
+    Object.keys(credentials.pathfinderHashes).length > 0
+  ) {
+    payload['pathfinderHashes'] = credentials.pathfinderHashes;
   }
   if (credentials.platformAccountIdentity !== undefined) {
     payload['platformAccountIdentity'] = credentials.platformAccountIdentity;
@@ -259,6 +283,15 @@ export function parseSpotifyCredentials(
     }
     if (parsedWeb.data.market !== undefined) {
       webCtx.market = parsedWeb.data.market;
+    }
+    if (parsedWeb.data.appPlatform !== undefined) {
+      webCtx.appPlatform = parsedWeb.data.appPlatform;
+    }
+    if (parsedWeb.data.spotifyAppVersion !== undefined) {
+      webCtx.spotifyAppVersion = parsedWeb.data.spotifyAppVersion;
+    }
+    if (parsedWeb.data.pathfinderHashes !== undefined) {
+      webCtx.pathfinderHashes = parsedWeb.data.pathfinderHashes;
     }
     if (parsedWeb.data.platformAccountIdentity !== undefined) {
       webCtx.platformAccountIdentity = parsedWeb.data.platformAccountIdentity;

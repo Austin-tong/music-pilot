@@ -6,13 +6,16 @@ import {
   AesGcmSecretCipher,
   AuthExpiredError,
   DomainError,
+  RateLimitedError,
   type DecryptedPlatformAccount
 } from '../../../../core/src/index.js';
 import {
   SPOTIFY_AUTH_MODE_WEB_SESSION,
+  SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE,
   SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE,
   SpotifyTargetAdapter,
   SpotifyWebLoginManager,
+  addSpotifyTrackToLibrary,
   checkSpotifyAuth,
   createSpotifyWebSessionRefresher,
   isAllowedSpotifyHost,
@@ -915,6 +918,214 @@ describe('2026 Web Player Pathfinder 兜底与 HTTP 429 回归', () => {
     expect(authCheck.valid).toBe(true);
     expect(authCheck.platformUserId).toBe('acc-pf-001');
     expect(authCheck.accountLabel).toBe('PfUser');
+    // checkSpotifyAuth 在 web_session 下优先直连 Pathfinder，不会先撞 /v1/me
+    const calledUrls = (fetchImpl as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(calledUrls.filter((u) => u.endsWith('/v1/me'))).toHaveLength(1);
+  });
+
+  it('web_session 全闭环：searchTracks 与 addToLibrary 走 Pathfinder（libraryItemUris）并保留抗哈希轮换语义', async () => {
+    const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const body = JSON.parse(rawBody) as Record<string, unknown>;
+        requests.push({ url, headers, body });
+
+        if (body['operationName'] === 'searchTracks') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: {
+                  searchV2: {
+                    tracksV2: {
+                      items: [
+                        {
+                          item: {
+                            __typename: 'TrackResponseWrapper',
+                            data: {
+                              __typename: 'Track',
+                              id: '3AJwUDP919kvQ9QcozQPxg',
+                              uri: 'spotify:track:3AJwUDP919kvQ9QcozQPxg',
+                              name: 'Yellow',
+                              artists: { items: [{ profile: { name: 'Coldplay' } }] },
+                              albumOfTrack: {
+                                name: 'Parachutes',
+                                coverArt: {
+                                  sources: [
+                                    { width: 64, height: 64, url: 'https://i.scdn.co/64' },
+                                    { width: 300, height: 300, url: 'https://i.scdn.co/300' }
+                                  ]
+                                }
+                              },
+                              duration: { totalMilliseconds: 266773 }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }
+        if (body['operationName'] === 'addToLibrary') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ data: { addToLibrary: {} } }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+          );
+        }
+        return Promise.resolve(new Response('unexpected', { status: 500 }));
+      }
+    );
+
+    const ctx = {
+      authMode: SPOTIFY_AUTH_MODE_WEB_SESSION as 'web_session',
+      accessToken: ACCESS_TOKEN_1,
+      clientToken: CLIENT_TOKEN,
+      appPlatform: 'WebPlayer',
+      spotifyAppVersion: '1.3.17.498.ga5baf2f840cf',
+      pathfinderHashes: {
+        searchTracks: 'custom-search-hash',
+        addToLibrary: 'custom-add-hash'
+      },
+      expiresAt: Date.now() + 3_600_000,
+      apiBaseUrl: 'https://api.spotify.test'
+    };
+
+    const tracks = await searchSpotifyCatalog(ctx, 'Coldplay Yellow', {
+      fetchImpl,
+      pathfinderUrl: 'https://api-partner.spotify.test/pathfinder/v2/query',
+      searchLimit: 5
+    });
+    expect(tracks).toEqual([
+      {
+        platform: 'spotify',
+        catalogTrackId: '3AJwUDP919kvQ9QcozQPxg',
+        title: 'Yellow',
+        artist: 'Coldplay',
+        album: 'Parachutes',
+        releaseYear: null,
+        isrc: null,
+        url: 'https://open.spotify.com/track/3AJwUDP919kvQ9QcozQPxg',
+        artworkUrl: 'https://i.scdn.co/300',
+        variantKind: 'original'
+      }
+    ]);
+
+    const addRes = await addSpotifyTrackToLibrary(ctx, '3AJwUDP919kvQ9QcozQPxg', {
+      fetchImpl,
+      pathfinderUrl: 'https://api-partner.spotify.test/pathfinder/v2/query'
+    });
+    expect(addRes).toEqual({
+      added: true,
+      alreadyPresent: false,
+      catalogTrackId: '3AJwUDP919kvQ9QcozQPxg'
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.headers.get('client-token')).toBe(CLIENT_TOKEN);
+    expect(requests[0]?.headers.get('app-platform')).toBe('WebPlayer');
+    expect(requests[0]?.headers.get('spotify-app-version')).toBe('1.3.17.498.ga5baf2f840cf');
+    expect(requests[0]?.body['extensions']).toEqual({
+      persistedQuery: { version: 1, sha256Hash: 'custom-search-hash' }
+    });
+    expect(requests[1]?.body['variables']).toEqual({
+      libraryItemUris: ['spotify:track:3AJwUDP919kvQ9QcozQPxg'],
+      interactionId: null
+    });
+    expect(requests[1]?.body['extensions']).toEqual({
+      persistedQuery: { version: 1, sha256Hash: 'custom-add-hash' }
+    });
+  });
+
+  it('PERSISTED_QUERY_NOT_FOUND 抛结构化 UPSTREAM_ERROR，绝不误报 AuthExpiredError；401 与 429 正确映射', async () => {
+    const ctx = {
+      authMode: SPOTIFY_AUTH_MODE_WEB_SESSION as 'web_session',
+      accessToken: ACCESS_TOKEN_1,
+      clientToken: CLIENT_TOKEN,
+      expiresAt: Date.now() + 3_600_000,
+      apiBaseUrl: 'https://api.spotify.test'
+    };
+    const pathfinderUrl = 'https://api-partner.spotify.test/pathfinder/v2/query';
+
+    // 1) PERSISTED_QUERY_NOT_FOUND -> UPSTREAM_ERROR，不是 AuthExpiredError
+    const hashFetch: typeof globalThis.fetch = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            errors: [{ message: 'PersistedQueryNotFound', extensions: { code: 'PERSISTED_QUERY_NOT_FOUND' } }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+
+    await expect(
+      checkSpotifyAuth(ctx, { fetchImpl: hashFetch, pathfinderUrl })
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+    });
+    await expect(
+      searchSpotifyCatalog(ctx, 'Yellow', { fetchImpl: hashFetch, pathfinderUrl })
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+    });
+    await expect(
+      addSpotifyTrackToLibrary(ctx, '3AJwUDP919kvQ9QcozQPxg', {
+        fetchImpl: hashFetch,
+        pathfinderUrl
+      })
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+    });
+
+    // 2) HTTP 401 -> AuthExpiredError / checkSpotifyAuth valid:false
+    const unauthFetch: typeof globalThis.fetch = () =>
+      Promise.resolve(new Response('unauthorized', { status: 401 }));
+    expect((await checkSpotifyAuth(ctx, { fetchImpl: unauthFetch, pathfinderUrl })).valid).toBe(false);
+    await expect(
+      searchSpotifyCatalog(ctx, 'Yellow', { fetchImpl: unauthFetch, pathfinderUrl })
+    ).rejects.toBeInstanceOf(AuthExpiredError);
+    await expect(
+      addSpotifyTrackToLibrary(ctx, '3AJwUDP919kvQ9QcozQPxg', {
+        fetchImpl: unauthFetch,
+        pathfinderUrl
+      })
+    ).rejects.toBeInstanceOf(AuthExpiredError);
+
+    // 3) HTTP 429 -> RateLimitedError 且遵守 Retry-After
+    const rlFetch: typeof globalThis.fetch = () =>
+      Promise.resolve(
+        new Response('rate limited', { status: 429, headers: { 'retry-after': '17' } })
+      );
+    let caughtSearch: unknown;
+    try {
+      await searchSpotifyCatalog(ctx, 'Yellow', { fetchImpl: rlFetch, pathfinderUrl });
+    } catch (e) {
+      caughtSearch = e;
+    }
+    expect(caughtSearch).toBeInstanceOf(RateLimitedError);
+    expect((caughtSearch as RateLimitedError).retryAfterMs).toBe(17_000);
+
+    let caughtAdd: unknown;
+    try {
+      await addSpotifyTrackToLibrary(ctx, '3AJwUDP919kvQ9QcozQPxg', {
+        fetchImpl: rlFetch,
+        pathfinderUrl
+      });
+    } catch (e) {
+      caughtAdd = e;
+    }
+    expect(caughtAdd).toBeInstanceOf(RateLimitedError);
+    expect((caughtAdd as RateLimitedError).retryAfterMs).toBe(17_000);
   });
 
   it('HTTP 429 无 Pathfinder 可用时，提示限流中并遵守 Retry-After 退避', async () => {

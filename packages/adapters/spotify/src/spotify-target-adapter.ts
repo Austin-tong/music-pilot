@@ -177,6 +177,20 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     if (refreshed.spDc !== undefined) {
       nextCtx.spDc = refreshed.spDc;
     }
+    const nextAppPlatform = refreshed.appPlatform ?? currentCtx.appPlatform;
+    if (nextAppPlatform !== undefined) {
+      nextCtx.appPlatform = nextAppPlatform;
+    }
+    const nextSpotifyAppVersion =
+      refreshed.spotifyAppVersion ?? currentCtx.spotifyAppVersion;
+    if (nextSpotifyAppVersion !== undefined) {
+      nextCtx.spotifyAppVersion = nextSpotifyAppVersion;
+    }
+    const nextPathfinderHashes =
+      refreshed.pathfinderHashes ?? currentCtx.pathfinderHashes;
+    if (nextPathfinderHashes !== undefined) {
+      nextCtx.pathfinderHashes = nextPathfinderHashes;
+    }
     const nextMarket = refreshed.market ?? currentCtx.market;
     if (nextMarket !== undefined) {
       nextCtx.market = nextMarket;
@@ -198,6 +212,15 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     }
     if (nextCtx.market !== undefined) {
       persistedPayload.market = nextCtx.market;
+    }
+    if (nextCtx.appPlatform !== undefined) {
+      persistedPayload.appPlatform = nextCtx.appPlatform;
+    }
+    if (nextCtx.spotifyAppVersion !== undefined) {
+      persistedPayload.spotifyAppVersion = nextCtx.spotifyAppVersion;
+    }
+    if (nextCtx.pathfinderHashes !== undefined) {
+      persistedPayload.pathfinderHashes = nextCtx.pathfinderHashes;
     }
     persistedPayload.apiBaseUrl = nextCtx.apiBaseUrl;
     // 令牌轮换属于同账号续期，必须透传身份摘要以免后续换绑误判为「换账号」

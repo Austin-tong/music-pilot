@@ -28,6 +28,7 @@ import {
   type SpotifyFetch
 } from './oauth.js';
 import {
+  SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE,
   parsePathfinderAccountMarket,
   parsePathfinderProfileResponse,
   querySpotifyPathfinderProfile,
@@ -1475,6 +1476,12 @@ export async function verifySpotifyWebSession(
         if (pf.status === 'unauthorized') {
           return invalid;
         }
+        if (pf.status === 'hash_mismatch') {
+          throw new DomainError(
+            'UPSTREAM_ERROR',
+            SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+          );
+        }
       }
       throw new RateLimitedError(
         parseRetryAfterMs(response.headers.get('retry-after')),
@@ -1952,6 +1959,22 @@ export class SpotifyWebLoginManager {
     if (checkResult.market) {
       credentials.market = checkResult.market;
     }
+    if (candidate.appPlatform) {
+      credentials.appPlatform = candidate.appPlatform;
+    }
+    if (candidate.spotifyAppVersion) {
+      credentials.spotifyAppVersion = candidate.spotifyAppVersion;
+    }
+    const collectedHashes: Record<string, string> = {};
+    if (candidate.profileQuery?.sha256Hash) {
+      collectedHashes['profileAttributes'] = candidate.profileQuery.sha256Hash;
+    }
+    if (candidate.accountQuery?.sha256Hash) {
+      collectedHashes['accountAttributes'] = candidate.accountQuery.sha256Hash;
+    }
+    if (Object.keys(collectedHashes).length > 0) {
+      credentials.pathfinderHashes = collectedHashes;
+    }
     credentials.apiBaseUrl = this.apiBaseUrl;
 
     if (this.onConfirmedFn) {
@@ -2045,6 +2068,9 @@ export interface SpotifyWebSessionRefreshResult {
   clientToken?: string;
   spDc?: string;
   market?: string;
+  appPlatform?: string;
+  spotifyAppVersion?: string;
+  pathfinderHashes?: Record<string, string>;
   apiBaseUrl: string;
   accountLabel: string | null;
   platformUserId: string | null;
@@ -2261,6 +2287,22 @@ export function createSpotifyWebSessionRefresher(
                   }
                   if (candidate.spDc) {
                     refreshed.spDc = candidate.spDc;
+                  }
+                  if (candidate.appPlatform) {
+                    refreshed.appPlatform = candidate.appPlatform;
+                  }
+                  if (candidate.spotifyAppVersion) {
+                    refreshed.spotifyAppVersion = candidate.spotifyAppVersion;
+                  }
+                  const refreshHashes: Record<string, string> = {};
+                  if (candidate.profileQuery?.sha256Hash) {
+                    refreshHashes['profileAttributes'] = candidate.profileQuery.sha256Hash;
+                  }
+                  if (candidate.accountQuery?.sha256Hash) {
+                    refreshHashes['accountAttributes'] = candidate.accountQuery.sha256Hash;
+                  }
+                  if (Object.keys(refreshHashes).length > 0) {
+                    refreshed.pathfinderHashes = refreshHashes;
                   }
                   const market = check.market ?? input.market;
                   if (market) {
