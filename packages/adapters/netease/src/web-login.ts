@@ -32,7 +32,8 @@ const DEVTOOLS_PORT_MTIME_TOLERANCE_MS = 10;
 const WS_RETRY_WINDOW_MS = 3_000;
 const WS_RETRY_DELAY_MS = 200;
 const MAX_WS_CONNECT_RETRIES = 5;
-const RATE_LIMIT_BACKOFF_MS = 15_000;
+const TRANSIENT_ERROR_COOLDOWN_MS = 3_000;
+const TERMINAL_SESSION_TTL_MS = 60_000;
 
 export type NeteaseWebLoginSessionStatus = 'waiting' | 'confirmed' | 'expired' | 'failed';
 export type NeteaseWebLoginStage =
@@ -603,10 +604,12 @@ interface InternalSession {
   cdp: SimpleCdpClient | null;
   pollTimer: ReturnType<typeof setTimeout> | null;
   expireTimer: ReturnType<typeof setTimeout> | null;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
   abortController: AbortController;
   failedFingerprints: Set<string>;
   verifyingInFlight: boolean;
   rateLimitUntil: number;
+  transientCooldownUntil: number;
   settled: boolean;
 }
 
@@ -697,10 +700,12 @@ export class NeteaseWebLoginManager {
       cdp: null,
       pollTimer: null,
       expireTimer: null,
+      cleanupTimer: null,
       abortController,
       failedFingerprints: new Set(),
       verifyingInFlight: false,
       rateLimitUntil: 0,
+      transientCooldownUntil: 0,
       settled: false
     };
     this.sessions.set(sessionId, session);
@@ -809,12 +814,32 @@ export class NeteaseWebLoginManager {
   }
 
   async closeAll(): Promise<void> {
-    const targets = [...this.sessions.values()].filter((session) => !session.settled);
+    const targets = [...this.sessions.values()];
     await Promise.all(
       targets.map((session) =>
-        this.finalizeSession(session, 'expired', 'expired', '服务关闭，已取消登录窗口')
+        session.settled
+          ? Promise.resolve()
+          : this.finalizeSession(session, 'expired', 'expired', '服务关闭，已取消登录窗口')
       )
     );
+    for (const session of targets) {
+      if (session.cleanupTimer !== null) {
+        clearTimeout(session.cleanupTimer);
+        session.cleanupTimer = null;
+      }
+      session.failedFingerprints.clear();
+    }
+    this.sessions.clear();
+  }
+
+  private isBrowserGone(session: InternalSession): boolean {
+    if (session.browser?.isAlive && !session.browser.isAlive()) {
+      return true;
+    }
+    if (session.cdp?.isClosed()) {
+      return true;
+    }
+    return false;
   }
 
   private scheduleNextPoll(session: InternalSession, delayMs = this.pollIntervalMs): void {
@@ -843,7 +868,7 @@ export class NeteaseWebLoginManager {
       );
       return;
     }
-    if (session.browser?.isAlive && !session.browser.isAlive()) {
+    if (this.isBrowserGone(session)) {
       await this.finalizeSession(
         session,
         'expired',
@@ -852,16 +877,11 @@ export class NeteaseWebLoginManager {
       );
       return;
     }
-    if (session.cdp?.isClosed()) {
-      await this.finalizeSession(
-        session,
-        'expired',
-        'expired',
-        '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
-      );
-      return;
-    }
-    if (session.verifyingInFlight || this.now() < session.rateLimitUntil) {
+    if (
+      session.verifyingInFlight ||
+      this.now() < session.rateLimitUntil ||
+      this.now() < session.transientCooldownUntil
+    ) {
       this.scheduleNextPoll(session);
       return;
     }
@@ -928,6 +948,15 @@ export class NeteaseWebLoginManager {
       if (session.settled) {
         return;
       }
+      if (this.isBrowserGone(session)) {
+        await this.finalizeSession(
+          session,
+          'expired',
+          'expired',
+          '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
+        );
+        return;
+      }
 
       if (this.onConfirmed) {
         const accepted = await this.onConfirmed(
@@ -940,9 +969,18 @@ export class NeteaseWebLoginManager {
           },
           {
             initialSnapshot: session.initialSnapshot,
-            isStillActive: () => !session.settled
+            isStillActive: () => !session.settled && !this.isBrowserGone(session)
           }
         );
+        if (this.isBrowserGone(session)) {
+          await this.finalizeSession(
+            session,
+            'expired',
+            'expired',
+            '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
+          );
+          return;
+        }
         if (accepted === false) {
           await this.finalizeSession(
             session,
@@ -960,25 +998,35 @@ export class NeteaseWebLoginManager {
       if (session.settled) {
         return;
       }
+      if (this.isBrowserGone(session)) {
+        await this.finalizeSession(
+          session,
+          'expired',
+          'expired',
+          '未完成网易云网页登录，可重新尝试或切换为手机扫码登录'
+        );
+        return;
+      }
       if (error instanceof RateLimitedError) {
-        session.rateLimitUntil = this.now() + Math.min(error.retryAfterMs, RATE_LIMIT_BACKOFF_MS);
+        // 尊重上游完整的 retryAfterMs，不人为截断
+        session.rateLimitUntil = this.now() + Math.max(1_000, error.retryAfterMs);
         session.stage = 'awaiting_login';
         session.message = '请求稍快，将在稍后自动重试验证登录状态';
         this.scheduleNextPoll(session);
         return;
       }
       if (error instanceof AuthExpiredError) {
-        // 旧失效 Cookie 校验未通过：记录指纹并继续等待，绝不早退关窗！
+        // 仅在明确鉴权拒绝（valid === false / AuthExpiredError）时记入失败指纹去重，绝不早退关窗！
         session.failedFingerprints.add(fp);
         session.stage = 'awaiting_login';
         session.message = '检测到旧登录态已失效，请在弹出的网易云音乐窗口重新登录';
         this.scheduleNextPoll(session);
         return;
       }
-      // 网络抖动等临时错误同样记录并继续等待，避免闪退打断用户登录
-      session.failedFingerprints.add(fp);
+      // 503 / 超时 / 网络瞬断绝不永久拉黑有效 Cookie 指纹：进入 3s 短冷却后允许自动恢复重校
+      session.transientCooldownUntil = this.now() + TRANSIENT_ERROR_COOLDOWN_MS;
       session.stage = 'awaiting_login';
-      session.message = '暂未验证通过，请完成登录后稍候，或改用手机扫码登录';
+      session.message = '网络或服务暂时波动，将在稍后自动重试验证';
       this.scheduleNextPoll(session);
     } finally {
       session.verifyingInFlight = false;
@@ -998,6 +1046,10 @@ export class NeteaseWebLoginManager {
     session.status = status;
     session.stage = stage;
     session.message = message;
+    session.verifyingInFlight = false;
+    session.rateLimitUntil = 0;
+    session.transientCooldownUntil = 0;
+    session.failedFingerprints.clear();
     session.abortController.abort();
     if (session.pollTimer !== null) {
       clearTimeout(session.pollTimer);
@@ -1016,6 +1068,13 @@ export class NeteaseWebLoginManager {
     session.browser = null;
     if (browser) {
       await browser.close().catch(() => undefined);
+    }
+    if (session.cleanupTimer === null) {
+      session.cleanupTimer = setTimeout(() => {
+        session.cleanupTimer = null;
+        this.sessions.delete(session.sessionId);
+      }, TERMINAL_SESSION_TTL_MS);
+      session.cleanupTimer.unref?.();
     }
   }
 }

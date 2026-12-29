@@ -769,11 +769,24 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       throw new RateLimitedError(retryAfterMs, '网易云请求触发限流，已按退避策略延后重试');
     }
 
-    if (result.status === 401 || result.status === 403 || result.status === 301) {
+    if (result.status === 401 || result.status === 403 || result.status === 301 || result.status === 302) {
       throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
     }
 
     if (result.status < 200 || result.status >= 300) {
+      // 兼容部分桥 / 内置库将 -460 包装为 400、或将 429/301/401/403 包装为 502 的情形
+      if (result.json && typeof result.json === 'object' && !Array.isArray(result.json)) {
+        const bodyCode = (result.json as { code?: unknown }).code;
+        if (typeof bodyCode === 'number' && Number.isFinite(bodyCode)) {
+          if (RATE_LIMIT_CODES.has(bodyCode)) {
+            const retryAfterMs = parseRetryAfterMs(result.retryAfter, this.defaultRetryAfterMs);
+            throw new RateLimitedError(retryAfterMs, '网易云平台风控限流，已按退避策略延后重试');
+          }
+          if (AUTH_EXPIRED_CODES.has(bodyCode)) {
+            throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
+          }
+        }
+      }
       throw new DomainError('UPSTREAM_ERROR', `网易云只读请求失败（HTTP ${String(result.status)}）`);
     }
 

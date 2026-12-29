@@ -201,6 +201,82 @@ describe('Netease transport seam', () => {
       expect(poll.cookie).toContain('MUSIC_U=embedded_qr_token_xyz');
     }
   });
+
+  it('回归 P2-1：模拟 util/request.js 包装的 status=400(-460) / status=502(429/401/403/timeout) 准确映射', async () => {
+    const rejectAnswer = (answer: { status: number; body: Record<string, unknown> }) =>
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- 模拟 @neteasecloudmusicapienhanced/api 对非 200 状态以 answer 对象 reject
+      Promise.reject(answer);
+    const wrappedApi = createFakeEmbeddedApi({
+      likelist: () =>
+        rejectAnswer({ status: 400, body: { code: -460, msg: 'Cheating' } }),
+      user_playlist: () =>
+        rejectAnswer({ status: 502, body: { code: 429, msg: 'too many requests' } }),
+      login_status: () =>
+        rejectAnswer({ status: 502, body: { code: 401, msg: 'unauthorized' } }),
+      song_detail: () =>
+        rejectAnswer({ status: 502, body: { msg: 'timeout of 10000ms exceeded' } }),
+      login_qr_key: () =>
+        Promise.resolve({
+          status: 200,
+          body: { code: 200, data: { unikey: '12345678-1234-1234-1234-1234567890cd' } }
+        }),
+      login_qr_create: () =>
+        Promise.resolve({
+          status: 200,
+          body: { code: 200, data: { qrurl: 'https://music.163.com/login?k=1' } }
+        }),
+      login_qr_check: () =>
+        rejectAnswer({ status: 502, body: { code: 429, msg: 'rate limited' } })
+    });
+
+    const adapter = new NeteaseSourceAdapter({
+      embeddedApi: wrappedApi,
+      embeddedRequestFn: () => Promise.resolve({})
+    });
+    const fakeAccount = {
+      id: 'acc-p2-1',
+      userId: 'u-1',
+      platform: 'netease' as const,
+      status: 'connected' as const,
+      credentials: JSON.stringify({
+        cookie: 'MUSIC_U=wrapped_secret_token',
+        uid: '999',
+        bridgeBaseUrl: null
+      }),
+      cursor: null,
+      lastVerifiedAt: Date.now(),
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+
+    await expect(adapter.fetchLikesSince(fakeAccount, null)).rejects.toBeInstanceOf(
+      RateLimitedError
+    );
+    await expect(adapter.verifyCookie('MUSIC_U=wrapped_secret_token')).rejects.toBeInstanceOf(
+      AuthExpiredError
+    );
+
+    const transport = new EmbeddedNeteaseTransport({
+      api: wrappedApi,
+      requestFn: () => Promise.resolve({})
+    });
+    await expect(transport.send({ path: '/song/detail', query: { ids: '1' } })).rejects.toMatchObject({
+      code: 'UPSTREAM_TIMEOUT'
+    } satisfies Partial<DomainError>);
+    const wrapped429 = await transport.send({ path: '/user/playlist', query: { uid: '1' } });
+    expect(wrapped429.status).toBe(429);
+
+    const qrClient = new NeteaseQrLoginClient({
+      embeddedApi: wrappedApi,
+      embeddedRequestFn: () => Promise.resolve({})
+    });
+    const session = await qrClient.startQrLogin(null);
+    const poll = await qrClient.pollQrLogin(session);
+    expect(poll.status).toBe('waiting');
+    if (poll.status === 'waiting') {
+      expect(poll.cooling).toBe(true);
+    }
+  });
 });
 
 describe('NeteaseWebLoginManager', () => {
@@ -330,5 +406,137 @@ describe('NeteaseWebLoginManager', () => {
     const cancelled = await manager.cancelSession('user-b', started.sessionId);
     expect(cancelled?.status).toBe('expired');
     expect(browserClosed).toBe(true);
+    await manager.closeAll();
+    expect(manager.getSession('user-b', started.sessionId)).toBeNull();
+  });
+
+  it('回归 P1-2：503 瞬断不拉黑有效 Cookie 指纹，3 秒冷却后恢复重校成功；RateLimitedError 尊重完整 60s 退避', async () => {
+    let fakeNow = 1_000_000;
+    let verifyAttempt = 0;
+    let browserClosed = false;
+    const manager = new NeteaseWebLoginManager({
+      dataDir: '/tmp/music-pilot-nonexistent-test-dir',
+      pollIntervalMs: 30,
+      timeoutMs: 120_000,
+      now: () => fakeNow,
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () =>
+        Promise.resolve({
+          pid: 22222,
+          wsEndpoint: 'ws://127.0.0.1:1/devtools/browser/fake',
+          isAlive: () => !browserClosed,
+          close: () => {
+            browserClosed = true;
+            return Promise.resolve();
+          }
+        }),
+      createWebSocket: () =>
+        new FakeCdpWebSocket(() => [
+          { name: 'MUSIC_U', value: 'valid_but_transient_503', domain: 'music.163.com' }
+        ]),
+      verifyCookie: (_cookie, bridgeBaseUrl) => {
+        verifyAttempt += 1;
+        if (verifyAttempt === 1) {
+          return Promise.reject(new DomainError('UPSTREAM_ERROR', 'HTTP 503'));
+        }
+        return Promise.resolve({ uid: '77', nickname: '恢复成功', bridgeBaseUrl });
+      }
+    });
+
+    const session = await manager.startSession('user-c');
+    await new Promise((r) => setTimeout(r, 650));
+    expect(verifyAttempt).toBe(1);
+    expect(manager.getSession('user-c', session.sessionId)?.status).toBe('waiting');
+    expect(manager.getSession('user-c', session.sessionId)?.message).toContain('暂时波动');
+    expect(browserClosed).toBe(false);
+
+    // 推进时钟越过 3000ms 瞬断冷却
+    fakeNow += 3_100;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(verifyAttempt).toBe(2);
+    expect(manager.getSession('user-c', session.sessionId)?.status).toBe('confirmed');
+    expect(browserClosed).toBe(true);
+    await manager.closeAll();
+
+    // 验证 RateLimitedError 60s 退避不被截断为 15s
+    let rlNow = 2_000_000;
+    let rlAttempts = 0;
+    const rlManager = new NeteaseWebLoginManager({
+      dataDir: '/tmp/music-pilot-nonexistent-test-dir',
+      pollIntervalMs: 30,
+      timeoutMs: 120_000,
+      now: () => rlNow,
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () =>
+        Promise.resolve({
+          pid: 22223,
+          wsEndpoint: 'ws://127.0.0.1:1/devtools/browser/fake',
+          isAlive: () => true,
+          close: () => Promise.resolve()
+        }),
+      createWebSocket: () =>
+        new FakeCdpWebSocket(() => [
+          { name: 'MUSIC_U', value: 'valid_rl_cookie', domain: 'music.163.com' }
+        ]),
+      verifyCookie: (_cookie, bridgeBaseUrl) => {
+        rlAttempts += 1;
+        if (rlAttempts === 1) {
+          return Promise.reject(new RateLimitedError(60_000, 'rate limited'));
+        }
+        return Promise.resolve({ uid: '88', nickname: '限流恢复', bridgeBaseUrl });
+      }
+    });
+    const rlSession = await rlManager.startSession('user-rl');
+    await new Promise((r) => setTimeout(r, 650));
+    expect(rlAttempts).toBe(1);
+    rlNow += 20_000;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(rlAttempts).toBe(1);
+    rlNow += 45_000;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(rlAttempts).toBe(2);
+    expect(rlManager.getSession('user-rl', rlSession.sessionId)?.status).toBe('confirmed');
+    await rlManager.closeAll();
+  });
+
+  it('回归 P1-2：校验中用户关窗立刻收敛为 expired 并清理', async () => {
+    let alive = true;
+    let resolveVerify: ((value: { uid: string; nickname: string; bridgeBaseUrl: string | null }) => void) | null = null;
+    const manager = new NeteaseWebLoginManager({
+      dataDir: '/tmp/music-pilot-nonexistent-test-dir',
+      pollIntervalMs: 30,
+      timeoutMs: 10_000,
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () =>
+        Promise.resolve({
+          pid: 33333,
+          wsEndpoint: 'ws://127.0.0.1:1/devtools/browser/fake',
+          isAlive: () => alive,
+          close: () => {
+            alive = false;
+            return Promise.resolve();
+          }
+        }),
+      createWebSocket: () =>
+        new FakeCdpWebSocket(() => [
+          { name: 'MUSIC_U', value: 'cookie_during_close', domain: 'music.163.com' }
+        ]),
+      verifyCookie: () =>
+        new Promise((resolve) => {
+          resolveVerify = resolve;
+        })
+    });
+
+    const session = await manager.startSession('user-close');
+    await new Promise((r) => setTimeout(r, 600));
+    expect(resolveVerify).not.toBeNull();
+    alive = false;
+    const fn = resolveVerify as
+      | ((value: { uid: string; nickname: string; bridgeBaseUrl: string | null }) => void)
+      | null;
+    fn?.({ uid: '1', nickname: 'late', bridgeBaseUrl: null });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(manager.getSession('user-close', session.sessionId)?.status).toBe('expired');
+    await manager.closeAll();
   });
 });

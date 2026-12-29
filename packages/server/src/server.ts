@@ -1290,6 +1290,30 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             ? null
             : normalizeBridgeBaseUrl(body.neteaseBridgeUrl.trim())
     });
+    // 若用户显式更新/清空了网易云桥地址，同步更新已保存账号凭据中的 bridgeBaseUrl，
+    // 确保 verify、扫码启动与后续同步拉取全部即时切回内置直连（null）或新桥地址。
+    if (body.neteaseBridgeUrl !== undefined) {
+      const existingNetease = deps.vaultStore.getAccount(userId, 'netease');
+      if (existingNetease) {
+        const parsedNetease = parseNeteaseCredentials(existingNetease.credentials);
+        if (parsedNetease && (parsedNetease.bridgeBaseUrl ?? null) !== (updated.neteaseBridgeUrl ?? null)) {
+          const nextPlaintext = serializeNeteaseCredentials({
+            ...parsedNetease,
+            bridgeBaseUrl: updated.neteaseBridgeUrl ?? null
+          });
+          deps.vaultStore.saveAccount({
+            id: existingNetease.id,
+            userId: existingNetease.userId,
+            platform: existingNetease.platform,
+            status: existingNetease.status,
+            plaintextCredentials: nextPlaintext,
+            cursor: existingNetease.cursor,
+            lastVerifiedAt: existingNetease.lastVerifiedAt,
+            now: Date.now()
+          });
+        }
+      }
+    }
     const llmConfig = llmGatewayController.getPublicConfig(userId);
     const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
     return reply.send({
@@ -3008,10 +3032,6 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   app.post('/v1/connections/netease/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(neteaseQrStartRequestSchema.safeParse(request.body ?? {}));
-    const existing = deps.vaultStore.getAccount(userId, 'netease');
-    const existingBridgeUrl = existing
-      ? parseNeteaseCredentials(existing.credentials)?.bridgeBaseUrl ?? null
-      : null;
     const savedBridgeUrl = deps.vaultStore.getUserSettings(userId).neteaseBridgeUrl?.trim() || null;
     const rawExplicitBody =
       body.bridgeBaseUrl === undefined
@@ -3019,8 +3039,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         : body.bridgeBaseUrl === null || body.bridgeBaseUrl.trim() === ''
           ? null
           : body.bridgeBaseUrl.trim();
-    const bridgeBaseUrl =
-      rawExplicitBody !== undefined ? rawExplicitBody : (savedBridgeUrl ?? existingBridgeUrl ?? null);
+    // 仅以请求显式传入值或当前平台设置为准；平台设置已清空为 null 时绝不回退到旧账号凭据里的旧桥地址
+    const bridgeBaseUrl = rawExplicitBody !== undefined ? rawExplicitBody : savedBridgeUrl;
 
     // 首次 await 之前捕获连接代次
     const startEpoch = getPlatformEpoch(userId, 'netease');
@@ -3324,10 +3344,25 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotCredentials = account.credentials;
     const startEpoch = getPlatformEpoch(userId, 'netease');
 
+    // 以当前平台设置为准：若用户已清空自定义桥地址，探测时即时切回内置直连（null）
+    const effectiveBridgeUrl = resolveEffectiveNeteaseBridgeUrl(userId);
+    const parsedAccountCreds = parseNeteaseCredentials(account.credentials);
+    const probeCredentials =
+      parsedAccountCreds && (parsedAccountCreds.bridgeBaseUrl ?? null) !== effectiveBridgeUrl
+        ? serializeNeteaseCredentials({
+            ...parsedAccountCreds,
+            bridgeBaseUrl: effectiveBridgeUrl
+          })
+        : account.credentials;
+    const probeAccount =
+      probeCredentials === account.credentials
+        ? account
+        : { ...account, credentials: probeCredentials };
+
     let valid = false;
     let accountLabel: string | null = null;
     try {
-      const checkResult = await neteaseSourceAdapter.checkAuth(account);
+      const checkResult = await neteaseSourceAdapter.checkAuth(probeAccount);
       valid = checkResult.valid;
       accountLabel = checkResult.accountLabel;
     } catch (error) {
@@ -3381,12 +3416,20 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const now = Date.now();
+    const latestParsedCreds = parseNeteaseCredentials(latest.credentials);
+    const credentialsToPersist =
+      latestParsedCreds && (latestParsedCreds.bridgeBaseUrl ?? null) !== effectiveBridgeUrl
+        ? serializeNeteaseCredentials({
+            ...latestParsedCreds,
+            bridgeBaseUrl: effectiveBridgeUrl
+          })
+        : latest.credentials;
     const updated = deps.vaultStore.saveAccount({
       id: latest.id,
       userId: latest.userId,
       platform: latest.platform,
       status: valid ? 'connected' : 'expired',
-      plaintextCredentials: latest.credentials,
+      plaintextCredentials: credentialsToPersist,
       cursor: latest.cursor,
       lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
       now

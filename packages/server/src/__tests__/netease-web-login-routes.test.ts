@@ -7,7 +7,11 @@ import {
   SyncPipeline
 } from '../../../core/src/index.js';
 import {
+  NeteaseQrLoginClient,
+  NeteaseSourceAdapter,
   NeteaseWebLoginManager,
+  parseNeteaseCredentials,
+  serializeNeteaseCredentials,
   type NeteaseWebLoginPublicState
 } from '../../../adapters/netease/src/index.js';
 import { createServer } from '../server.js';
@@ -155,5 +159,113 @@ describe('Netease web-login routes & default embedded settings', () => {
     });
     expect(disconnectRes.statusCode).toBe(200);
     expect(sessions.get(secondId)?.state.status).toBe('expired');
+  });
+
+  it('回归 P1-1：清空自定义桥地址后，qr/start、已存账号凭据与 verify 均真正切回内置直连（null）', async () => {
+    const store = new SqliteVaultStore({
+      dbPath: ':memory:',
+      cipher: createTestCipher()
+    });
+    const resolver = new DefaultTrackResolver({ vaultStore: store });
+    const syncPipeline = new SyncPipeline({
+      vaultStore: store,
+      trackResolver: resolver,
+      entitlementGate: new OpenSourceEntitlementGate()
+    });
+
+    const qrBridgeSeen: Array<string | null | undefined> = [];
+    const verifyBridgeSeen: Array<string | null | undefined> = [];
+
+    const fakeQrClient = {
+      startQrLogin(bridgeBaseUrl?: string | null) {
+        qrBridgeSeen.push(bridgeBaseUrl);
+        return Promise.resolve({
+          sessionId: `qr-${qrBridgeSeen.length}`,
+          unikey: '12345678-1234-1234-1234-1234567890ef',
+          bridgeBaseUrl: bridgeBaseUrl ?? null,
+          qrUrl: 'https://music.163.com/login?k=test',
+          qrImageDataUrl: null,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          cooldownUntil: 0
+        });
+      }
+    } as unknown as NeteaseQrLoginClient;
+
+    const fakeAdapter = {
+      id: 'netease',
+      checkAuth(account: { credentials: string }) {
+        const creds = parseNeteaseCredentials(account.credentials);
+        verifyBridgeSeen.push(creds?.bridgeBaseUrl ?? null);
+        return Promise.resolve({
+          valid: true,
+          accountLabel: '测试用户',
+          expiresAt: null
+        });
+      }
+    } as unknown as NeteaseSourceAdapter;
+
+    const app = createServer({
+      vaultStore: store,
+      syncPipeline,
+      neteaseQrClient: fakeQrClient,
+      neteaseSourceAdapter: fakeAdapter,
+      defaultUserId: 'user-p1-1',
+      staticDir: null
+    });
+    closers.push(async () => {
+      await app.close();
+      store.close();
+    });
+
+    // 1. 先配置自定义外部桥并保存一个绑定该旧桥的账号
+    await app.inject({
+      method: 'PATCH',
+      url: '/v1/settings',
+      payload: { neteaseBridgeUrl: 'http://127.0.0.1:4999' }
+    });
+    store.saveAccount({
+      userId: 'user-p1-1',
+      platform: 'netease',
+      status: 'connected',
+      plaintextCredentials: serializeNeteaseCredentials({
+        cookie: 'MUSIC_U=existing_user_cookie',
+        uid: '10086',
+        bridgeBaseUrl: 'http://127.0.0.1:4999'
+      }),
+      cursor: null,
+      lastVerifiedAt: Date.now(),
+      now: Date.now()
+    });
+
+    // 2. 清空自定义桥地址 -> 保存为 null
+    const clearRes = await app.inject({
+      method: 'PATCH',
+      url: '/v1/settings',
+      payload: { neteaseBridgeUrl: null }
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json<{ neteaseBridgeUrl: string | null }>().neteaseBridgeUrl).toBeNull();
+
+    // 已保存账号的凭据应已同步切回 null
+    const updatedAcc = store.getAccount('user-p1-1', 'netease');
+    expect(parseNeteaseCredentials(updatedAcc?.credentials ?? '')?.bridgeBaseUrl).toBeNull();
+
+    // 3. 未传 bridgeBaseUrl 发起扫码 -> 必须走 null（内置直连），绝不回退旧桥
+    const qrRes = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/netease/qr/start',
+      payload: {}
+    });
+    expect(qrRes.statusCode).toBe(200);
+    expect(qrBridgeSeen[0]).toBeNull();
+
+    // 4. verify 已有账号 -> 必须以 null（内置直连）探测
+    const verifyRes = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/netease/verify'
+    });
+    expect(verifyRes.statusCode).toBe(200);
+    expect(verifyBridgeSeen[0]).toBeNull();
   });
 });

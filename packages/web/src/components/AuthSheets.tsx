@@ -2593,16 +2593,16 @@ export function NeteaseAuthSheet({
     }, 3000);
   };
 
-  const startQr = async (showToast = false, overrideBridgeUrl?: string) => {
+  const startQr = async (showToast = false, overrideBridgeUrl?: string | null) => {
     const attemptId = nextQrAttempt();
     setBusy(true);
     setBridgeUnavailable(false);
     setQrState('waiting');
     setStatusMessage('正在获取网易云音乐登录二维码...');
-    const targetBridge = (overrideBridgeUrl ?? bridgeUrlInput).trim();
+    const targetBridge = (overrideBridgeUrl === undefined ? bridgeUrlInput : (overrideBridgeUrl ?? '')).trim();
     try {
       const session = await api.startNeteaseQr(
-        targetBridge ? { bridgeBaseUrl: targetBridge } : {}
+        targetBridge ? { bridgeBaseUrl: targetBridge } : { bridgeBaseUrl: null }
       );
       if (qrAttemptIdRef.current !== attemptId) return;
       setQrSession(session);
@@ -2677,8 +2677,12 @@ export function NeteaseAuthSheet({
       } catch (err) {
         if (webAttemptIdRef.current !== attemptId) return;
         stopWebPolling();
-        webSessionIdRef.current = null;
-        setWebSessionId(null);
+        // 瞬断（如 502/503/504 或网络抖动）保留 webSessionIdRef，确保用户按 Esc / 关闭弹窗时仍能补发 DELETE 取消清理
+        const isTerminalMissing = err instanceof ApiError && err.status === 404;
+        if (isTerminalMissing) {
+          webSessionIdRef.current = null;
+          setWebSessionId(null);
+        }
         setWebStep('error');
         setWebError(
           err instanceof ApiError
@@ -2838,7 +2842,7 @@ export function NeteaseAuthSheet({
       await onConnected();
       if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
       if (isMobile || desktopMode === 'qr') {
-        await startQr(false, trimmed);
+        await startQr(false, trimmed || null);
       }
     } catch (err) {
       if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;

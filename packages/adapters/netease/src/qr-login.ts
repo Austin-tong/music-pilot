@@ -266,11 +266,15 @@ export class NeteaseQrLoginClient {
       };
     }
 
-    if (result.status === 429) {
+    const payloadCode =
+      result.json && typeof result.json === 'object' && !Array.isArray(result.json)
+        ? (result.json as { code?: unknown }).code
+        : undefined;
+    if (result.status === 429 || payloadCode === 429 || payloadCode === -460) {
       session.cooldownUntil = currentTime + this.rateLimitCooldownMs;
       return {
         status: 'waiting',
-        message: '网易云扫码请求触发 HTTP 429，已进入冷却期',
+        message: '网易云扫码请求触发限流，已进入冷却期',
         retryAfterMs: this.rateLimitCooldownMs,
         cooling: true
       };

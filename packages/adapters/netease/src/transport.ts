@@ -358,13 +358,47 @@ function isAbortLikeError(value: unknown): boolean {
   return value.name === 'AbortError' || value.name === 'TimeoutError' || code === 'ECONNABORTED';
 }
 
-function normalizeEmbeddedResult(raw: unknown): NeteaseTransportResult {
+const EMBEDDED_RATE_LIMIT_CODES = new Set([429, -460]);
+const EMBEDDED_AUTH_EXPIRED_CODES = new Set([301, 302, 401, 403]);
+
+function isEmbeddedTimeoutAnswer(status: number, body: unknown): boolean {
+  if (status === 504 || status === 408) {
+    return true;
+  }
+  if (!isRecord(body)) {
+    return false;
+  }
+  const code = body['code'];
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || code === 'ERR_CANCELED') {
+    return true;
+  }
+  const msg = typeof body['msg'] === 'string' ? body['msg'] : typeof body['message'] === 'string' ? body['message'] : '';
+  return status === 502 && /timeout|timed out|aborted/i.test(msg);
+}
+
+function normalizeEmbeddedResult(raw: unknown, timeoutMessage?: string): NeteaseTransportResult {
   const record = isRecord(raw) ? raw : {};
   const hasBody = 'body' in record;
   const body = hasBody ? record['body'] : raw;
   const rawStatus = record['status'];
-  const status =
+  let status =
     typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : 200;
+
+  if (isEmbeddedTimeoutAnswer(status, body)) {
+    throw new DomainError('UPSTREAM_TIMEOUT', timeoutMessage ?? '网易云内置直连请求超时');
+  }
+
+  // @neteasecloudmusicapienhanced/api 的 util/request.js 会将 -460 包装为 status=400，
+  // 将 Axios 拒绝的 401/403/429 包装为 status=502；此处结合 body.code 归一化状态码。
+  if (isRecord(body) && typeof body['code'] === 'number' && Number.isFinite(body['code'])) {
+    const bodyCode = body['code'];
+    if (EMBEDDED_RATE_LIMIT_CODES.has(bodyCode)) {
+      status = 429;
+    } else if (EMBEDDED_AUTH_EXPIRED_CODES.has(bodyCode)) {
+      status = bodyCode;
+    }
+  }
+
   const cookieField = record['cookie'];
   let setCookie: string[] = [];
   if (Array.isArray(cookieField)) {
@@ -442,7 +476,7 @@ export class EmbeddedNeteaseTransport implements NeteaseTransport {
       }
     }
 
-    return normalizeEmbeddedResult(raw);
+    return normalizeEmbeddedResult(raw, request.timeoutMessage);
   }
 }
 
