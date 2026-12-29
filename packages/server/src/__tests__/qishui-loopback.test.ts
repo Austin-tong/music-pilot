@@ -535,7 +535,19 @@ describe('L3 离线回环：Mock 汽水 HTTP + 真实 Fastify + 临时 SQLite + 
           anchorTrackIds: ['A', 'B', 'C'], establishedAt: 1 })
       });
       const original = read();
-      expect(await connect()).toBe(mode === 'qr' ? 'failed' : 409);
+      if (mode === 'qr') {
+        const start = await app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+        const { sessionId } = start.json<{ sessionId: string }>();
+        const conflictRes = await app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+        expect(conflictRes.statusCode).toBe(409);
+        const body = conflictRes.json<{ error: { code: string; recoveryToken?: string } }>();
+        expect(body.error.code).toBe('ACCOUNT_IDENTITY_UNVERIFIED');
+        expect(typeof body.error.recoveryToken).toBe('string');
+        expect(conflictRes.body).not.toContain('fresh');
+        expect(conflictRes.body).not.toContain('legacy');
+      } else {
+        expect(await connect()).toBe(409);
+      }
       expect(read()).toEqual(original);
       legacyStatus = 503;
       expect(await connect()).toBe(mode === 'qr' ? 'failed' : 502);

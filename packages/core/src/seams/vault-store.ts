@@ -142,6 +142,7 @@ export interface VaultStore {
   saveAccount(input: SaveAccountInput): PlatformAccount;
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
   listAccounts(userId: string): PlatformAccount[];
+  deleteAccount?(userId: string, platform: PlatformId): boolean;
   getUserSettings(userId: string): UserSettings;
   getDecryptedLlmSettings?(userId: string): DecryptedLlmSettings;
   updateUserSettings(input: UpdateUserSettingsInput): UserSettings;

@@ -614,6 +614,7 @@ export function ConnectionsView({
         open={activeSheet === 'qs'}
         api={api}
         isMobile={isMobile}
+        connected={qishui?.status === 'connected'}
         onClose={() => setActiveSheet('')}
         onConnected={onRefreshConnections}
         onToast={onToast}

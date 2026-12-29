@@ -8,6 +8,7 @@ import {
   CopyIcon,
   DownloadIcon,
   GlobeIcon,
+  SyncIcon,
   WarnIcon
 } from './Icons';
 
@@ -472,11 +473,13 @@ export function AppleMusicAuthSheet({
    汽水音乐 双端扫码认证 Sheet
    ========================================================= */
 type QrUiState = 'waiting' | 'scanned' | 'expired' | 'failed' | 'cooldown' | 'done';
+type QishuiRecoveryStrategy = 'reset_baseline' | 'keep_progress';
 
 interface QishuiAuthSheetProps {
   open: boolean;
   api: MusicPilotApi;
   isMobile: boolean;
+  connected?: boolean;
   onClose: () => void;
   onConnected: () => Promise<void>;
   onToast: (message: string, tone?: 'info' | 'error') => void;
@@ -486,6 +489,7 @@ export function QishuiAuthSheet({
   open,
   api,
   isMobile,
+  connected = false,
   onClose,
   onConnected,
   onToast
@@ -499,6 +503,12 @@ export function QishuiAuthSheet({
   const [manualCookie, setManualCookie] = useState<string>('');
   const [manualError, setManualError] = useState<string>('');
   const [manualBusy, setManualBusy] = useState<boolean>(false);
+  const [recoveryMode, setRecoveryMode] = useState<'manual' | 'qr' | null>(null);
+  const [recoveryToken, setRecoveryToken] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState<QishuiRecoveryStrategy | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string>('');
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
+  const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
 
   const stopPolling = () => {
@@ -551,8 +561,16 @@ export function QishuiAuthSheet({
           setStatusMessage('');
         }
         pollQr(activeSessionId);
-      } catch {
+      } catch (err) {
         stopPolling();
+        if (err instanceof ApiError && err.status === 409 && err.code === 'ACCOUNT_IDENTITY_UNVERIFIED') {
+          setQrState('failed');
+          setStatusMessage('');
+          setRecoveryMode('qr');
+          setRecoveryToken(err.recoveryToken ?? null);
+          setRecoveryError('');
+          return;
+        }
         setQrState('expired');
         setStatusMessage('扫码状态暂未确认，请刷新二维码重试');
       }
@@ -595,6 +613,12 @@ export function QishuiAuthSheet({
     setManualCookie('');
     setManualError('');
     setManualBusy(false);
+    setRecoveryMode(null);
+    setRecoveryToken(null);
+    setRecoveryBusy(null);
+    setRecoveryError('');
+    setDisconnectConfirmOpen(false);
+    setDisconnectBusy(false);
     void startQr(false);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -637,14 +661,25 @@ export function QishuiAuthSheet({
     }
     setManualBusy(true);
     setManualError('');
+    setRecoveryError('');
     try {
       await api.connectQishui({ cookie: manualCookie });
       stopPolling();
       setManualCookie('');
+      setRecoveryMode(null);
+      setRecoveryToken(null);
       onToast('汽水音乐凭证已验证并保存');
       await onConnected();
       onClose();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'ACCOUNT_IDENTITY_UNVERIFIED') {
+        stopPolling();
+        setRecoveryMode('manual');
+        setRecoveryToken(null);
+        setRecoveryError('');
+        setManualError('');
+        return;
+      }
       setManualError(
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '汽水音乐凭证无效或已过期，请检查后重新粘贴')
@@ -652,6 +687,82 @@ export function QishuiAuthSheet({
       );
     } finally {
       setManualBusy(false);
+    }
+  };
+
+  const handleRecovery = async (strategy: QishuiRecoveryStrategy) => {
+    if (recoveryBusy !== null || !recoveryMode) return;
+    setRecoveryBusy(strategy);
+    setRecoveryError('');
+    try {
+      if (recoveryMode === 'qr') {
+        if (!recoveryToken) {
+          setRecoveryError('本次登录确认已失效，请重新扫码或重新点击保存');
+          return;
+        }
+        await api.connectQishui({
+          recoveryToken,
+          recoveryStrategy: strategy
+        });
+      } else {
+        if (!manualCookie.trim()) {
+          setRecoveryError('请重新粘贴汽水音乐 Cookie 或 sessionid');
+          return;
+        }
+        await api.connectQishui({
+          cookie: manualCookie,
+          recoveryStrategy: strategy
+        });
+      }
+      stopPolling();
+      setManualCookie('');
+      setRecoveryMode(null);
+      setRecoveryToken(null);
+      onToast(
+        strategy === 'reset_baseline'
+          ? '汽水音乐已重新连接，将从现在开始同步新红心'
+          : '汽水音乐已恢复连接，继续同步原有进度'
+      );
+      await onConnected();
+      onClose();
+    } catch (err) {
+      setRecoveryError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '本次登录确认已失效，请重新扫码或重新点击保存')
+          : '本次登录确认已失效，请重新扫码或重新点击保存'
+      );
+    } finally {
+      setRecoveryBusy(null);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (disconnectBusy) return;
+    setDisconnectBusy(true);
+    try {
+      await api.disconnectQishui();
+      stopPolling();
+      setDisconnectConfirmOpen(false);
+      setRecoveryMode(null);
+      setRecoveryToken(null);
+      setRecoveryBusy(null);
+      setRecoveryError('');
+      setManualOpen(false);
+      setManualCookie('');
+      setManualError('');
+      setRisk2046Triggered(false);
+      onToast('已断开汽水音乐连接');
+      await onConnected();
+      void startQr(false);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
+          : '断开连接失败，请稍后重试',
+        'error'
+      );
+    } finally {
+      setDisconnectBusy(false);
     }
   };
 
@@ -860,6 +971,67 @@ export function QishuiAuthSheet({
           </div>
         </div>
 
+        {recoveryMode ? (
+          <div style={{ marginTop: 10 }}>
+            <div className="notice-box notice-warm">
+              <WarnIcon />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <strong style={{ display: 'block', fontSize: 13 }}>
+                  需要确认本次登录的汽水账号
+                </strong>
+                <div style={{ marginTop: 4, lineHeight: 1.45 }}>
+                  上次登录已过期太久，系统无法自动确认这次登录的是不是同一个账号。为避免同步错乱，请选择恢复方式：
+                </div>
+                <div className="recovery-actions">
+                  <button
+                    type="button"
+                    className="btn-pri"
+                    disabled={recoveryBusy !== null}
+                    onClick={() => void handleRecovery('reset_baseline')}
+                  >
+                    {recoveryBusy === 'reset_baseline' ? (
+                      <>
+                        <span className="spinning">
+                          <SyncIcon />
+                        </span>
+                        <span>正在恢复连接...</span>
+                      </>
+                    ) : (
+                      '从现在重新开始连接'
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sec"
+                    disabled={recoveryBusy !== null}
+                    onClick={() => void handleRecovery('keep_progress')}
+                  >
+                    {recoveryBusy === 'keep_progress' ? (
+                      <>
+                        <span className="spinning">
+                          <SyncIcon />
+                        </span>
+                        <span>正在恢复连接...</span>
+                      </>
+                    ) : (
+                      '确认是原账号，继续原进度'
+                    )}
+                  </button>
+                </div>
+                <div className="recovery-hint">
+                  只同步之后新点的红心，不倒灌历史收藏
+                </div>
+              </div>
+            </div>
+            {recoveryError ? (
+              <div className="notice-box notice-err" style={{ marginTop: 8 }} role="alert">
+                <WarnIcon />
+                <div>{recoveryError}</div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         <div style={{ marginTop: 10 }}>
           <button
             type="button"
@@ -936,6 +1108,43 @@ export function QishuiAuthSheet({
             </form>
           ) : null}
         </div>
+
+        {connected ? (
+          <div className="disconnect-footer">
+            {disconnectConfirmOpen ? (
+              <div className="disconnect-confirm" role="alert">
+                <span>断开后将暂停自动同步，已入库歌曲不会删除</span>
+                <div className="disconnect-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn-sec btn-sm"
+                    disabled={disconnectBusy}
+                    onClick={() => setDisconnectConfirmOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger-soft"
+                    disabled={disconnectBusy}
+                    onClick={() => void handleDisconnect()}
+                  >
+                    {disconnectBusy ? '断开中...' : '确认断开'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ color: '#B91C1C', paddingLeft: 2, minHeight: isMobile ? 44 : undefined }}
+                onClick={() => setDisconnectConfirmOpen(true)}
+              >
+                断开当前汽水账号
+              </button>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -1419,4 +1419,497 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('汽水手动 Cookie 409 冲突原位恢复：保留已填凭证、加载防连点、错误内联提示与成功 toast', async () => {
+    const originalFetch = globalThis.fetch;
+    let qishuiStatus: 'expired' | 'connected' = 'expired';
+    let lastConnectBody: Record<string, unknown> | null = null;
+    let resolveRecovery!: (res: Response) => void;
+    let recoveryMode: 'hold' | 'fail' = 'fail';
+
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'qs-1',
+                  platform: 'qishui',
+                  status: qishuiStatus,
+                  cursor: 'old',
+                  lastVerifiedAt: null,
+                  hasCredentials: true,
+                  createdAt: 1,
+                  updatedAt: 2
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-qr-1',
+              qrUrl: 'https://example.test/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'POST') {
+        lastConnectBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (!lastConnectBody['recoveryStrategy']) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                  message: '原汽水凭据已失效，无法确认进度归属，已保留原绑定'
+                }
+              }),
+              { status: 409 }
+            )
+          );
+        }
+        if (recoveryMode === 'fail') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 'RECOVERY_TOKEN_INVALID',
+                  message: '本次登录确认已失效，请重新扫码或重新点击保存'
+                }
+              }),
+              { status: 409 }
+            )
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRecovery = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushPromises();
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await flushPromises();
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+      });
+      await flushPromises();
+
+      const toggleBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级：扫码触发安全验证？手动填入凭证')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        toggleBtn.click();
+      });
+      await flushPromises();
+
+      const input = container.querySelector('#qishui-manual-cookie') as HTMLInputElement;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'sessionid=legacy_recovery_cookie');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+
+      const submitBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('验证并保存')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        submitBtn.click();
+      });
+      await flushPromises();
+
+      // 原位出现暖黄提示区，Sheet 不关闭且保留凭证
+      const dialog = container.querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent).toContain('需要确认本次登录的汽水账号');
+      expect(dialog?.textContent).toContain('只同步之后新点的红心，不倒灌历史收藏');
+      expect((container.querySelector('#qishui-manual-cookie') as HTMLInputElement).value).toBe(
+        'sessionid=legacy_recovery_cookie'
+      );
+
+      // 失败态：展示内联红框并保留凭证、按钮恢复可点
+      const resetBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('从现在重新开始连接')
+      ) as HTMLButtonElement;
+      const keepBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认是原账号，继续原进度')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        resetBtn.click();
+      });
+      await flushPromises();
+      expect(dialog?.querySelector('.notice-box.notice-err[role="alert"]')?.textContent).toContain(
+        '本次登录确认已失效，请重新扫码或重新点击保存'
+      );
+      expect(resetBtn.disabled).toBe(false);
+      expect(keepBtn.disabled).toBe(false);
+
+      // 加载中 + 成功态
+      recoveryMode = 'hold';
+      await act(async () => {
+        resetBtn.click();
+      });
+      expect(resetBtn.disabled).toBe(true);
+      expect(keepBtn.disabled).toBe(true);
+      expect(resetBtn.textContent).toContain('正在恢复连接...');
+      expect(lastConnectBody).toEqual({
+        cookie: 'sessionid=legacy_recovery_cookie',
+        recoveryStrategy: 'reset_baseline'
+      });
+
+      qishuiStatus = 'connected';
+      await act(async () => {
+        resolveRecovery(
+          new Response(
+            JSON.stringify({
+              connection: {
+                id: 'qs-1',
+                platform: 'qishui',
+                status: 'connected',
+                cursor: 'new-base',
+                lastVerifiedAt: Date.now(),
+                hasCredentials: true,
+                createdAt: 1,
+                updatedAt: 3
+              },
+              accountLabel: '测试用户',
+              baselineEstablished: true,
+              recoveryStrategy: 'reset_baseline'
+            }),
+            { status: 200 }
+          )
+        );
+      });
+      await flushPromises();
+
+      // Sheet 关闭并弹出成功 Toast
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      expect(container.textContent).toContain('汽水音乐已重新连接，将从现在开始同步新红心');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('已连接汽水 Sheet 底部低调断开连接：主卡片无断开按钮，内联确认后回未连接并切回初次扫码视图', async () => {
+    const originalFetch = globalThis.fetch;
+    let connected = true;
+    let deletedCalled = false;
+
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: connected
+                ? [
+                    {
+                      id: 'qs-1',
+                      platform: 'qishui',
+                      status: 'connected',
+                      cursor: 'base-1',
+                      lastVerifiedAt: Date.now(),
+                      hasCredentials: true,
+                      createdAt: 1,
+                      updatedAt: 2
+                    }
+                  ]
+                : []
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-qr-new',
+              qrUrl: 'https://example.test/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'DELETE') {
+        deletedCalled = true;
+        connected = false;
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, disconnected: true, platform: 'qishui' }), {
+            status: 200
+          })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await flushPromises();
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+      });
+      await flushPromises();
+
+      // 主卡片不得出现断开按钮
+      expect(container.textContent).not.toContain('断开当前汽水账号');
+
+      const renewBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码续期')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        renewBtn.click();
+      });
+      await flushPromises();
+
+      const dialog = container.querySelector('[role="dialog"]')!;
+      const disconnectEntry = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('断开当前汽水账号')
+      ) as HTMLButtonElement;
+      expect(disconnectEntry).toBeDefined();
+
+      await act(async () => {
+        disconnectEntry.click();
+      });
+      await flushPromises();
+
+      expect(dialog.textContent).toContain('断开后将暂停自动同步，已入库歌曲不会删除');
+
+      const confirmBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认断开')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        confirmBtn.click();
+      });
+      await flushPromises();
+
+      expect(deletedCalled).toBe(true);
+      // Sheet 原位保持打开，切回干净初次扫码视图且不再显示断开按钮
+      expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain('断开当前汽水账号');
+      // 主卡片状态刷新为未连接
+      expect(container.textContent).toContain('未连接');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('汽水扫码 409 冲突原位恢复：携带短期确认令牌免二次扫码，选择继续原进度', async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    let lastConnectBody: Record<string, unknown> | null = null;
+
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [] }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-qr-409',
+              qrUrl: 'https://example.test/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/qs-qr-409') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                message: '原汽水凭据已失效，无法确认进度归属，已保留原绑定',
+                recoveryToken: 'opaque-qr-token-123'
+              }
+            }),
+            { status: 409 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'POST') {
+        lastConnectBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              connection: {
+                id: 'qs-1',
+                platform: 'qishui',
+                status: 'connected',
+                cursor: 'old-anchor',
+                lastVerifiedAt: Date.now(),
+                hasCredentials: true,
+                createdAt: 1,
+                updatedAt: 3
+              },
+              accountLabel: '原账号',
+              baselineEstablished: true,
+              recoveryStrategy: 'keep_progress'
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+        await Promise.resolve();
+      });
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+
+      const dialog = container.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain('需要确认本次登录的汽水账号');
+
+      const keepBtn = Array.from(dialog!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认是原账号，继续原进度')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        keepBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(lastConnectBody).toEqual({
+        recoveryToken: 'opaque-qr-token-123',
+        recoveryStrategy: 'keep_progress'
+      });
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      expect(container.textContent).toContain('汽水音乐已恢复连接，继续同步原有进度');
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
