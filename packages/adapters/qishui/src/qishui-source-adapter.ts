@@ -15,9 +15,17 @@ import {
   parseQishuiCredentials,
   parseRetryAfterMs,
   serializeBaselineCursor,
+  serializeQishuiCredentials,
   type QishuiCredentials
 } from './credentials.js';
 import { DEFAULT_QISHUI_BASE_URL, DEFAULT_RATE_LIMIT_COOLDOWN_MS } from './qr-login.js';
+
+function verifiedIdentity(credentials: QishuiCredentials, platformUserId: string) {
+  if (credentials.platformUserId) return {};
+  return {
+    credentialsForStorage: () => serializeQishuiCredentials({ ...credentials, platformUserId })
+  };
+}
 
 export interface QishuiSourceAdapterOptions {
   fetchImpl?: typeof fetch;
@@ -335,8 +343,9 @@ export class QishuiSourceAdapter implements SourceAdapter {
     try {
       const me = await this.fetchMe(credentials);
       return {
+        ...verifiedIdentity(credentials, me.userId),
         valid: true,
-        accountLabel: me.nickname || credentials.nickname || me.userId,
+        accountLabel: me.nickname || credentials.nickname || null,
         expiresAt: credentials.expiresAt ?? null
       };
     } catch (error) {
@@ -362,6 +371,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     const credentials = this.requireCredentials(account);
     const platformUserId = credentials.platformUserId ?? (await this.fetchMe(credentials)).userId;
 
+    const identity = verifiedIdentity(credentials, platformUserId);
     const baseline = parseBaselineCursor(cursor);
 
     // 首次无游标：仅建立滚动锚点基线（baseline-only），不涌入历史老歌
@@ -372,6 +382,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
         .map((item) => item.platformTrackId);
       const topTrackId = anchorIds[0] ?? null;
       return {
+        ...identity,
         items: [],
         nextCursor: serializeBaselineCursor(topTrackId, firstPage.serverCursor, this.now(), anchorIds),
         hasMore: false
@@ -380,21 +391,27 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const anchorSet = getBaselineAnchorSet(baseline);
     const newItems: SourceTrackCandidate[] = [];
-    const seenIds = new Set<string>();
-    const topAnchorIds: string[] = [];
-
-    let serverCursor = '';
+    // 仅续扫字段用于翻页。旧版 serverCursor 只是建立基线时的分页信息。
+    const scan = baseline.scan;
+    const topAnchorIds = scan?.head ?? [];
+    const hadNewItems = topAnchorIds.length > 0;
+    const seenIds = new Set([...topAnchorIds, ...(scan?.recentIds ?? [])]);
+    let serverCursor = scan?.next ?? '';
     let hitAnchor = false;
     let reachedEnd = false;
     let lastServerCursor: string | null = null;
-    const visitedCursors = new Set<string>();
+    const firstCursors = new Set(scan?.firstCursors);
+    const visitedCursors = new Set(scan?.recentCursors);
+    let checkpoint = scan?.checkpoint ?? '';
+    let distance = scan?.distance ?? 0;
+    let interval = scan?.interval ?? 1;
 
     for (let pageIndex = 0; pageIndex < this.maxDeltaPages; pageIndex += 1) {
       const page = await this.fetchLikesPage(credentials, platformUserId, serverCursor, this.pageSize);
       lastServerCursor = page.serverCursor;
 
       for (const item of page.items) {
-        if (topAnchorIds.length < DEFAULT_ANCHOR_WINDOW_SIZE) {
+        if (topAnchorIds.length < DEFAULT_ANCHOR_WINDOW_SIZE && !topAnchorIds.includes(item.platformTrackId)) {
           topAnchorIds.push(item.platformTrackId);
         }
         if (anchorSet.has(item.platformTrackId)) {
@@ -412,46 +429,72 @@ export class QishuiSourceAdapter implements SourceAdapter {
         break;
       }
 
-      // 空页或游标未前进直接视为到达末尾，避免死循环
-      if (
-        !page.hasMore ||
-        !page.serverCursor ||
-        page.serverCursor === serverCursor ||
-        visitedCursors.has(page.serverCursor)
-      ) {
+      // 空页也可能指向有效的下一页。分页链损坏时整批重试，不能提交新锚点。
+      if (!page.hasMore) {
         reachedEnd = true;
         break;
       }
-
-      if (page.items.length === 0) {
-        reachedEnd = true;
+      // 旧版可能在第二圈持久化了检查点，修复后的必经页仍会命中它。
+      // 仅遇到这种旧断点时重建检测路径，不丢弃已投递窗口，也不增加本批请求预算。
+      if (scan && !scan.firstCursors && checkpoint && checkpoint === scan.checkpoint &&
+          page.serverCursor === checkpoint &&
+          !visitedCursors.has(checkpoint) && !firstCursors.has(checkpoint)) {
+        serverCursor = '';
+        checkpoint = '';
+        distance = 0;
+        interval = 1;
+        visitedCursors.clear();
+        firstCursors.clear();
         break;
       }
+      if (!page.serverCursor || page.serverCursor === serverCursor ||
+          firstCursors.has(page.serverCursor) || page.serverCursor === checkpoint ||
+          visitedCursors.has(page.serverCursor)) {
+        throw new DomainError('UPSTREAM_ERROR', '汽水增量分页游标无效或循环，请稍后重试');
+      }
 
+      // 首段入口跨批固定，回跳时在错误边停止，重试从错误边之前读取修复页。
+      // 近邻窗口拦截短环，其他跨批循环用 Brent 倍增检查点检测。
+      if (firstCursors.size < 20) firstCursors.add(page.serverCursor);
+      if (++distance === interval) {
+        checkpoint = page.serverCursor;
+        distance = 0;
+        interval *= 2;
+      }
       visitedCursors.add(page.serverCursor);
       serverCursor = page.serverCursor;
     }
 
-    // 无新增曲目时保持原游标不变，避免不必要的写入
-    if (newItems.length === 0) {
-      return {
-        items: [],
-        nextCursor: cursor,
-        hasMore: !reachedEnd
-      };
-    }
-
-    // 若触及单轮最大页数仍未命中旧锚点，准确标记 hasMore: true 且保留原游标避免丢失未扫描区间
     if (!reachedEnd) {
+      // 成功投递后由调用方一并提交续扫位置。保留扫描开始时的头部，
+      // 扫描期间插到首页的新歌在下一轮从首页读取。跨批去重窗口最多一页。
       return {
+        ...identity,
         items: newItems,
-        nextCursor: cursor,
+        nextCursor: JSON.stringify({
+          ...baseline,
+          scan: {
+            next: serverCursor,
+            head: topAnchorIds,
+            recentIds: Array.from(seenIds).slice(-100),
+            firstCursors: Array.from(firstCursors),
+            recentCursors: Array.from(visitedCursors).slice(-20),
+            checkpoint, distance, interval
+          }
+        }),
         hasMore: true
       };
     }
 
+    // 命中旧锚点本身不算新增。仅翻过空页时完整保留旧窗口。
+    if (!newItems.length && !hadNewItems) {
+      const nextCursor = scan ? JSON.stringify({ ...baseline, scan: undefined }) : cursor;
+      return { ...identity, items: [], nextCursor, hasMore: false };
+    }
+
     const newTopId = topAnchorIds[0] ?? null;
     return {
+      ...identity,
       items: newItems,
       nextCursor: serializeBaselineCursor(newTopId, lastServerCursor, this.now(), topAnchorIds),
       hasMore: false
@@ -554,7 +597,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
     return credentials;
   }
 
-  private async fetchMe(credentials: QishuiCredentials): Promise<{ userId: string; nickname: string }> {
+  async fetchMe(credentials: QishuiCredentials): Promise<{ userId: string; nickname: string }> {
     const url = new URL('/luna/pc/me', this.baseUrl);
     applyQishuiPcQueryParams(url, credentials);
 
@@ -624,8 +667,7 @@ export class QishuiSourceAdapter implements SourceAdapter {
 
     const rawNext = asText(payload.next_cursor ?? payload.cursor);
     const nextCursor = rawNext.length > 0 ? rawNext : null;
-    const hasMore =
-      payload.has_more === true && nextCursor !== null && nextCursor !== serverCursor;
+    const hasMore = payload.has_more === true;
     const rawTotal = payload.total_num ?? payload.total;
     const total =
       typeof rawTotal === 'number' && Number.isSafeInteger(rawTotal) && rawTotal >= 0

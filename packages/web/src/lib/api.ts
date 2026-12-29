@@ -22,12 +22,14 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly recoveryToken: string | undefined;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, recoveryToken?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.recoveryToken = recoveryToken;
   }
 }
 
@@ -61,16 +63,13 @@ export class MusicPilotApi {
       credentials: 'include'
     });
 
-    if (response.status === 401 && !opts.skipUnauthorizedHook) {
-      this.onUnauthorized?.();
-    }
-
     if (!response.ok) {
       let code = 'HTTP_ERROR';
       let message = '请求未完成，请稍后重试';
+      let recoveryToken: string | undefined;
       try {
         const body = (await response.json()) as {
-          error?: { code?: string; message?: string };
+          error?: { code?: string; message?: string; recoveryToken?: string };
         };
         if (body?.error?.code) {
           code = body.error.code;
@@ -78,10 +77,16 @@ export class MusicPilotApi {
         if (body?.error?.message) {
           message = sanitizeErrorMessage(body.error.message, message);
         }
+        if (typeof body?.error?.recoveryToken === 'string' && body.error.recoveryToken.length > 0) {
+          recoveryToken = body.error.recoveryToken;
+        }
       } catch {
         // 保持安全默认文案
       }
-      throw new ApiError(response.status, code, message);
+      if (response.status === 401 && !opts.skipUnauthorizedHook && code === 'UNAUTHORIZED') {
+        this.onUnauthorized?.();
+      }
+      throw new ApiError(response.status, code, message, recoveryToken);
     }
 
     return (await response.json()) as T;
@@ -257,6 +262,7 @@ export class MusicPilotApi {
     page?: number;
     pageSize?: number;
     cursor?: string | null;
+    importSessionId?: string | null;
   }): Promise<ImportHistoryResponse> {
     return this.request<ImportHistoryResponse>('/v1/connections/qishui/import-history', {
       method: 'POST',
@@ -265,7 +271,8 @@ export class MusicPilotApi {
         since: payload.since || undefined,
         page: payload.page ?? 1,
         pageSize: payload.pageSize ?? 50,
-        cursor: payload.cursor ?? undefined
+        cursor: payload.cursor ?? undefined,
+        importSessionId: payload.importSessionId ?? undefined
       })
     });
   }
@@ -280,6 +287,33 @@ export class MusicPilotApi {
     return this.request('/v1/connections/qishui/verify', {
       method: 'POST',
       body: JSON.stringify({})
+    });
+  }
+
+  connectQishui(payload: {
+    cookie?: string;
+    recoveryToken?: string;
+    recoveryStrategy?: 'reset_baseline' | 'keep_progress';
+  }): Promise<{
+    connection: PublicConnectionView;
+    accountLabel: string | null;
+    baselineEstablished?: boolean;
+    baselineWarning?: string | null;
+    recoveryStrategy?: 'reset_baseline' | 'keep_progress' | null;
+  }> {
+    return this.request('/v1/connections/qishui', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  disconnectQishui(): Promise<{
+    ok: boolean;
+    disconnected: boolean;
+    platform: 'qishui';
+  }> {
+    return this.request('/v1/connections/qishui', {
+      method: 'DELETE'
     });
   }
 

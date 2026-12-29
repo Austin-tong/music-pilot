@@ -1150,6 +1150,22 @@ export class SqliteVaultStore implements VaultStore {
       .map(toPlatformAccount);
   }
 
+  deleteAccount(userId: string, platform: PlatformId): boolean {
+    const tx = this.sqlite.transaction(() => {
+      const deleted = this.db
+        .delete(platformAccounts)
+        .where(
+          and(
+            eq(platformAccounts.userId, userId),
+            eq(platformAccounts.platform, platform)
+          )
+        )
+        .run();
+      return deleted.changes > 0;
+    });
+    return tx.immediate();
+  }
+
   getUserSettings(userId: string): UserSettings {
     const row = this.db
       .select()

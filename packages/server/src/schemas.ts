@@ -81,6 +81,35 @@ export const qrSessionIdParamsSchema = z.object({
   sessionId: nonEmptyText
 });
 
+export const qishuiRecoveryStrategySchema = z.enum(['reset_baseline', 'keep_progress']);
+
+export const qishuiConnectRequestSchema = z
+  .object({
+    cookie: z
+      .string()
+      .refine(
+        (raw) => !/[\r\n\0]/.test(raw),
+        '凭证包含非法控制字符，请重新复制单行 Cookie 或 sessionid'
+      )
+      .transform((raw) => raw.trim().replace(/^cookie:\s*/i, '').trim())
+      .refine((value) => value.length > 0, '请粘贴汽水音乐 Cookie 或 sessionid')
+      .optional(),
+    recoveryToken: z.string().trim().min(1, '确认令牌不能为空').optional(),
+    recoveryStrategy: qishuiRecoveryStrategySchema.optional()
+  })
+  .refine(
+    (data) => {
+      const hasCookie = typeof data.cookie === 'string' && data.cookie.length > 0;
+      const hasToken = typeof data.recoveryToken === 'string' && data.recoveryToken.length > 0;
+      return hasCookie !== hasToken;
+    },
+    '请提供汽水音乐 Cookie/sessionid，或提供扫码确认令牌'
+  )
+  .refine(
+    (data) => !data.recoveryToken || Boolean(data.recoveryStrategy),
+    '使用确认令牌恢复时必须指定恢复策略'
+  );
+
 function isValidRealPastOrTodayDate(dateStr: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!match) {
@@ -117,6 +146,7 @@ export const qishuiImportHistorySchema = z
     page: z.number().int().min(1).max(500).default(1),
     pageSize: z.number().int().min(1).max(100).default(50),
     cursor: z.string().trim().min(1).nullable().optional(),
+    importSessionId: z.string().trim().min(1).max(128).nullable().optional(),
     targetPlatform: platformIdSchema.optional(),
     range: z.enum(['3m', '1y', 'all', 'since']).optional(),
     since: z

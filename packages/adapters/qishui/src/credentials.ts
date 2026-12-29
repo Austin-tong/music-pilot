@@ -57,6 +57,19 @@ export const qishuiBaselineCursorSchema = z.object({
   anchorTrackIds: z.array(z.string().min(1)).optional(),
   /** 可选的服务端分页游标 */
   serverCursor: z.string().nullable().default(null),
+  /** 增量续扫期间外层仍是上次完整基线，旧版游标不含此字段。 */
+  scan: z.object({
+    /** 空串表示从首页重建旧版的循环检测路径，仍保留已投递的去重信息。 */
+    next: z.string(),
+    head: z.array(z.string().min(1)).max(DEFAULT_ANCHOR_WINDOW_SIZE),
+    recentIds: z.array(z.string().min(1)).max(100),
+    /** 记录扫描起点附近的分页入口，跨批也能在回跳边上停止。旧断点无此字段。 */
+    firstCursors: z.array(z.string().min(1)).max(20).optional(),
+    recentCursors: z.array(z.string().min(1)).max(20),
+    checkpoint: z.string(),
+    distance: z.number().int().nonnegative(),
+    interval: z.number().int().positive()
+  }).optional(),
   establishedAt: z.number().int().nonnegative()
 });
 

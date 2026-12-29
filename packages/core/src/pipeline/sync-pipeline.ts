@@ -29,7 +29,23 @@ export interface SyncPipelineOptions {
   targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
 }
 
+export class SourceChangedError extends Error {}
+
+export function sameSourceVersion(
+  snapshot: DecryptedPlatformAccount,
+  current: DecryptedPlatformAccount | null
+): boolean {
+  return current !== null &&
+    current.id === snapshot.id &&
+    current.status === snapshot.status &&
+    current.updatedAt === snapshot.updatedAt &&
+    current.credentials === snapshot.credentials &&
+    current.cursor === snapshot.cursor;
+}
+
 export interface IngestAndSyncOptions {
+  /** 增量同步持有的源账号快照，手工录入无此约束。 */
+  sourceSnapshot?: DecryptedPlatformAccount;
   targetPlatform: PlatformId;
   allowAgentFallback?: boolean;
   maxAgentTurns?: number;
@@ -266,6 +282,13 @@ export class SyncPipeline {
 
     const lockKey = `${userId}:${options.targetPlatform}`;
     return this.mutex.runExclusive(lockKey, async () => {
+      const snapshot = options.sourceSnapshot;
+      const checkSource = () => {
+        if (snapshot && !sameSourceVersion(snapshot, this.vaultStore.getAccount(userId, snapshot.platform))) {
+          throw new SourceChangedError();
+        }
+      };
+      checkSource();
       const dryRun = options.dryRun ?? false;
       this.requireAllowance(userId, validatedItems.length);
 
@@ -297,6 +320,7 @@ export class SyncPipeline {
         if (!sourceItem) {
           continue;
         }
+        if (i > 0) checkSource();
         const outcome = await this.processSingleTrack(
           userId,
           sourceItem,
@@ -306,6 +330,7 @@ export class SyncPipeline {
             allowAgentFallback: effectiveAllowAgentFallback,
             maxAgentTurns: options.maxAgentTurns,
             dryRun,
+            checkSource,
             persistSourceItem: true
           }
         );
@@ -567,6 +592,7 @@ export class SyncPipeline {
       maxAgentTurns?: number;
       dryRun: boolean;
       forcedCanonicalTrackId?: string;
+      checkSource?: () => void;
       persistSourceItem: boolean;
     }
   ): Promise<{ result: TrackSyncOutcome; authExpired: boolean }> {
@@ -587,6 +613,7 @@ export class SyncPipeline {
         maxAgentTurns: options.maxAgentTurns
       });
     } catch (error) {
+      options.checkSource?.();
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
       if (error instanceof ResolverAuthExpiredError) {
         if (!options.dryRun) {
@@ -686,6 +713,8 @@ export class SyncPipeline {
       };
     }
 
+    // 解析可能长时间等待。成功与失败都必须在第一笔写入之前复核。
+    options.checkSource?.();
     if (resolution.kind === 'unavailable') {
       let canonicalId = knownCanonicalId ?? null;
       if (!options.dryRun) {
@@ -971,9 +1000,11 @@ export class SyncPipeline {
       canonical.id
     );
 
+    options.checkSource?.();
     // 写入目标库（只增不删、幂等）
     try {
       const addResult = await targetAdapter.addToLibrary(targetAccount, targetTrack.catalogTrackId);
+      options.checkSource?.();
 
       if (options.persistSourceItem) {
         this.vaultStore.linkPlatformItem({
@@ -1039,6 +1070,8 @@ export class SyncPipeline {
         }
       };
     } catch (error) {
+      if (error instanceof SourceChangedError) throw error;
+      options.checkSource?.();
       if (error instanceof AuthExpiredError) {
         this.markAccountExpired(targetAccount);
         if (options.persistSourceItem) {

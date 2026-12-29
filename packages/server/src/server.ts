@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,8 @@ import type { ZodError } from 'zod';
 import {
   AuthExpiredError,
   ConflictError,
+  sameSourceVersion,
+  SourceChangedError,
   DomainError,
   EntitlementDeniedError,
   NotFoundError,
@@ -24,9 +26,14 @@ import {
 import {
   QishuiQrLoginClient,
   QishuiSourceAdapter,
+  extractSessionIdFromCookie,
+  generateDeviceIdentity,
   isQishuiDeviceIdentity,
+  loadOrCreateQishuiDeviceIdentity,
+  parseBaselineCursor,
   parseQishuiCredentials,
   serializeQishuiCredentials,
+  type QishuiCredentials,
   type QishuiDeviceIdentity,
   type QrLoginSession
 } from '../../adapters/qishui/src/index.js';
@@ -84,6 +91,7 @@ import {
   paginationQuerySchema,
   patchLlmSettingsRequestSchema,
   patchSettingsRequestSchema,
+  qishuiConnectRequestSchema,
   qishuiImportHistorySchema,
   qqConnectRequestSchema,
   qqImportHistorySchema,
@@ -140,6 +148,40 @@ interface SpotifyOauthStateEntry {
 }
 
 const SPOTIFY_OAUTH_STATE_TTL_MS = 10 * 60_000;
+const QISHUI_RECOVERY_TOKEN_TTL_MS = 5 * 60_000;
+const QISHUI_RECOVERY_MAX_TOKENS_PER_USER = 5;
+const QISHUI_RECOVERY_MAX_TOKENS_TOTAL = 200;
+const QISHUI_RECOVERY_SWEEP_INTERVAL_MS = 60_000;
+const QISHUI_IMPORT_SESSION_TTL_MS = 30 * 60_000;
+const QISHUI_IMPORT_MAX_SESSIONS_PER_USER = 10;
+const QISHUI_IMPORT_MAX_SESSIONS_TOTAL = 200;
+const QISHUI_RECOVERY_TOKEN_INVALID_MESSAGE = '本次登录确认已失效，请重新扫码或重新点击保存';
+
+type QishuiRecoveryStrategy = 'reset_baseline' | 'keep_progress';
+
+interface QishuiRecoveryEntry {
+  userId: string;
+  credentials: QishuiCredentials;
+  binding: string | null;
+  epoch: number;
+  expiresAt: number;
+  used: boolean;
+}
+
+interface QishuiImportSessionEntry {
+  userId: string;
+  accountId: string;
+  epoch: number;
+  expiresAt: number;
+}
+
+class QishuiUnverifiedOwnerConflictError extends ConflictError {
+  readonly reasonCode = 'ACCOUNT_IDENTITY_UNVERIFIED';
+
+  constructor(message = '原汽水凭据已失效，无法确认进度归属，已保留原绑定') {
+    super(message);
+  }
+}
 
 export interface PublicConnectionView {
   id: string;
@@ -334,8 +376,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const qishuiSourceAdapter =
     deps.qishuiSourceAdapter ??
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
-  const qrSessions = new Map<string, { userId: string; session: QrLoginSession }>();
-  const qrPollInFlight = new Map<string, Promise<unknown>>();
+  const qrSessions = new Map<
+    string,
+    { userId: string; session: QrLoginSession; binding: string | null; accountId: string | null; epoch: number }
+  >();
+  const qrPollInFlight = new Map<string, Promise<{ statusCode: number; body: unknown }>>();
+  const qishuiRecoveryTokens = new Map<string, QishuiRecoveryEntry>();
+  const qishuiImportSessions = new Map<string, QishuiImportSessionEntry>();
+  const qishuiUserEpochs = new Map<string, number>();
+  const getQishuiEpoch = (userId: string): number => qishuiUserEpochs.get(userId) ?? 0;
+  const bumpQishuiEpoch = (userId: string): number => {
+    const next = getQishuiEpoch(userId) + 1;
+    qishuiUserEpochs.set(userId, next);
+    return next;
+  };
+  const qishuiRecoverySweepTimer = setInterval(() => {
+    const now = Date.now();
+    sweepExpiredQishuiRecoveryTokens(now);
+    sweepExpiredQishuiImportSessions(now);
+  }, QISHUI_RECOVERY_SWEEP_INTERVAL_MS);
+  qishuiRecoverySweepTimer.unref?.();
   const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
   const registeredQq = sourceAdapters.get('qq');
   const qqSourceAdapter =
@@ -434,6 +494,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
 
   app.addHook('onClose', async () => {
+    clearInterval(qishuiRecoverySweepTimer);
     await appleMusicWebLoginManager.closeAll();
   });
 
@@ -933,9 +994,256 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return reply.send({ items: accounts });
   });
 
+  // 扫码会话只记录绑定摘要，不额外持有旧凭据。同步推进游标不改变绑定。
+  function bindingKey(account: DecryptedPlatformAccount | null) {
+    return account ? createHash('sha256').update(account.credentials).digest('hex') : null;
+  }
+
+  function sweepExpiredQishuiRecoveryTokens(now = Date.now()) {
+    for (const [token, entry] of qishuiRecoveryTokens.entries()) {
+      if (entry.used || entry.expiresAt <= now) {
+        qishuiRecoveryTokens.delete(token);
+      }
+    }
+  }
+
+  function sweepExpiredQishuiImportSessions(now = Date.now()) {
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.expiresAt <= now) {
+        qishuiImportSessions.delete(id);
+      }
+    }
+  }
+
+  function clearQishuiUserMemorySessions(userId: string) {
+    for (const [sessionId, entry] of qrSessions.entries()) {
+      if (entry.userId === userId) {
+        qrSessions.delete(sessionId);
+      }
+    }
+    for (const [token, entry] of qishuiRecoveryTokens.entries()) {
+      if (entry.userId === userId) {
+        qishuiRecoveryTokens.delete(token);
+      }
+    }
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.userId === userId) {
+        qishuiImportSessions.delete(id);
+      }
+    }
+  }
+
+  function issueQishuiImportSession(userId: string, accountId: string, epoch: number): string {
+    const now = Date.now();
+    sweepExpiredQishuiImportSessions(now);
+
+    const userIds: string[] = [];
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.userId === userId) {
+        userIds.push(id);
+      }
+    }
+    while (userIds.length >= QISHUI_IMPORT_MAX_SESSIONS_PER_USER) {
+      const oldest = userIds.shift();
+      if (oldest) {
+        qishuiImportSessions.delete(oldest);
+      }
+    }
+    while (qishuiImportSessions.size >= QISHUI_IMPORT_MAX_SESSIONS_TOTAL) {
+      const oldestKey = qishuiImportSessions.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        qishuiImportSessions.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+
+    const importSessionId = randomBytes(18).toString('base64url');
+    qishuiImportSessions.set(importSessionId, {
+      userId,
+      accountId,
+      epoch,
+      expiresAt: now + QISHUI_IMPORT_SESSION_TTL_MS
+    });
+    return importSessionId;
+  }
+
+  function issueQishuiRecoveryToken(
+    userId: string,
+    credentials: QishuiCredentials,
+    binding: string | null,
+    epoch: number
+  ): string {
+    const now = Date.now();
+    sweepExpiredQishuiRecoveryTokens(now);
+
+    // 限制单用户最多保留 N 条待确认令牌，超限淘汰该用户最旧条目
+    const userTokens: string[] = [];
+    for (const [key, entry] of qishuiRecoveryTokens.entries()) {
+      if (entry.userId === userId) {
+        userTokens.push(key);
+      }
+    }
+    while (userTokens.length >= QISHUI_RECOVERY_MAX_TOKENS_PER_USER) {
+      const oldest = userTokens.shift();
+      if (oldest) {
+        qishuiRecoveryTokens.delete(oldest);
+      }
+    }
+
+    // 限制全局总条目数，超限淘汰全局最旧条目
+    while (qishuiRecoveryTokens.size >= QISHUI_RECOVERY_MAX_TOKENS_TOTAL) {
+      const oldestKey = qishuiRecoveryTokens.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        qishuiRecoveryTokens.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+
+    const token = randomBytes(24).toString('base64url');
+    qishuiRecoveryTokens.set(token, {
+      userId,
+      credentials,
+      binding,
+      epoch,
+      expiresAt: now + QISHUI_RECOVERY_TOKEN_TTL_MS,
+      used: false
+    });
+    return token;
+  }
+
+  function consumeQishuiRecoveryToken(userId: string, token: string): QishuiRecoveryEntry | null {
+    const now = Date.now();
+    sweepExpiredQishuiRecoveryTokens(now);
+    const entry = qishuiRecoveryTokens.get(token);
+    if (
+      !entry ||
+      entry.userId !== userId ||
+      entry.used ||
+      entry.expiresAt <= now ||
+      entry.epoch !== getQishuiEpoch(userId)
+    ) {
+      return null;
+    }
+    entry.used = true;
+    qishuiRecoveryTokens.delete(token);
+    return entry;
+  }
+
+  function assertQishuiEpochUnchanged(userId: string, expectedEpoch: number): void {
+    if (getQishuiEpoch(userId) !== expectedEpoch) {
+      throw new ConflictError('汽水账号连接状态已变更，请重新连接');
+    }
+  }
+
+  async function bindQishui(
+    userId: string,
+    credentials: QishuiCredentials,
+    existing: DecryptedPlatformAccount | null,
+    mode: 'manual' | 'qr',
+    recoveryStrategy: QishuiRecoveryStrategy | undefined,
+    expectedEpoch: number
+  ) {
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
+    const me = await qishuiSourceAdapter.fetchMe(credentials);
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
+    const old = existing && parseQishuiCredentials(existing.credentials);
+    let previousId = old?.platformUserId;
+    let unverifiedLegacyOwner = false;
+    if (existing && !previousId) {
+      // 旧版未保存平台 ID。只能用旧凭据独立核实，不能根据昵称或收藏猜测。
+      if (!old) {
+        unverifiedLegacyOwner = true;
+      } else {
+        try {
+          previousId = (await qishuiSourceAdapter.fetchMe(old)).userId;
+        } catch (error) {
+          if (error instanceof AuthExpiredError) {
+            unverifiedLegacyOwner = true;
+          } else {
+            throw error;
+          }
+        }
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
+      }
+    }
+
+    if (unverifiedLegacyOwner && !recoveryStrategy) {
+      throw new QishuiUnverifiedOwnerConflictError();
+    }
+    if (!unverifiedLegacyOwner && recoveryStrategy) {
+      throw new ConflictError('当前连接状态无需使用账号归属恢复策略，请重新连接');
+    }
+
+    const plaintextCredentials = serializeQishuiCredentials({ ...credentials, platformUserId: me.userId });
+    const sameUser = unverifiedLegacyOwner
+      ? recoveryStrategy === 'keep_progress'
+      : previousId === me.userId;
+    let cursor = sameUser && existing ? existing.cursor : null;
+    let baselineWarning: string | null = null;
+    const mustEstablishFreshBaseline =
+      (unverifiedLegacyOwner && recoveryStrategy === 'reset_baseline') ||
+      !parseBaselineCursor(cursor);
+    if (mustEstablishFreshBaseline) {
+      const now = Date.now();
+      const probe: DecryptedPlatformAccount = {
+        id: existing?.id ?? 'probe', userId, platform: 'qishui', status: 'connected',
+        credentials: plaintextCredentials, cursor: null, lastVerifiedAt: null,
+        createdAt: existing?.createdAt ?? now, updatedAt: now
+      };
+      try {
+        const baseline = await qishuiSourceAdapter.fetchLikesSince(probe, null);
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
+        if (!parseBaselineCursor(baseline.nextCursor)) {
+          throw new DomainError('UPSTREAM_ERROR', '汽水基线无效，请稍后重试');
+        }
+        cursor = baseline.nextCursor;
+      } catch (error) {
+        // 若期间发生断开/换绑，优先以代次冲突丢弃旧结果
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
+        // 仅首次扫码可保存已验明身份的凭据，交由调度器重试空基线。
+        if (existing || mode !== 'qr' || error instanceof AuthExpiredError) throw error;
+        baselineWarning = error instanceof DomainError
+          ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
+      }
+    }
+
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
+    const latest = deps.vaultStore.getAccount(userId, 'qishui');
+    // 同账号续期跟随并发同步的最新进度。换号或重建基线若遇原账号进度变化，放弃迟到的结果。
+    if (
+      latest?.id !== existing?.id ||
+      latest?.credentials !== existing?.credentials ||
+      (!sameUser && latest?.cursor !== existing?.cursor)
+    ) {
+      throw new ConflictError('汽水账号或同步进度已更新，请重新连接');
+    }
+    if (sameUser && latest && parseBaselineCursor(latest.cursor)) {
+      cursor = latest.cursor;
+    }
+
+    const now = Date.now();
+    const account = deps.vaultStore.saveAccount({
+      id: latest?.id, userId, platform: 'qishui', status: 'connected',
+      plaintextCredentials, cursor, lastVerifiedAt: now, now
+    });
+    // 成功落库后递增代次，使任何与本次并发的旧连接/旧扫码轮询全部失效
+    bumpQishuiEpoch(userId);
+    deps.syncScheduler?.resumeSource('qishui');
+    return {
+      account,
+      accountLabel: me.nickname || null,
+      baselineWarning,
+      baselineEstablished: !baselineWarning,
+      recoveryStrategy: unverifiedLegacyOwner ? recoveryStrategy ?? null : null
+    };
+  }
+
   // 启动汽水音乐扫码登录会话
   app.post('/v1/connections/qishui/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    const startEpoch = getQishuiEpoch(userId);
     const existing = deps.vaultStore.getAccount(userId, 'qishui');
     const parsedDevice = existing
       ? parseQishuiCredentials(existing.credentials)?.device
@@ -945,7 +1253,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       : undefined;
 
     const session = await qishuiQrClient.startQrLogin(existingDevice);
-    qrSessions.set(session.sessionId, { userId, session });
+    if (getQishuiEpoch(userId) !== startEpoch) {
+      return sendError(reply, 409, 'CONFLICT', '汽水绑定状态已更新，请重新生成二维码');
+    }
+    qrSessions.set(session.sessionId, {
+      userId,
+      session,
+      binding: bindingKey(existing),
+      accountId: existing?.id ?? null,
+      epoch: startEpoch
+    });
 
     return reply.send({
       sessionId: session.sessionId,
@@ -960,7 +1277,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const userId = resolveUserId(request, defaultUserId);
     const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
     const entry = qrSessions.get(params.sessionId);
-    if (!entry || entry.userId !== userId) {
+    if (!entry || entry.userId !== userId || entry.epoch !== getQishuiEpoch(userId)) {
       throw new NotFoundError('扫码会话不存在或已失效');
     }
 
@@ -973,20 +1290,33 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       });
     }
 
-    const work = (async () => {
+    const work = (async (): Promise<{ statusCode: number; body: unknown }> => {
       const poll = await qishuiQrClient.pollQrLogin(entry.session);
+      if (entry.epoch !== getQishuiEpoch(userId)) {
+        qrSessions.delete(params.sessionId);
+        return {
+          statusCode: 200,
+          body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
+        };
+      }
       if (poll.status === 'waiting') {
         return {
-          status: 'waiting',
-          message: poll.message,
-          retryAfterMs: poll.retryAfterMs ?? null,
-          cooling: poll.cooling ?? false
+          statusCode: 200,
+          body: {
+            status: 'waiting',
+            message: poll.message,
+            retryAfterMs: poll.retryAfterMs ?? null,
+            cooling: poll.cooling ?? false
+          }
         };
       }
       if (poll.status === 'scanned') {
         return {
-          status: 'scanned',
-          message: poll.message
+          statusCode: 200,
+          body: {
+            status: 'scanned',
+            message: poll.message
+          }
         };
       }
       if (poll.status === 'cancelled' || poll.status === 'expired' || poll.status === 'failed') {
@@ -998,69 +1328,84 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           );
         }
         return {
-          status: poll.status,
-          message: poll.message
+          statusCode: 200,
+          body: {
+            status: poll.status,
+            message: poll.message
+          }
         };
       }
 
-      // 确认登录成功：加密保存凭据，并立即执行 baseline-only 建立基线游标
       qrSessions.delete(params.sessionId);
-      const now = Date.now();
-      const plaintextCredentials = serializeQishuiCredentials(poll.credentials);
-      let account = deps.vaultStore.saveAccount({
-        userId,
-        platform: 'qishui',
-        status: 'connected',
-        plaintextCredentials,
-        cursor: null,
-        lastVerifiedAt: now,
-        now
-      });
-
-      let baselineEstablished = false;
-      let baselineWarning: string | null = null;
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'qishui');
-        if (decrypted) {
-          const baseline = await qishuiSourceAdapter.fetchLikesSince(decrypted, null);
-          account = deps.vaultStore.saveAccount({
-            id: account.id,
-            userId,
-            platform: 'qishui',
-            status: 'connected',
-            plaintextCredentials,
-            cursor: baseline.nextCursor,
-            lastVerifiedAt: now,
-            now
-          });
-          baselineEstablished = true;
-        }
-      } catch (error) {
-        const safeCode = error instanceof DomainError ? error.code : 'UPSTREAM_ERROR';
-        const safeMsg =
-          error instanceof DomainError ? error.message : '汽水基线拉取暂时失败，稍后会自动重试';
-        baselineWarning = safeMsg;
-        request.log.warn(
-          { platform: 'qishui', stage: 'establish_baseline', errorCode: safeCode, reason: safeMsg },
-          '汽水扫码确认后建立基线失败'
-        );
+      const existing = deps.vaultStore.getAccount(userId, 'qishui');
+      if (
+        entry.epoch !== getQishuiEpoch(userId) ||
+        (existing?.id ?? null) !== entry.accountId ||
+        bindingKey(existing) !== entry.binding
+      ) {
+        return {
+          statusCode: 200,
+          body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
+        };
       }
-
-      deps.syncScheduler?.resumeSource('qishui');
-
-      return {
-        status: 'confirmed',
-        message: baselineWarning ? `登录成功（${baselineWarning}）` : poll.message,
-        baselineEstablished,
-        baselineWarning,
-        account: toPublicConnection(account)
-      };
+      try {
+        const { account, baselineWarning } = await bindQishui(
+          userId,
+          poll.credentials,
+          existing,
+          'qr',
+          undefined,
+          entry.epoch
+        );
+        return {
+          statusCode: 200,
+          body: {
+            status: 'confirmed',
+            message: baselineWarning ? `登录成功（${baselineWarning}）` : poll.message,
+            baselineEstablished: !baselineWarning,
+            baselineWarning,
+            account: toPublicConnection(account)
+          }
+        };
+      } catch (error) {
+        if (error instanceof QishuiUnverifiedOwnerConflictError) {
+          if (entry.epoch !== getQishuiEpoch(userId)) {
+            return {
+              statusCode: 200,
+              body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
+            };
+          }
+          const recoveryToken = issueQishuiRecoveryToken(
+            userId,
+            poll.credentials,
+            bindingKey(existing),
+            entry.epoch
+          );
+          return {
+            statusCode: 409,
+            body: {
+              error: {
+                code: error.reasonCode,
+                message: error.message,
+                recoveryToken
+              }
+            }
+          };
+        }
+        return {
+          statusCode: 200,
+          body: {
+            status: 'failed',
+            message: error instanceof DomainError ? error.message : '汽水连接失败，请稍后重试'
+          }
+        };
+      }
     })();
 
     qrPollInFlight.set(params.sessionId, work);
     try {
-      const responsePayload = await work;
-      return reply.send(responsePayload);
+      const result = await work;
+      return reply.code(result.statusCode).send(result.body);
     } finally {
       qrPollInFlight.delete(params.sessionId);
     }
@@ -1081,8 +1426,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     let valid = false;
     let accountLabel: string | null = null;
+    let credentialsForStorage: (() => string) | undefined;
     try {
       const checkResult = await qishuiSourceAdapter.checkAuth(account);
+      if (checkResult.valid) credentialsForStorage = checkResult.credentialsForStorage;
       valid = checkResult.valid;
       accountLabel = checkResult.accountLabel;
     } catch (error) {
@@ -1098,7 +1445,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       !latest ||
       latest.id !== snapshotId ||
       latest.updatedAt !== snapshotUpdatedAt ||
-      latest.credentials !== snapshotCredentials
+      latest.credentials !== snapshotCredentials ||
+      latest.cursor !== account.cursor
     ) {
       if (!latest) {
         return reply.send({
@@ -1125,7 +1473,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       userId: latest.userId,
       platform: latest.platform,
       status: valid ? 'connected' : 'expired',
-      plaintextCredentials: latest.credentials,
+      plaintextCredentials: credentialsForStorage?.() ?? latest.credentials,
       cursor: latest.cursor,
       lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
       now
@@ -1149,21 +1497,195 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
   });
 
+  // 手动粘贴汽水音乐 Cookie / sessionid 兜底连接，或携带一次性确认令牌完成 409 恢复（绝不回显明文）
+  app.post('/v1/connections/qishui', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const body = parseOrThrow(qishuiConnectRequestSchema.safeParse(request.body ?? {}));
+
+    const expectedEpoch = getQishuiEpoch(userId);
+    const existing = deps.vaultStore.getAccount(userId, 'qishui');
+    let credentials: QishuiCredentials;
+    let mode: 'manual' | 'qr' = 'manual';
+
+    if (body.recoveryToken) {
+      const tokenEntry = consumeQishuiRecoveryToken(userId, body.recoveryToken);
+      if (
+        !tokenEntry ||
+        tokenEntry.epoch !== expectedEpoch ||
+        bindingKey(existing) !== tokenEntry.binding
+      ) {
+        return sendError(
+          reply,
+          409,
+          'RECOVERY_TOKEN_INVALID',
+          QISHUI_RECOVERY_TOKEN_INVALID_MESSAGE
+        );
+      }
+      credentials = tokenEntry.credentials;
+      mode = 'qr';
+    } else {
+      const rawInput = body.cookie!;
+      const isBareSessionId = !rawInput.includes('=') && !rawInput.includes(';');
+      const normalizedCookie = isBareSessionId ? `sessionid=${rawInput}` : rawInput;
+      const sessionId = isBareSessionId
+        ? rawInput
+        : extractSessionIdFromCookie(normalizedCookie);
+
+      if (!sessionId) {
+        throw new ValidationError('未能识别有效的汽水音乐 sessionid，请检查后重新粘贴');
+      }
+
+      const parsedDevice = existing
+        ? parseQishuiCredentials(existing.credentials)?.device
+        : undefined;
+      const device: QishuiDeviceIdentity = isQishuiDeviceIdentity(parsedDevice)
+        ? parsedDevice
+        : deps.dataDir
+          ? loadOrCreateQishuiDeviceIdentity(deps.dataDir)
+          : generateDeviceIdentity();
+
+      credentials = {
+        sessionId,
+        cookie: normalizedCookie,
+        device,
+        expiresAt: null
+      };
+    }
+
+    try {
+      const { account, accountLabel, baselineEstablished, baselineWarning, recoveryStrategy } =
+        await bindQishui(
+          userId,
+          credentials,
+          existing,
+          mode,
+          body.recoveryStrategy,
+          expectedEpoch
+        );
+      return reply.send({
+        connection: toPublicConnection(account),
+        accountLabel,
+        baselineEstablished,
+        baselineWarning,
+        recoveryStrategy
+      });
+    } catch (error) {
+      if (error instanceof QishuiUnverifiedOwnerConflictError) {
+        return sendError(reply, 409, error.reasonCode, error.message);
+      }
+      if (error instanceof ConflictError) throw error;
+      if (error instanceof AuthExpiredError) {
+        return sendError(
+          reply,
+          401,
+          'AUTH_EXPIRED',
+          '汽水音乐凭证无效或已过期，请检查后重新粘贴'
+        );
+      }
+      if (error instanceof RateLimitedError) {
+        return sendError(reply, 429, error.code, '汽水音乐请求触发限流，请稍后重试');
+      }
+      if (error instanceof DomainError && error.code === 'UPSTREAM_TIMEOUT') {
+        return sendError(reply, 504, error.code, '汽水音乐校验超时，请稍后重试');
+      }
+      request.log.warn(
+        {
+          platform: 'qishui',
+          stage: mode === 'qr' ? 'qr_recovery' : 'manual_connect',
+          errorCode: error instanceof DomainError ? error.code : 'UPSTREAM_ERROR'
+        },
+        '汽水音乐手动连接失败'
+      );
+      return sendError(
+        reply,
+        502,
+        'UPSTREAM_ERROR',
+        '汽水音乐连接服务暂时不可用，请稍后重试'
+      );
+    }
+  });
+
+  // 断开当前汽水音乐连接（清空凭据与游标、推进代次、作废待确认扫码/恢复令牌、阻断在途旧批写入；绝不删除 Vault 歌曲）
+  app.delete('/v1/connections/qishui', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const existing = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!deps.vaultStore.deleteAccount) {
+      if (existing) {
+        return sendError(reply, 501, 'NOT_SUPPORTED', '当前存储后端不支持断开平台连接');
+      }
+      bumpQishuiEpoch(userId);
+      clearQishuiUserMemorySessions(userId);
+      return reply.send({
+        ok: true,
+        disconnected: false,
+        platform: 'qishui'
+      });
+    }
+
+    const disconnected = deps.vaultStore.deleteAccount(userId, 'qishui');
+    bumpQishuiEpoch(userId);
+    clearQishuiUserMemorySessions(userId);
+    return reply.send({
+      ok: true,
+      disconnected,
+      platform: 'qishui'
+    });
+  });
+
   // 显式分批导入汽水历史「我喜欢」
   app.post('/v1/connections/qishui/import-history', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(qishuiImportHistorySchema.safeParse(request.body ?? {}));
 
-    const account = deps.vaultStore.getAccount(userId, 'qishui');
-    if (!account) {
+    const sourceSnapshot = deps.vaultStore.getAccount(userId, 'qishui');
+    const startEpoch = getQishuiEpoch(userId);
+
+    const buildAbortedImportResponse = (filterMode: 'timestamp' | 'recent_fallback' | 'all' = 'all') => ({
+      status: 'aborted' as const,
+      aborted: true,
+      page: body.page,
+      pageSize: body.pageSize,
+      importedCount: 0,
+      filterMode,
+      nextCursor: null,
+      hasMore: false,
+      total: null,
+      batch: null,
+      importSessionId: null,
+      message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
+    });
+
+    // 若携带了跨页 importSessionId，先在拉取源数据前核对绑定实例与代次，防止换绑后串号导入
+    if (body.importSessionId) {
+      sweepExpiredQishuiImportSessions();
+      const sessionEntry = qishuiImportSessions.get(body.importSessionId);
+      if (
+        !sessionEntry ||
+        !sourceSnapshot ||
+        sourceSnapshot.status !== 'connected' ||
+        sessionEntry.userId !== userId ||
+        sessionEntry.accountId !== sourceSnapshot.id ||
+        sessionEntry.epoch !== startEpoch
+      ) {
+        if (sessionEntry) {
+          qishuiImportSessions.delete(body.importSessionId);
+        }
+        return reply.send(buildAbortedImportResponse());
+      }
+    }
+
+    if (!sourceSnapshot) {
       throw new NotFoundError('汽水音乐账号尚未连接');
     }
-    if (account.status === 'expired') {
+    if (sourceSnapshot.status === 'expired') {
       throw new AuthExpiredError('qishui', '汽水授权已过期，请重新扫码连接');
     }
-    if (account.status !== 'connected') {
+    if (sourceSnapshot.status !== 'connected') {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', '汽水音乐账号当前未处于已连接状态');
     }
+
+    const activeImportSessionId =
+      body.importSessionId ?? issueQishuiImportSession(userId, sourceSnapshot.id, startEpoch);
 
     const registeredTargets = deps.syncPipeline.listTargetPlatforms();
     const targetPlatform = body.targetPlatform ?? registeredTargets[0];
@@ -1186,11 +1708,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const batch = await qishuiSourceAdapter.fetchHistoryBatch(
-      account,
+      sourceSnapshot,
       body.page,
       body.pageSize,
       body.cursor
     );
+
+    // 取页期间若账号已断开或换绑，立即中止且零新增入库
+    const afterFetch = deps.vaultStore.getAccount(userId, 'qishui');
+    if (getQishuiEpoch(userId) !== startEpoch || !sameSourceVersion(sourceSnapshot, afterFetch)) {
+      qishuiImportSessions.delete(activeImportSessionId);
+      return reply.send(buildAbortedImportResponse());
+    }
 
     const now = Date.now();
     const effectiveSinceMs =
@@ -1224,15 +1753,28 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       selectedItems = batch.items.slice(0, body.limit);
     }
 
-    const syncResult =
-      selectedItems.length > 0
-        ? await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
-            targetPlatform,
-            dryRun: body.dryRun,
-            allowAgentFallback: body.allowAgentFallback,
-            maxAgentTurns: body.maxAgentTurns
-          })
-        : null;
+    let syncResult = null;
+    if (selectedItems.length > 0) {
+      try {
+        syncResult = await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
+          sourceSnapshot,
+          targetPlatform,
+          dryRun: body.dryRun,
+          allowAgentFallback: body.allowAgentFallback,
+          maxAgentTurns: body.maxAgentTurns
+        });
+      } catch (error) {
+        if (error instanceof SourceChangedError) {
+          qishuiImportSessions.delete(activeImportSessionId);
+          return reply.send(buildAbortedImportResponse(filterMode));
+        }
+        throw error;
+      }
+    }
+
+    if (!batch.hasMore) {
+      qishuiImportSessions.delete(activeImportSessionId);
+    }
 
     return reply.send({
       page: body.page,
@@ -1242,6 +1784,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,
+      importSessionId: batch.hasMore ? activeImportSessionId : null,
       batch: syncResult
     });
   });
@@ -2514,25 +3057,36 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     let aborted = false;
     let lastNextCursor: string | null = null;
     for (const sourceAdapter of candidateSources) {
-      const account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+      let account = deps.vaultStore.getAccount(userId, sourceAdapter.id);
       if (!account || account.status !== 'connected') {
         continue;
       }
 
-      let accountSnapshot = {
-        id: account.id,
-        updatedAt: account.updatedAt,
-        credentials: account.credentials
-      };
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
-        const batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
-          targetPlatform,
-          dryRun: body.dryRun,
-          allowAgentFallback: body.allowAgentFallback,
-          maxAgentTurns: body.maxAgentTurns
-        });
+        // 上游返回时可能已经换绑或推进进度，旧批次不能进入入库与投递流水线。
+        const current = deps.vaultStore.getAccount(userId, sourceAdapter.id);
+        if (!sameSourceVersion(account, current)) {
+          aborted = true;
+          lastNextCursor = current?.cursor ?? null;
+          break;
+        }
+        let batchResult;
+        try {
+          batchResult = await deps.syncPipeline.ingestAndSync(userId, page.items, {
+            sourceSnapshot: account,
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          });
+        } catch (error) {
+          if (!(error instanceof SourceChangedError)) throw error;
+          aborted = true;
+          lastNextCursor = deps.vaultStore.getAccount(userId, sourceAdapter.id)?.cursor ?? null;
+          break;
+        }
         batches.push(batchResult);
 
         // 发生 AuthExpiredError 熔断时严禁推进游标，并立即终止所有后续源拉取
@@ -2546,31 +3100,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (!body.dryRun && page.nextCursor !== null) {
           // 写回游标前重读当前账户快照，防止并发换绑时旧同步覆盖新账号凭据
           const latest = deps.vaultStore.getAccount(userId, sourceAdapter.id);
-          if (
-            !latest ||
-            latest.id !== accountSnapshot.id ||
-            latest.updatedAt !== accountSnapshot.updatedAt ||
-            latest.credentials !== accountSnapshot.credentials
-          ) {
+          if (!latest || !sameSourceVersion(account, latest)) {
             aborted = true;
             lastNextCursor = latest?.cursor ?? cursor;
             break;
           }
 
+          const credentials: string = page.credentialsForStorage?.() ?? latest.credentials;
           const updated = deps.vaultStore.saveAccount({
             id: latest.id,
             userId: latest.userId,
             platform: latest.platform,
             status: latest.status,
-            plaintextCredentials: latest.credentials,
+            plaintextCredentials: credentials,
             cursor: page.nextCursor,
             lastVerifiedAt: latest.lastVerifiedAt
           });
-          accountSnapshot = {
-            id: updated.id,
-            updatedAt: updated.updatedAt,
-            credentials: latest.credentials
-          };
+          account = { ...latest, credentials, cursor: updated.cursor, updatedAt: updated.updatedAt };
         }
 
         cursor = page.nextCursor;
