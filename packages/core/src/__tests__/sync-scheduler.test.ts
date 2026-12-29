@@ -373,4 +373,139 @@ describe('SyncScheduler', () => {
       vaultStore.close();
     }
   });
+
+  it('多目标动态发现：仅 Spotify、双目标与单目标 401 隔离、无目标跳过', async () => {
+    const cipher = AesGcmSecretCipher.fromBase64Key(
+      Buffer.from('0123456789abcdef0123456789abcdef').toString('base64')
+    );
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const trackResolver = new DefaultTrackResolver({ vaultStore });
+    const entitlementGate = new OpenSourceEntitlementGate();
+
+    const makeTarget = (id: 'apple_music' | 'spotify', failAuth = false) => {
+      let searchSeq = 0;
+      const addToLibrary = vi.fn((_acc: unknown, catalogId: string) => {
+        if (failAuth) {
+          return Promise.reject(new AuthExpiredError(id, 'expired'));
+        }
+        return Promise.resolve({ catalogTrackId: catalogId, added: true, alreadyPresent: false });
+      });
+      const adapter: TargetAdapter = {
+        id,
+        checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: id, expiresAt: null })),
+        searchCatalog: vi.fn((_acc, q: string) => {
+          searchSeq += 1;
+          return Promise.resolve([
+            {
+              platform: id,
+              catalogTrackId: `${id}-${String(searchSeq)}`,
+              title: '新歌',
+              artist: '歌手',
+              album: '专辑',
+              releaseYear: 2024,
+              isrc: q.startsWith('CN') ? q : null,
+              url: null,
+              variantKind: 'original' as const
+            }
+          ]);
+        }),
+        addToLibrary
+      };
+      return { adapter, addToLibrary };
+    };
+
+    const apple = makeTarget('apple_music', true);
+    const spotify = makeTarget('spotify', false);
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver,
+      entitlementGate,
+      targetAdapters: { apple_music: apple.adapter, spotify: spotify.adapter }
+    });
+
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ sessionId: 'qs-secret' }),
+      cursor: 'c-0'
+    });
+
+    let trackSeq = 1;
+    const fetchLikesSince = vi.fn(() => {
+      const seq = trackSeq++;
+      return Promise.resolve({
+        items: [
+          {
+            platform: 'qishui' as const,
+            platformTrackId: `qs-${String(seq)}`,
+            title: '新歌',
+            artist: '歌手',
+            album: '专辑',
+            isrc: `CNABC240000${String(seq)}`,
+            durationMs: 180_000,
+            url: null
+          }
+        ],
+        nextCursor: `c-${String(seq)}`,
+        hasMore: false
+      });
+    });
+    const sourceAdapter: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: vi.fn(() => Promise.resolve({ valid: true, accountLabel: 'QS', expiresAt: null })),
+      fetchLikesSince,
+      fetchAllLikesPaged: vi.fn(() => Promise.resolve({ items: [], nextCursor: null, hasMore: false }))
+    };
+
+    let nowMs = 1_000;
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: sourceAdapter },
+      intervalMs: 100,
+      now: () => nowMs
+    });
+
+    // 1. 无目标连接 -> 跳过且不拉取来源
+    const skipped = await scheduler.tickSource('qishui');
+    expect(skipped.status).toBe('skipped_not_connected');
+    expect(fetchLikesSince).not.toHaveBeenCalled();
+
+    // 2. 仅连 Spotify -> 只向 Spotify 投递并推进游标
+    nowMs += 200;
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'sp-tok' })
+    });
+    const onlySp = await scheduler.tickSource('qishui');
+    expect(onlySp.status).toBe('completed');
+    expect(onlySp.cursorUpdated).toBe(true);
+    expect(onlySp.batches).toHaveLength(1);
+    expect(onlySp.batches[0]?.targetPlatform).toBe('spotify');
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(apple.addToLibrary).not.toHaveBeenCalled();
+
+    // 3. 双目标并发且 Apple Music 401 -> 标 Apple expired，仍向 Spotify 投递，冻结源游标
+    nowMs += 200;
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'am-exp' })
+    });
+    const dual = await scheduler.tickSource('qishui');
+    expect(dual.status).toBe('failed');
+    expect(dual.cursorUpdated).toBe(false);
+    expect(dual.batches).toHaveLength(2);
+    expect(vaultStore.getAccount('local-user', 'apple_music')?.status).toBe('expired');
+    expect(vaultStore.getAccount('local-user', 'spotify')?.status).toBe('connected');
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(2);
+    expect(vaultStore.getAccount('local-user', 'qishui')?.cursor).toBe('c-1');
+
+    await scheduler.stop();
+    vaultStore.close();
+  });
 });

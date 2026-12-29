@@ -12,6 +12,11 @@ export interface AuthCheckResult extends SourceCredentialUpdate {
   accountLabel: string | null;
   expiresAt: number | null;
   reason?: string;
+  /**
+   * 平台侧稳定账号标识（如 Spotify `/v1/me` 的 `id`）。
+   * 仅用于识别「同一平台换绑到不同账号」；平台不提供稳定标识时为 null 或缺省。
+   */
+  platformUserId?: string | null;
 }
 
 export interface LikesPageResult extends SourceCredentialUpdate {

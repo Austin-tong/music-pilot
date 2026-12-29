@@ -44,6 +44,8 @@ export interface LinkPlatformItemInput {
   variantKind?: VariantKind;
   syncStatus?: SyncStatus;
   matchReason?: string | null;
+  /** 目标条目（role === 'target'）投递时绑定的目标账号行主键；缺省为 null。 */
+  targetAccountId?: string | null;
   now?: number;
 }
 
@@ -57,6 +59,9 @@ export interface RebindTargetItemInput {
   rawAlbum?: string | null;
   rawUrl?: string | null;
   matchReason?: string | null;
+  variantKind?: VariantKind;
+  /** 换绑投递时绑定的目标账号行主键；缺省保留原值。 */
+  targetAccountId?: string | null;
   syncStatus?: SyncStatus;
   now?: number;
 }
@@ -110,6 +115,10 @@ export interface UpdateUserSettingsInput {
   /** 明文 API Key（落盘前由 VaultStore 通过 SecretCipher 加密）；undefined 表示保留原密钥，null 或 clearLlmApiKey 表示清空。 */
   llmApiKey?: string | null;
   clearLlmApiKey?: boolean;
+  /** 非敏感公共 OAuth2 PKCE Client ID。 */
+  spotifyClientId?: string | null;
+  /** 非敏感网易云桥接服务地址。 */
+  neteaseBridgeUrl?: string | null;
   now?: number;
 }
 
@@ -140,6 +149,19 @@ export interface VaultStore {
   recordSyncEvent(input: RecordSyncEventInput): SyncEvent;
   listSyncEvents(input: ListSyncEventsInput): PagedResult<SyncEvent>;
   saveAccount(input: SaveAccountInput): PlatformAccount;
+  /**
+   * 目标平台换绑到不同账号身份时，在事务内轮换绑定行主键：
+   * 删除旧 platform_accounts 行并以全新主键写入（保留游标），绝不删除任何 canonical_tracks、
+   * 平台条目或目录映射。仅用于让 platform_items.target_account_id 投递完成态与新账号对齐，
+   * 避免旧 synced 状态让新账号假成功跳过。
+   */
+  rebindAccountWithNewId?(input: SaveAccountInput): PlatformAccount;
+  /**
+   * 条件更新：仅当目标账号行仍存在且与给定快照（id / updatedAt / 凭据）完全一致时，
+   * 才把该行标记为 expired。严禁重新插入已删除行，也严禁用旧凭据覆盖重连后的新凭据。
+   * 返回 true 表示本次确实完成了过期标记。
+   */
+  markAccountExpiredIfUnchanged?(snapshot: DecryptedPlatformAccount): boolean;
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
   listAccounts(userId: string): PlatformAccount[];
   deleteAccount?(userId: string, platform: PlatformId): boolean;

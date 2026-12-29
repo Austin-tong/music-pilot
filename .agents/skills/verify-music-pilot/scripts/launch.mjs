@@ -6,6 +6,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync
 } from 'node:fs';
@@ -31,16 +32,20 @@ function parseArgs(argv) {
     withAuth: false,
     password: '',
     seedDemo: true,
-    timeoutMs: 15_000
+    timeoutMs: 15_000,
+    reuseDataDir: false,
+    masterKeyFile: ''
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--port') opts.port = Number(argv[++i] ?? '0');
     else if (arg === '--data-dir') opts.dataDir = resolve(argv[++i]);
     else if (arg === '--evidence-dir') opts.evidenceDir = resolve(argv[++i]);
+    else if (arg === '--master-key-file') opts.masterKeyFile = resolve(argv[++i]);
     else if (arg === '--with-auth') opts.withAuth = true;
     else if (arg === '--password') opts.password = argv[++i] ?? '';
     else if (arg === '--no-seed') opts.seedDemo = false;
+    else if (arg === '--reuse-data-dir') opts.reuseDataDir = true;
     else if (arg === '--timeout-ms') opts.timeoutMs = Number(argv[++i] ?? '15000');
   }
   return opts;
@@ -130,6 +135,23 @@ if (overlapReason) {
   process.exit(1);
 }
 
+// 外部传入的 --master-key-file 会被 verify-server.mjs 读取甚至创建，必须与 dataDir 同级做路径安全校验：
+// 先解析符号链接得到真实路径，再拒绝根目录、用户主目录、~/.music-pilot 及其子路径。
+const realMasterKeyFile = opts.masterKeyFile ? canonicalizePath(opts.masterKeyFile) : '';
+if (realMasterKeyFile) {
+  const keyProtectedReason = getProtectedPathReason(realMasterKeyFile);
+  if (keyProtectedReason) {
+    console.error(
+      JSON.stringify({
+        ok: false,
+        error: `--master-key-file rejected: ${keyProtectedReason}`,
+        masterKeyFile: realMasterKeyFile
+      })
+    );
+    process.exit(1);
+  }
+}
+
 if (existsSync(realDataDir)) {
   const stat = statSync(realDataDir);
   if (!stat.isDirectory()) {
@@ -137,8 +159,20 @@ if (existsSync(realDataDir)) {
     process.exit(1);
   }
   const entries = readdirSync(realDataDir);
-  const nonMarkerEntries = entries.filter((entry) => entry !== MANAGED_MARKER_FILE);
-  if (nonMarkerEntries.length > 0) {
+  if (opts.reuseDataDir) {
+    // 重启场景：仅允许复用带有本工具托管标记的 dataDir，绝不复用任意外部目录。
+    if (!entries.includes(MANAGED_MARKER_FILE)) {
+      console.error(
+        JSON.stringify({
+          ok: false,
+          error: `refusing to reuse dataDir without managed marker (${MANAGED_MARKER_FILE}): ${realDataDir}`
+        })
+      );
+      process.exit(1);
+    }
+  } else {
+    const nonMarkerEntries = entries.filter((entry) => entry !== MANAGED_MARKER_FILE);
+    if (nonMarkerEntries.length > 0) {
     console.error(
       JSON.stringify({
         ok: false,
@@ -147,6 +181,7 @@ if (existsSync(realDataDir)) {
       })
     );
     process.exit(1);
+    }
   }
 }
 
@@ -173,6 +208,12 @@ if (realEvidenceDir) {
 const dbPath = join(realDataDir, 'music-pilot.sqlite');
 await runCommand(process.execPath, [migrateEntry, dbPath], { VAULT_DB_PATH: dbPath });
 
+const stateFile = join(realDataDir, 'verify-instance.json');
+if (opts.reuseDataDir && existsSync(stateFile)) {
+  // 避免 waitForReady 读到上一代实例的过期元数据。
+  rmSync(stateFile, { force: true });
+}
+
 const logPath = join(realDataDir, 'server.log');
 const logFd = openSync(logPath, 'a');
 const serverArgs = [
@@ -189,6 +230,9 @@ const serverArgs = [
 if (realEvidenceDir) {
   serverArgs.push('--evidence-dir', realEvidenceDir);
 }
+if (realMasterKeyFile) {
+  serverArgs.push('--master-key-file', realMasterKeyFile);
+}
 if (opts.withAuth) {
   serverArgs.push('--with-auth');
   if (opts.password) {
@@ -204,9 +248,18 @@ const child = spawn(process.execPath, serverArgs, {
   detached: true,
   stdio: ['ignore', logFd, logFd]
 });
+// 在 unref 之前立刻落盘 detached 子进程 PID：即使 verify-instance.json 尚未写出，
+// 上层编排器（run-e2e.mjs）也能在收到信号时按此文件停掉残留的 detached server。
+try {
+  writeFileSync(join(realDataDir, 'server.pid'), `${child.pid}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  });
+} catch {
+  // PID 落盘失败不应阻断启动；verify-instance.json 仍是主要元数据来源。
+}
 child.unref();
 
-const stateFile = join(realDataDir, 'verify-instance.json');
 try {
   const meta = await waitForReady(stateFile, opts.withAuth, opts.seedDemo, opts.timeoutMs);
   console.log(JSON.stringify({ ok: true, stateFile, logPath, ...meta }, null, 2));

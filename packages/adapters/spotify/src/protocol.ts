@@ -271,6 +271,7 @@ export async function checkSpotifyAuth(
         return {
           valid: false,
           accountLabel: null,
+          platformUserId: null,
           expiresAt: null,
           reason: 'Spotify 授权已过期或无权限'
         };
@@ -298,6 +299,7 @@ export async function checkSpotifyAuth(
       return {
         valid: true,
         accountLabel: displayName ?? userId ?? null,
+        platformUserId: userId ?? null,
         expiresAt: ctx.expiresAt
       };
     }

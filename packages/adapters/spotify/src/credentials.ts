@@ -36,7 +36,13 @@ export const spotifyCredentialsSchema = z.object({
   expiresAt: z.number().int().nonnegative('expiresAt 必须为非负整数毫秒时间戳'),
   market: spotifyMarketSchema.optional(),
   apiBaseUrl: httpUrlSchema.optional(),
-  accountsBaseUrl: httpUrlSchema.optional()
+  accountsBaseUrl: httpUrlSchema.optional(),
+  /**
+   * 去敏后的目标账号身份摘要（由服务端写入）。
+   * 用于识别「同平台换绑到不同账号」并在事务内轮换绑定行主键，避免旧 synced 状态假成功跳过新账号。
+   * 同账号刷新 accessToken/refreshToken 时该摘要保持不变。
+   */
+  platformAccountIdentity: z.string().trim().min(1).optional()
 });
 
 export type SpotifyCredentials = z.infer<typeof spotifyCredentialsSchema>;
@@ -53,6 +59,8 @@ export interface SpotifyRequestContext {
   market?: string;
   apiBaseUrl: string;
   accountsBaseUrl: string;
+  /** 去敏后的目标账号身份摘要（透传保留，保证令牌轮换后仍能识别同账号）。 */
+  platformAccountIdentity?: string;
 }
 
 function stripTrailingSlash(url: string): string {
@@ -80,6 +88,9 @@ export function serializeSpotifyCredentials(credentials: SpotifyCredentials): st
   }
   if (credentials.accountsBaseUrl !== undefined) {
     payload['accountsBaseUrl'] = stripTrailingSlash(credentials.accountsBaseUrl);
+  }
+  if (credentials.platformAccountIdentity !== undefined) {
+    payload['platformAccountIdentity'] = credentials.platformAccountIdentity;
   }
   return JSON.stringify(payload);
 }
@@ -129,6 +140,9 @@ export function parseSpotifyCredentials(
   }
   if (parsed.data.market !== undefined) {
     ctx.market = parsed.data.market;
+  }
+  if (parsed.data.platformAccountIdentity !== undefined) {
+    ctx.platformAccountIdentity = parsed.data.platformAccountIdentity;
   }
   return ctx;
 }

@@ -71,6 +71,14 @@ export function normalizeBridgeBaseUrl(raw: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new DomainError('VALIDATION_ERROR', '网易云桥地址仅支持 http:// 或 https:// 协议');
   }
+  // 严禁 URL 内嵌凭据，防止口令原文落库并由 GET /v1/settings 回显
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new DomainError('VALIDATION_ERROR', '网易云桥地址不得包含用户名或密码');
+  }
+  // 严禁携带无用查询参数与片段，避免敏感参数原文落库回显
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new DomainError('VALIDATION_ERROR', '网易云桥地址不得包含查询参数或片段');
+  }
   return parsed.toString().replace(/\/+$/, '');
 }
 
