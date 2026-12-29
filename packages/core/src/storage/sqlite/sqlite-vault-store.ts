@@ -241,12 +241,22 @@ function buildStatusCondition(status: SyncStatus): SQL {
       AND pi.role = 'source'
       AND pi.sync_status = 'suppressed'
   )`;
-  const hasUnresolvedTargetFailedEvent = sql`EXISTS (
+  const buildLatestUnresolvedTargetEventCondition = (
+    targetStatus: 'failed' | 'unavailable'
+  ) => sql`EXISTS (
     SELECT 1 FROM sync_events se
     WHERE se.user_id = ${canonicalTracks.userId}
       AND se.canonical_track_id = ${canonicalTracks.id}
       AND se.target_platform IS NOT NULL
-      AND se.status = 'failed'
+      AND se.status = ${targetStatus}
+      AND se.rowid = (
+        SELECT se_latest.rowid FROM sync_events se_latest
+        WHERE se_latest.user_id = se.user_id
+          AND se_latest.canonical_track_id = se.canonical_track_id
+          AND se_latest.target_platform = se.target_platform
+        ORDER BY se_latest.created_at DESC, se_latest.rowid DESC
+        LIMIT 1
+      )
       AND NOT EXISTS (
         SELECT 1 FROM platform_items pi_ok INDEXED BY idx_platform_items_user_canonical
         WHERE pi_ok.user_id = ${canonicalTracks.userId}
@@ -256,21 +266,10 @@ function buildStatusCondition(status: SyncStatus): SQL {
           AND pi_ok.sync_status = 'synced'
       )
   )`;
-  const hasUnresolvedTargetUnavailableEvent = sql`EXISTS (
-    SELECT 1 FROM sync_events se
-    WHERE se.user_id = ${canonicalTracks.userId}
-      AND se.canonical_track_id = ${canonicalTracks.id}
-      AND se.target_platform IS NOT NULL
-      AND se.status = 'unavailable'
-      AND NOT EXISTS (
-        SELECT 1 FROM platform_items pi_ok INDEXED BY idx_platform_items_user_canonical
-        WHERE pi_ok.user_id = ${canonicalTracks.userId}
-          AND pi_ok.canonical_track_id = ${canonicalTracks.id}
-          AND pi_ok.role = 'target'
-          AND pi_ok.platform = se.target_platform
-          AND pi_ok.sync_status = 'synced'
-      )
-  )`;
+  const hasUnresolvedTargetFailedEvent =
+    buildLatestUnresolvedTargetEventCondition('failed');
+  const hasUnresolvedTargetUnavailableEvent =
+    buildLatestUnresolvedTargetEventCondition('unavailable');
   const isFailed = sql`(${hasTargetFailed} OR ${hasUnresolvedTargetFailedEvent} OR (NOT ${hasTargetSynced} AND NOT ${hasTargetUnavailable} AND NOT ${hasSourceUnavailable} AND ${hasSourceFailed}))`;
 
   // 多目标语义：只要任意目标条目或未完成目标事件仍处于 failed / unavailable，

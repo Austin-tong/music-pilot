@@ -1006,4 +1006,104 @@ describe('SqliteVaultStore (VaultStore Seam)', () => {
       trackArtist: 'The Weeknd'
     });
   });
+
+  it('Bug D 回归：sync_events 按 (user_id, canonical_track_id, target_platform) 仅判最新一条事件', () => {
+    // ① Apple synced + Spotify 先 failed 后 unavailable -> failed=0, unavailable=1
+    const tRetryUnavail = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '先失败后暂无正版',
+      artist: 'Artist 1'
+    });
+    store.linkPlatformItem({
+      userId: 'user-a',
+      canonicalTrackId: tRetryUnavail.id,
+      platform: 'apple_music',
+      role: 'target',
+      platformTrackId: 'am-retry-1',
+      rawTitle: '先失败后暂无正版',
+      rawArtist: 'Artist 1',
+      syncStatus: 'synced'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tRetryUnavail.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'deterministic',
+      status: 'failed',
+      reason: '首次写入失败',
+      createdAt: 100
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tRetryUnavail.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'agent',
+      status: 'unavailable',
+      reason: '重试搜空暂无正版',
+      createdAt: 101
+    });
+
+    // ② 无 Spotify target item 时先 failed(100) 后 synced(101) -> failed=0, unavailable=0
+    const tFailedThenSynced = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '先失败后成功',
+      artist: 'Artist 2'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tFailedThenSynced.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'deterministic',
+      status: 'failed',
+      reason: '首次失败',
+      createdAt: 100
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tFailedThenSynced.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'deterministic',
+      status: 'synced',
+      reason: '重试成功',
+      createdAt: 101
+    });
+
+    // ③ 无 Spotify target item 时先 unavailable(100) 后 synced(101) -> failed=0, unavailable=0
+    const tUnavailThenSynced = store.upsertCanonicalTrack({
+      userId: 'user-a',
+      title: '先暂无正版后成功',
+      artist: 'Artist 3'
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tUnavailThenSynced.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'agent',
+      status: 'unavailable',
+      reason: '首次搜空',
+      createdAt: 100
+    });
+    store.recordSyncEvent({
+      userId: 'user-a',
+      canonicalTrackId: tUnavailThenSynced.id,
+      sourcePlatform: 'qishui',
+      targetPlatform: 'spotify',
+      resolutionStage: 'agent',
+      status: 'synced',
+      reason: '后续匹配成功',
+      createdAt: 101
+    });
+
+    const failedRes = store.queryTracks({ userId: 'user-a', status: 'failed' });
+    const unavailRes = store.queryTracks({ userId: 'user-a', status: 'unavailable' });
+
+    expect(failedRes.total).toBe(0);
+    expect(unavailRes.total).toBe(1);
+    expect(unavailRes.items[0]?.canonical.id).toBe(tRetryUnavail.id);
+  });
 });
