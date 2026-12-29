@@ -633,4 +633,377 @@ describe('汽水旧版无 ID 且已失效绑定 409 恢复与断开连接', () =
       await f.close();
     }
   });
+
+  it('P1-1：历史导入在取页、排队、首曲解析与跨页四时点遇到断开/换绑均中止且零写入', async () => {
+    const points = ['fetch', 'queue', 'resolve', 'next_page'] as const;
+    for (const point of points) {
+      const f = createFixture();
+      try {
+        f.vaultStore.saveAccount({
+          userId: f.userId,
+          platform: 'qishui',
+          status: 'connected',
+          cursor: serializeBaselineCursor('OLD_ANCHOR'),
+          plaintextCredentials: serializeQishuiCredentials({
+            platformUserId: 'qs-uid-old',
+            sessionId: 'new_sess_secret',
+            cookie: 'sessionid=new_sess_secret',
+            device: { deviceId: '100', installId: '200', aid: '386088' }
+          })
+        });
+        const preserved = f.vaultStore.upsertCanonicalTrack({
+          userId: f.userId,
+          title: '已有曲目',
+          artist: '歌手'
+        });
+
+        const entered = deferred();
+        const release = deferred();
+
+        f.fetchLikesHook.mockImplementation(async () => {
+          if (point === 'fetch') {
+            entered.release();
+            await release.wait;
+          }
+          return likesResponse(['IMP_1', 'IMP_2']);
+        });
+
+        if (point === 'resolve') {
+          f.resolveHook.mockImplementationOnce(async () => {
+            entered.release();
+            await release.wait;
+          });
+        }
+
+        if (point === 'next_page') {
+          // 模拟第 1 页后断开再请求第 2 页
+          const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+          expect(delRes.statusCode).toBe(200);
+          const page2Res = await f.app.inject({
+            method: 'POST',
+            url: '/v1/connections/qishui/import-history',
+            payload: { page: 2, pageSize: 50, range: 'all', targetPlatform: 'apple_music' }
+          });
+          expect(page2Res.statusCode).toBe(404);
+          expect(f.writes).toEqual([]);
+          expect(f.vaultStore.queryTracks({ userId: f.userId }).total).toBe(1);
+          expect(f.vaultStore.getTrackDetail(f.userId, preserved.id)?.canonical.title).toBe('已有曲目');
+          continue;
+        }
+
+        if (point === 'queue') {
+          // 占用队列，模拟 import-history 排队等待
+          const holdEntered = deferred();
+          const holdRelease = deferred();
+          f.resolveHook.mockImplementationOnce(async () => {
+            holdEntered.release();
+            await holdRelease.wait;
+          });
+          const holder = f.app.inject({
+            method: 'POST',
+            url: '/v1/vault/ingest',
+            payload: {
+              targetPlatform: 'apple_music',
+              dryRun: true,
+              items: [{ platform: 'qq', platformTrackId: 'HOLD_1', title: 'HOLD', artist: '歌手' }]
+            }
+          });
+          await holdEntered.wait;
+
+          const impPromise = f.app.inject({
+            method: 'POST',
+            url: '/v1/connections/qishui/import-history',
+            payload: { page: 1, pageSize: 50, range: 'all', targetPlatform: 'apple_music' }
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+          expect(delRes.statusCode).toBe(200);
+          holdRelease.release();
+          await holder;
+          const impRes = await impPromise;
+          expect(impRes.statusCode).toBe(200);
+          expect(impRes.json<{ aborted?: boolean; importedCount: number }>().aborted).toBe(true);
+          expect(impRes.json<{ importedCount: number }>().importedCount).toBe(0);
+          expect(f.writes).toEqual([]);
+          expect(f.vaultStore.queryTracks({ userId: f.userId }).total).toBe(1); // 仅保留原有 1 首（dryRun 不写库）
+          continue;
+        }
+
+        const impPromise = f.app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui/import-history',
+          payload: { page: 1, pageSize: 50, range: 'all', targetPlatform: 'apple_music' }
+        });
+        await entered.wait;
+
+        const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+        expect(delRes.statusCode).toBe(200);
+        if (point === 'resolve') {
+          // 断开后再换绑另一账号 B
+          f.fetchLikesHook.mockResolvedValueOnce(likesResponse(['B_BASE']));
+          f.vaultStore.saveAccount({
+            userId: f.userId,
+            platform: 'qishui',
+            status: 'connected',
+            cursor: serializeBaselineCursor('B_BASE'),
+            plaintextCredentials: serializeQishuiCredentials({
+              platformUserId: 'qs-uid-new-b',
+              sessionId: 'new_sess_secret',
+              cookie: 'sessionid=new_sess_secret',
+              device: { deviceId: '100', installId: '200', aid: '386088' }
+            })
+          });
+        }
+        release.release();
+
+        const impRes = await impPromise;
+        expect(impRes.statusCode).toBe(200);
+        const body = impRes.json<{ aborted?: boolean; importedCount: number }>();
+        expect(body.aborted).toBe(true);
+        expect(body.importedCount).toBe(0);
+        expect(f.writes).toEqual([]);
+        expect(f.vaultStore.queryTracks({ userId: f.userId }).total).toBe(1);
+        expect(f.vaultStore.getTrackDetail(f.userId, preserved.id)?.canonical.title).toBe('已有曲目');
+      } finally {
+        await f.close();
+      }
+    }
+  });
+
+  it('P1-2：DELETE 推进代次后，迟到的手动连接与扫码轮询均不得复活已断开账号或覆盖同凭据重连', async () => {
+    // 场景 1：无绑定时挂起首个手动连接身份读取 -> 另一连接成功并 DELETE -> 放行旧手动请求
+    {
+      const f = createFixture();
+      f.vaultStore.deleteAccount(f.userId, 'qishui');
+      const meEntered = deferred();
+      const meRelease = deferred();
+      let blockFirst = true;
+      f.fetchMeHook.mockImplementation(async (session) => {
+        if (session === 'slow_sess' && blockFirst) {
+          blockFirst = false;
+          meEntered.release();
+          await meRelease.wait;
+          return meResponse('qs-uid-slow', '慢账号');
+        }
+        return meResponse('qs-uid-fast', '快账号');
+      });
+      f.fetchLikesHook.mockResolvedValue(likesResponse(['BASE_1']));
+      try {
+        const slowReq = f.app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui',
+          payload: { cookie: 'sessionid=slow_sess' }
+        });
+        await meEntered.wait;
+
+        const fastReq = await f.app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui',
+          payload: { cookie: 'sessionid=fast_sess' }
+        });
+        expect(fastReq.statusCode).toBe(200);
+
+        const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+        expect(delRes.statusCode).toBe(200);
+        expect(f.vaultStore.getAccount(f.userId, 'qishui')).toBeNull();
+
+        meRelease.release();
+        const slowRes = await slowReq;
+        expect(slowRes.statusCode).toBe(409);
+        expect(f.vaultStore.getAccount(f.userId, 'qishui')).toBeNull();
+      } finally {
+        await f.close();
+      }
+    }
+
+    // 场景 2：无绑定时挂起已开始的扫码轮询 -> 另一连接成功并 DELETE -> 放行旧轮询
+    {
+      const f = createFixture();
+      f.vaultStore.deleteAccount(f.userId, 'qishui');
+      const pollEntered = deferred();
+      const pollRelease = deferred();
+      f.qrPollHook.mockImplementationOnce(async () => {
+        pollEntered.release();
+        await pollRelease.wait;
+        return {
+          status: 'confirmed',
+          message: 'ok',
+          credentials: {
+            sessionId: 'slow_qr_sess',
+            cookie: 'sessionid=slow_qr_sess',
+            device: { deviceId: '100', installId: '200', aid: '386088' },
+            expiresAt: null
+          }
+        };
+      });
+      f.fetchLikesHook.mockResolvedValue(likesResponse(['BASE_2']));
+      try {
+        const startRes = await f.app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+        const { sessionId } = startRes.json<QrStartBody>();
+        const pollReq = f.app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+        await pollEntered.wait;
+
+        const fastReq = await f.app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui',
+          payload: { cookie: 'sessionid=new_sess_secret' }
+        });
+        expect(fastReq.statusCode).toBe(200);
+
+        const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+        expect(delRes.statusCode).toBe(200);
+
+        pollRelease.release();
+        const pollRes = await pollReq;
+        expect(pollRes.json<{ status: string }>().status).toBe('failed');
+        expect(f.vaultStore.getAccount(f.userId, 'qishui')).toBeNull();
+      } finally {
+        await f.close();
+      }
+    }
+
+    // 场景 3：已绑 A 时挂起确认 B 的扫码轮询 -> DELETE 后用相同凭据重连 A -> 放行旧轮询
+    {
+      const f = createFixture();
+      const credsA = serializeQishuiCredentials({
+        platformUserId: 'qs-uid-a',
+        sessionId: 'sess_a',
+        cookie: 'sessionid=sess_a',
+        device: { deviceId: '100', installId: '200', aid: '386088' }
+      });
+      f.vaultStore.saveAccount({
+        userId: f.userId,
+        platform: 'qishui',
+        status: 'connected',
+        cursor: serializeBaselineCursor('ANCHOR_A'),
+        plaintextCredentials: credsA
+      });
+      f.fetchMeHook.mockImplementation((session) =>
+        Promise.resolve(meResponse(session === 'sess_a' ? 'qs-uid-a' : 'qs-uid-b', session))
+      );
+      f.fetchLikesHook.mockResolvedValue(likesResponse(['BASE_A']));
+
+      const pollEntered = deferred();
+      const pollRelease = deferred();
+      f.qrPollHook.mockImplementationOnce(async () => {
+        pollEntered.release();
+        await pollRelease.wait;
+        return {
+          status: 'confirmed',
+          message: 'ok',
+          credentials: {
+            sessionId: 'sess_b',
+            cookie: 'sessionid=sess_b',
+            device: { deviceId: '100', installId: '200', aid: '386088' },
+            expiresAt: null
+          }
+        };
+      });
+
+      try {
+        const startRes = await f.app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+        const { sessionId } = startRes.json<QrStartBody>();
+        const pollReq = f.app.inject({ method: 'GET', url: `/v1/connections/qishui/qr/${sessionId}` });
+        await pollEntered.wait;
+
+        const delRes = await f.app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+        expect(delRes.statusCode).toBe(200);
+
+        const reconnectA = await f.app.inject({
+          method: 'POST',
+          url: '/v1/connections/qishui',
+          payload: { cookie: 'sessionid=sess_a' }
+        });
+        expect(reconnectA.statusCode).toBe(200);
+
+        pollRelease.release();
+        const pollRes = await pollReq;
+        expect(pollRes.json<{ status: string }>().status).toBe('failed');
+        const current = f.vaultStore.getAccount(f.userId, 'qishui');
+        expect(parseQishuiCredentials(current?.credentials ?? '')?.platformUserId).toBe('qs-uid-a');
+      } finally {
+        await f.close();
+      }
+    }
+  });
+
+  it('P2：recoveryToken 单用户容量上限淘汰最旧令牌，周期清理释放过期条目', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const f = createFixture();
+    try {
+      const tokens: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        f.qrPollHook.mockResolvedValueOnce({
+          status: 'confirmed',
+          message: 'ok',
+          credentials: {
+            sessionId: 'new_sess_secret',
+            cookie: 'sessionid=new_sess_secret',
+            device: { deviceId: '100', installId: '200', aid: '386088' },
+            expiresAt: null
+          }
+        });
+        const startRes = await f.app.inject({ method: 'POST', url: '/v1/connections/qishui/qr/start' });
+        const pollRes = await f.app.inject({
+          method: 'GET',
+          url: `/v1/connections/qishui/qr/${startRes.json<QrStartBody>().sessionId}`
+        });
+        expect(pollRes.statusCode).toBe(409);
+        tokens.push(pollRes.json<ErrorEnvelope>().error.recoveryToken ?? '');
+      }
+
+      // 第 1 条应因单用户上限（5）被淘汰
+      const evictedRes = await f.app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { recoveryToken: tokens[0], recoveryStrategy: 'keep_progress' }
+      });
+      expect(evictedRes.statusCode).toBe(409);
+      expect(evictedRes.json<ErrorEnvelope>().error.code).toBe('RECOVERY_TOKEN_INVALID');
+
+      // 推进超过 5 分钟并触发周期清扫，最新令牌也已过期
+      vi.advanceTimersByTime(6 * 60_000);
+      const expiredRes = await f.app.inject({
+        method: 'POST',
+        url: '/v1/connections/qishui',
+        payload: { recoveryToken: tokens[5], recoveryStrategy: 'keep_progress' }
+      });
+      expect(expiredRes.statusCode).toBe(409);
+      expect(expiredRes.json<ErrorEnvelope>().error.code).toBe('RECOVERY_TOKEN_INVALID');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('P2：自定义 Store 缺失 deleteAccount 时，有账号返回 501，无账号幂等返回 ok=true/disconnected=false', async () => {
+    const f = createFixture();
+    const storeWithoutDelete = Object.create(f.vaultStore) as typeof f.vaultStore;
+    Object.defineProperty(storeWithoutDelete, 'deleteAccount', { value: undefined });
+    const app = createServer({
+      vaultStore: storeWithoutDelete,
+      syncPipeline: new SyncPipeline({
+        vaultStore: storeWithoutDelete,
+        trackResolver: {
+          resolve: () => Promise.reject(new Error('unused'))
+        },
+        entitlementGate: new OpenSourceEntitlementGate()
+      }),
+      defaultUserId: f.userId
+    });
+    try {
+      // 有账号 -> 501 NOT_SUPPORTED
+      const failRes = await app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+      expect(failRes.statusCode).toBe(501);
+      expect(failRes.json<ErrorEnvelope>().error.code).toBe('NOT_SUPPORTED');
+
+      // 删除账号后再调用 -> 幂等成功 disconnected: false
+      f.vaultStore.deleteAccount(f.userId, 'qishui');
+      const okRes = await app.inject({ method: 'DELETE', url: '/v1/connections/qishui' });
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.json()).toEqual({ ok: true, disconnected: false, platform: 'qishui' });
+    } finally {
+      await app.close();
+      await f.close();
+    }
+  });
 });

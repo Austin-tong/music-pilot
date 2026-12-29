@@ -148,6 +148,15 @@ export function ConnectionsView({
         if (res.filterMode === 'recent_fallback') {
           usedFallback = true;
         }
+        if (res.aborted || res.status === 'aborted') {
+          const msg = sanitizeErrorMessage(
+            res.message,
+            '汽水音乐绑定已变更或已断开，已中止后续历史导入'
+          );
+          setImportHint(msg);
+          onToast(msg, 'error');
+          return;
+        }
         if (res.batch?.abortedByAuthExpired) {
           const msg = `导入中途授权过期：已拉取 ${totalImported} 首，失败 ${totalFailed} 首，请重新连接后继续`;
           setImportHint(msg);
@@ -615,6 +624,7 @@ export function ConnectionsView({
         api={api}
         isMobile={isMobile}
         connected={qishui?.status === 'connected'}
+        hasBinding={Boolean(qishui)}
         onClose={() => setActiveSheet('')}
         onConnected={onRefreshConnections}
         onToast={onToast}

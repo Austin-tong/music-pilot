@@ -149,6 +149,9 @@ interface SpotifyOauthStateEntry {
 
 const SPOTIFY_OAUTH_STATE_TTL_MS = 10 * 60_000;
 const QISHUI_RECOVERY_TOKEN_TTL_MS = 5 * 60_000;
+const QISHUI_RECOVERY_MAX_TOKENS_PER_USER = 5;
+const QISHUI_RECOVERY_MAX_TOKENS_TOTAL = 200;
+const QISHUI_RECOVERY_SWEEP_INTERVAL_MS = 60_000;
 const QISHUI_RECOVERY_TOKEN_INVALID_MESSAGE = '本次登录确认已失效，请重新扫码或重新点击保存';
 
 type QishuiRecoveryStrategy = 'reset_baseline' | 'keep_progress';
@@ -157,6 +160,7 @@ interface QishuiRecoveryEntry {
   userId: string;
   credentials: QishuiCredentials;
   binding: string | null;
+  epoch: number;
   expiresAt: number;
   used: boolean;
 }
@@ -362,9 +366,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const qishuiSourceAdapter =
     deps.qishuiSourceAdapter ??
     (registeredQishui instanceof QishuiSourceAdapter ? registeredQishui : new QishuiSourceAdapter());
-  const qrSessions = new Map<string, { userId: string; session: QrLoginSession; binding: string | null }>();
+  const qrSessions = new Map<
+    string,
+    { userId: string; session: QrLoginSession; binding: string | null; accountId: string | null; epoch: number }
+  >();
   const qrPollInFlight = new Map<string, Promise<{ statusCode: number; body: unknown }>>();
   const qishuiRecoveryTokens = new Map<string, QishuiRecoveryEntry>();
+  const qishuiUserEpochs = new Map<string, number>();
+  const getQishuiEpoch = (userId: string): number => qishuiUserEpochs.get(userId) ?? 0;
+  const bumpQishuiEpoch = (userId: string): number => {
+    const next = getQishuiEpoch(userId) + 1;
+    qishuiUserEpochs.set(userId, next);
+    return next;
+  };
+  const qishuiRecoverySweepTimer = setInterval(() => {
+    sweepExpiredQishuiRecoveryTokens();
+  }, QISHUI_RECOVERY_SWEEP_INTERVAL_MS);
+  qishuiRecoverySweepTimer.unref?.();
   const qqQrClient = deps.qqQrClient ?? new QqQrLoginClient();
   const registeredQq = sourceAdapters.get('qq');
   const qqSourceAdapter =
@@ -463,6 +481,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
 
   app.addHook('onClose', async () => {
+    clearInterval(qishuiRecoverySweepTimer);
     await appleMusicWebLoginManager.closeAll();
   });
 
@@ -978,15 +997,42 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   function issueQishuiRecoveryToken(
     userId: string,
     credentials: QishuiCredentials,
-    binding: string | null
+    binding: string | null,
+    epoch: number
   ): string {
     const now = Date.now();
     sweepExpiredQishuiRecoveryTokens(now);
+
+    // 限制单用户最多保留 N 条待确认令牌，超限淘汰该用户最旧条目
+    const userTokens: string[] = [];
+    for (const [key, entry] of qishuiRecoveryTokens.entries()) {
+      if (entry.userId === userId) {
+        userTokens.push(key);
+      }
+    }
+    while (userTokens.length >= QISHUI_RECOVERY_MAX_TOKENS_PER_USER) {
+      const oldest = userTokens.shift();
+      if (oldest) {
+        qishuiRecoveryTokens.delete(oldest);
+      }
+    }
+
+    // 限制全局总条目数，超限淘汰全局最旧条目
+    while (qishuiRecoveryTokens.size >= QISHUI_RECOVERY_MAX_TOKENS_TOTAL) {
+      const oldestKey = qishuiRecoveryTokens.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        qishuiRecoveryTokens.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+
     const token = randomBytes(24).toString('base64url');
     qishuiRecoveryTokens.set(token, {
       userId,
       credentials,
       binding,
+      epoch,
       expiresAt: now + QISHUI_RECOVERY_TOKEN_TTL_MS,
       used: false
     });
@@ -997,7 +1043,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const now = Date.now();
     sweepExpiredQishuiRecoveryTokens(now);
     const entry = qishuiRecoveryTokens.get(token);
-    if (!entry || entry.userId !== userId || entry.used || entry.expiresAt <= now) {
+    if (
+      !entry ||
+      entry.userId !== userId ||
+      entry.used ||
+      entry.expiresAt <= now ||
+      entry.epoch !== getQishuiEpoch(userId)
+    ) {
       return null;
     }
     entry.used = true;
@@ -1005,14 +1057,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     return entry;
   }
 
+  function assertQishuiEpochUnchanged(userId: string, expectedEpoch: number): void {
+    if (getQishuiEpoch(userId) !== expectedEpoch) {
+      throw new ConflictError('汽水账号连接状态已变更，请重新连接');
+    }
+  }
+
   async function bindQishui(
     userId: string,
     credentials: QishuiCredentials,
     existing: DecryptedPlatformAccount | null,
     mode: 'manual' | 'qr',
-    recoveryStrategy?: QishuiRecoveryStrategy
+    recoveryStrategy: QishuiRecoveryStrategy | undefined,
+    expectedEpoch: number
   ) {
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
     const me = await qishuiSourceAdapter.fetchMe(credentials);
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
     const old = existing && parseQishuiCredentials(existing.credentials);
     let previousId = old?.platformUserId;
     let unverifiedLegacyOwner = false;
@@ -1030,6 +1091,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             throw error;
           }
         }
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
       }
     }
 
@@ -1058,11 +1120,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       };
       try {
         const baseline = await qishuiSourceAdapter.fetchLikesSince(probe, null);
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
         if (!parseBaselineCursor(baseline.nextCursor)) {
           throw new DomainError('UPSTREAM_ERROR', '汽水基线无效，请稍后重试');
         }
         cursor = baseline.nextCursor;
       } catch (error) {
+        // 若期间发生断开/换绑，优先以代次冲突丢弃旧结果
+        assertQishuiEpochUnchanged(userId, expectedEpoch);
         // 仅首次扫码可保存已验明身份的凭据，交由调度器重试空基线。
         if (existing || mode !== 'qr' || error instanceof AuthExpiredError) throw error;
         baselineWarning = error instanceof DomainError
@@ -1070,6 +1135,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
     }
 
+    assertQishuiEpochUnchanged(userId, expectedEpoch);
     const latest = deps.vaultStore.getAccount(userId, 'qishui');
     // 同账号续期跟随并发同步的最新进度。换号或重建基线若遇原账号进度变化，放弃迟到的结果。
     if (
@@ -1088,6 +1154,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       id: latest?.id, userId, platform: 'qishui', status: 'connected',
       plaintextCredentials, cursor, lastVerifiedAt: now, now
     });
+    // 成功落库后递增代次，使任何与本次并发的旧连接/旧扫码轮询全部失效
+    bumpQishuiEpoch(userId);
     deps.syncScheduler?.resumeSource('qishui');
     return {
       account,
@@ -1101,6 +1169,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 启动汽水音乐扫码登录会话
   app.post('/v1/connections/qishui/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    const startEpoch = getQishuiEpoch(userId);
     const existing = deps.vaultStore.getAccount(userId, 'qishui');
     const parsedDevice = existing
       ? parseQishuiCredentials(existing.credentials)?.device
@@ -1110,7 +1179,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       : undefined;
 
     const session = await qishuiQrClient.startQrLogin(existingDevice);
-    qrSessions.set(session.sessionId, { userId, session, binding: bindingKey(existing) });
+    if (getQishuiEpoch(userId) !== startEpoch) {
+      return sendError(reply, 409, 'CONFLICT', '汽水绑定状态已更新，请重新生成二维码');
+    }
+    qrSessions.set(session.sessionId, {
+      userId,
+      session,
+      binding: bindingKey(existing),
+      accountId: existing?.id ?? null,
+      epoch: startEpoch
+    });
 
     return reply.send({
       sessionId: session.sessionId,
@@ -1125,7 +1203,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const userId = resolveUserId(request, defaultUserId);
     const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
     const entry = qrSessions.get(params.sessionId);
-    if (!entry || entry.userId !== userId) {
+    if (!entry || entry.userId !== userId || entry.epoch !== getQishuiEpoch(userId)) {
       throw new NotFoundError('扫码会话不存在或已失效');
     }
 
@@ -1140,6 +1218,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const work = (async (): Promise<{ statusCode: number; body: unknown }> => {
       const poll = await qishuiQrClient.pollQrLogin(entry.session);
+      if (entry.epoch !== getQishuiEpoch(userId)) {
+        qrSessions.delete(params.sessionId);
+        return {
+          statusCode: 200,
+          body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
+        };
+      }
       if (poll.status === 'waiting') {
         return {
           statusCode: 200,
@@ -1179,14 +1264,25 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
       qrSessions.delete(params.sessionId);
       const existing = deps.vaultStore.getAccount(userId, 'qishui');
-      if (bindingKey(existing) !== entry.binding) {
+      if (
+        entry.epoch !== getQishuiEpoch(userId) ||
+        (existing?.id ?? null) !== entry.accountId ||
+        bindingKey(existing) !== entry.binding
+      ) {
         return {
           statusCode: 200,
           body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
         };
       }
       try {
-        const { account, baselineWarning } = await bindQishui(userId, poll.credentials, existing, 'qr');
+        const { account, baselineWarning } = await bindQishui(
+          userId,
+          poll.credentials,
+          existing,
+          'qr',
+          undefined,
+          entry.epoch
+        );
         return {
           statusCode: 200,
           body: {
@@ -1199,10 +1295,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         };
       } catch (error) {
         if (error instanceof QishuiUnverifiedOwnerConflictError) {
+          if (entry.epoch !== getQishuiEpoch(userId)) {
+            return {
+              statusCode: 200,
+              body: { status: 'failed', message: '汽水绑定已更新，请重新扫码' }
+            };
+          }
           const recoveryToken = issueQishuiRecoveryToken(
             userId,
             poll.credentials,
-            bindingKey(existing)
+            bindingKey(existing),
+            entry.epoch
           );
           return {
             statusCode: 409,
@@ -1325,13 +1428,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(qishuiConnectRequestSchema.safeParse(request.body ?? {}));
 
+    const expectedEpoch = getQishuiEpoch(userId);
     const existing = deps.vaultStore.getAccount(userId, 'qishui');
     let credentials: QishuiCredentials;
     let mode: 'manual' | 'qr' = 'manual';
 
     if (body.recoveryToken) {
       const tokenEntry = consumeQishuiRecoveryToken(userId, body.recoveryToken);
-      if (!tokenEntry || bindingKey(existing) !== tokenEntry.binding) {
+      if (
+        !tokenEntry ||
+        tokenEntry.epoch !== expectedEpoch ||
+        bindingKey(existing) !== tokenEntry.binding
+      ) {
         return sendError(
           reply,
           409,
@@ -1372,7 +1480,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     try {
       const { account, accountLabel, baselineEstablished, baselineWarning, recoveryStrategy } =
-        await bindQishui(userId, credentials, existing, mode, body.recoveryStrategy);
+        await bindQishui(
+          userId,
+          credentials,
+          existing,
+          mode,
+          body.recoveryStrategy,
+          expectedEpoch
+        );
       return reply.send({
         connection: toPublicConnection(account),
         accountLabel,
@@ -1416,10 +1531,34 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
   });
 
-  // 断开当前汽水音乐连接（清空凭据与游标、作废待确认扫码/恢复令牌、阻断在途旧批写入；绝不删除 Vault 歌曲）
+  // 断开当前汽水音乐连接（清空凭据与游标、推进代次、作废待确认扫码/恢复令牌、阻断在途旧批写入；绝不删除 Vault 歌曲）
   app.delete('/v1/connections/qishui', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
-    const disconnected = deps.vaultStore.deleteAccount?.(userId, 'qishui') ?? false;
+    const existing = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!deps.vaultStore.deleteAccount) {
+      if (existing) {
+        return sendError(reply, 501, 'NOT_SUPPORTED', '当前存储后端不支持断开平台连接');
+      }
+      bumpQishuiEpoch(userId);
+      for (const [sessionId, entry] of qrSessions.entries()) {
+        if (entry.userId === userId) {
+          qrSessions.delete(sessionId);
+        }
+      }
+      for (const [token, entry] of qishuiRecoveryTokens.entries()) {
+        if (entry.userId === userId) {
+          qishuiRecoveryTokens.delete(token);
+        }
+      }
+      return reply.send({
+        ok: true,
+        disconnected: false,
+        platform: 'qishui'
+      });
+    }
+
+    const disconnected = deps.vaultStore.deleteAccount(userId, 'qishui');
+    bumpQishuiEpoch(userId);
     for (const [sessionId, entry] of qrSessions.entries()) {
       if (entry.userId === userId) {
         qrSessions.delete(sessionId);
@@ -1442,14 +1581,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(qishuiImportHistorySchema.safeParse(request.body ?? {}));
 
-    const account = deps.vaultStore.getAccount(userId, 'qishui');
-    if (!account) {
+    const sourceSnapshot = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!sourceSnapshot) {
       throw new NotFoundError('汽水音乐账号尚未连接');
     }
-    if (account.status === 'expired') {
+    if (sourceSnapshot.status === 'expired') {
       throw new AuthExpiredError('qishui', '汽水授权已过期，请重新扫码连接');
     }
-    if (account.status !== 'connected') {
+    if (sourceSnapshot.status !== 'connected') {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', '汽水音乐账号当前未处于已连接状态');
     }
 
@@ -1474,11 +1613,29 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const batch = await qishuiSourceAdapter.fetchHistoryBatch(
-      account,
+      sourceSnapshot,
       body.page,
       body.pageSize,
       body.cursor
     );
+
+    // 取页期间若账号已断开或换绑，立即中止且零新增入库
+    const afterFetch = deps.vaultStore.getAccount(userId, 'qishui');
+    if (!sameSourceVersion(sourceSnapshot, afterFetch)) {
+      return reply.send({
+        status: 'aborted',
+        aborted: true,
+        page: body.page,
+        pageSize: body.pageSize,
+        importedCount: 0,
+        filterMode: 'all',
+        nextCursor: null,
+        hasMore: false,
+        total: null,
+        batch: null,
+        message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
+      });
+    }
 
     const now = Date.now();
     const effectiveSinceMs =
@@ -1512,15 +1669,35 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       selectedItems = batch.items.slice(0, body.limit);
     }
 
-    const syncResult =
-      selectedItems.length > 0
-        ? await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
-            targetPlatform,
-            dryRun: body.dryRun,
-            allowAgentFallback: body.allowAgentFallback,
-            maxAgentTurns: body.maxAgentTurns
-          })
-        : null;
+    let syncResult = null;
+    if (selectedItems.length > 0) {
+      try {
+        syncResult = await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
+          sourceSnapshot,
+          targetPlatform,
+          dryRun: body.dryRun,
+          allowAgentFallback: body.allowAgentFallback,
+          maxAgentTurns: body.maxAgentTurns
+        });
+      } catch (error) {
+        if (error instanceof SourceChangedError) {
+          return reply.send({
+            status: 'aborted',
+            aborted: true,
+            page: body.page,
+            pageSize: body.pageSize,
+            importedCount: 0,
+            filterMode,
+            nextCursor: null,
+            hasMore: false,
+            total: null,
+            batch: null,
+            message: '汽水音乐绑定已变更或已断开，已中止本次历史导入'
+          });
+        }
+        throw error;
+      }
+    }
 
     return reply.send({
       page: body.page,

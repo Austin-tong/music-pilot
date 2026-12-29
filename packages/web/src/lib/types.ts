@@ -176,6 +176,9 @@ export interface SyncBatchSummary {
 }
 
 export interface ImportHistoryResponse {
+  status?: string;
+  aborted?: boolean;
+  message?: string;
   page: number;
   pageSize: number;
   importedCount: number;

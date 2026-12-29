@@ -1912,4 +1912,256 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('P1-3 + P3：迟到扫码轮询不得替换手动 A 恢复对象；扫码 409 只显示待确认态且刷新清空恢复区', async () => {
+    vi.useFakeTimers();
+    const originalFetch = globalThis.fetch;
+    let pollCount = 0;
+    let resolveDelayedPoll!: (res: Response) => void;
+    let lastConnectBody: Record<string, unknown> | null = null;
+    let nextPollMode: 'hold_409' | 'immediate_409' = 'hold_409';
+
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'qs-exp',
+                  platform: 'qishui',
+                  status: 'expired',
+                  cursor: 'old-anchor',
+                  lastVerifiedAt: null,
+                  hasCredentials: true,
+                  createdAt: 1,
+                  updatedAt: 2
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'qs-qr-race',
+              qrUrl: 'https://example.test/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui/qr/qs-qr-race') {
+        pollCount += 1;
+        if (nextPollMode === 'hold_409') {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedPoll = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                message: '原汽水凭据已失效，无法确认进度归属，已保留原绑定',
+                recoveryToken: 'qr-token-b'
+              }
+            }),
+            { status: 409 }
+          )
+        );
+      }
+      if (url === '/v1/connections/qishui' && init?.method === 'POST') {
+        lastConnectBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (!lastConnectBody['recoveryStrategy']) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                  message: '原汽水凭据已失效，无法确认进度归属，已保留原绑定'
+                }
+              }),
+              { status: 409 }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              connection: {
+                id: 'qs-exp',
+                platform: 'qishui',
+                status: 'connected',
+                cursor: 'old-anchor',
+                lastVerifiedAt: Date.now(),
+                hasCredentials: true,
+                createdAt: 1,
+                updatedAt: 3
+              },
+              accountLabel: '账号A',
+              baselineEstablished: true,
+              recoveryStrategy: lastConnectBody['recoveryStrategy']
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+        b.textContent?.includes('平台连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        connTab.click();
+        await Promise.resolve();
+      });
+
+      // P2：主卡片不得有断开按钮，expired 态打开弹窗底部应有断开入口
+      expect(container.textContent).not.toContain('断开当前汽水账号');
+
+      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('扫码连接')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        qsBtn.click();
+        await Promise.resolve();
+      });
+
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('断开当前汽水账号');
+
+      // 发出首次扫码轮询（挂起）
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(pollCount).toBe(1);
+
+      // 展开手动并提交 A，获得 409
+      const toggleBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('高级：扫码触发安全验证？手动填入凭证')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        toggleBtn.click();
+      });
+      const input = container.querySelector('#qishui-manual-cookie') as HTMLInputElement;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'sessionid=manual_a');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('验证并保存')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        submitBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 此时放行迟到的旧扫码轮询（返回 B 的 409）
+      await act(async () => {
+        resolveDelayedPoll(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'ACCOUNT_IDENTITY_UNVERIFIED',
+                message: '原汽水凭据已失效',
+                recoveryToken: 'late-qr-token-b'
+              }
+            }),
+            { status: 409 }
+          )
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 不会续排新轮询
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(pollCount).toBe(1);
+
+      // 点击「确认是原账号，继续原进度」必须提交手动 A 而非 B 的 recoveryToken
+      const keepBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认是原账号，继续原进度')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        keepBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(lastConnectBody).toEqual({
+        cookie: 'sessionid=manual_a',
+        recoveryStrategy: 'keep_progress'
+      });
+
+      // P3：重新打开弹窗，扫码收到 409 显示「待确认账号」而非「扫码未完成」；刷新清空旧恢复区
+      nextPollMode = 'immediate_409';
+      await act(async () => {
+        qsBtn.click();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      const dialog2 = container.querySelector('[role="dialog"]')!;
+      expect(dialog2.textContent).toContain('待确认账号');
+      expect(dialog2.textContent).not.toContain('扫码未完成');
+      expect(dialog2.textContent).not.toContain('重新生成二维码');
+      expect(dialog2.textContent).toContain('需要确认本次登录的汽水账号');
+
+      const refreshBtn = Array.from(dialog2.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('刷新二维码')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        refreshBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dialog2.textContent).not.toContain('需要确认本次登录的汽水账号');
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
