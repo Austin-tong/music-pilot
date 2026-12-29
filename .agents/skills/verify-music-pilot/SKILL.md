@@ -32,7 +32,8 @@ npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/G
 
 - **退出码**：`0` 全部通过；`1` 存在失败步骤、结果文件不可信、阶段未执行或清理后仍有残留；`2` 环境不可用（缺构建产物、找不到可用 Chromium 驱动，或 `--evidence-dir` 被路径安全拒绝——**绝不静默假通过**）。
 - **结果新鲜度**：每次运行生成唯一 `runId`；每个阶段启动前先删除上一轮遗留的 `phase-*.result.json`，并把 `--run-id` 传入驱动写入结果 JSON。读取时强制校验文件存在且 `runId` 与本次一致，缺失 / 无法解析 / `runId` 不匹配一律判 FAIL——**复用旧证据目录或驱动未真实执行都不可能假通过**。
-- **自包含与隔离**：自动创建独立临时数据目录（含临时 SQLite、`server.log`、`master.key`）与空闲端口（`--port 0`）；临时目录、显式 `--evidence-dir` 与 `--master-key-file` 全部经 `path-safety.mjs` 校验（解析符号链接后再判），拒绝文件系统根、真实 `$HOME`、`~/.music-pilot` 及其子路径，以及与临时数据目录重叠的证据目录，**绝不触碰 `~/.music-pilot`**。
+- **自包含与隔离**：自动创建独立临时数据目录（含临时 SQLite、`server.log`、`master.key`）与空闲端口（`--port 0`）；临时目录、显式 `--evidence-dir` 与 `--master-key-file` 全部经 `path-safety.mjs` 校验（**用 `lstatSync` + `readlinkSync` 逐层解析符号链接后再判，悬空符号链接同样会被解析到真实目标**），拒绝文件系统根、真实 `$HOME`、`~/.music-pilot` 及其子路径，以及与临时数据目录重叠的证据目录，**绝不触碰 `~/.music-pilot`**。
+- **拒绝跟随符号链接写入**：任何产物（`report.json`、`report.md`、`phase-*.{config,result}.json`、主密钥文件）在写入前都用 `lstatSync` 判定目标是否为符号链接（含悬空链接），是则直接拒绝。证据目录内预先存在的 `report.json -> ~/.music-pilot/report.json` 之类链接会在**任何写入之前**以退出码 `2` 被拒绝；`launch.mjs` / `verify-server.mjs` 的 `--master-key-file` 指向符号链接时以退出码 `1` 拒绝——两种情况保护区均为零写入。
 - **零残留**：无论成功、失败还是被信号打断，一律按已登记数据目录的 `verify-instance.json` / `server.pid` 记录 PID 停止全部实例并删除临时数据目录；汇总行如实报告 `残留进程 / 残留临时目录 / 残留临时文件 / 残留临时根`，并核对 `cleanup.mjs` 的真实 `stopResult.stopped` 与 `dataDirRemoved`——任何一项不为真都不会被报成「残留 0」。
 - **信号安全**：`launch.mjs` 调用**之前**即登记目标数据目录；`SIGINT` / `SIGTERM` 到达时先终止活跃子进程，再按记录 PID 停掉所有已登记目录上的 detached server 并清理，最后以退出码 `130` 退出。
 - **浏览器驱动探测**：优先 `MUSICPILOT_E2E_PYTHON` / `--python`；显式传入 `--python` 时**只探测它且不回退**。探测要求解释器真实输出有效的 Playwright 探测 JSON——退出码 0 但无输出的可执行文件（例如 `/usr/bin/true`）会被拒绝；全部不可用时以退出码 `2` 输出可操作的安装/指定提示。

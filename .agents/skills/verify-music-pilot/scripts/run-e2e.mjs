@@ -37,7 +37,12 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalizePath, getOverlapReason, getProtectedPathReason } from './path-safety.mjs';
+import {
+  canonicalizePath,
+  getOverlapReason,
+  getProtectedPathReason,
+  getSymlinkPathReason
+} from './path-safety.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
@@ -45,6 +50,31 @@ const LAUNCH = join(SCRIPT_DIR, 'launch.mjs');
 const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
 const EXPECTED_PHASES = ['main', 'persist', 'auth', 'scan'];
+
+/** 证据目录内会被本脚本或驱动写入的全部产物基名。 */
+const ARTIFACT_BASENAMES = [
+  'report.json',
+  'report.md',
+  ...EXPECTED_PHASES.flatMap((phase) => [
+    `phase-${phase}.config.json`,
+    `phase-${phase}.result.json`
+  ])
+];
+
+/**
+ * 写入前守卫：产物路径若已是符号链接（含悬空链接），或解析后落入受保护目录，
+ * 一律拒绝写入——否则 writeFileSync 会顺着链接把内容写进 ~/.music-pilot 等保护区。
+ */
+function assertWritableArtifact(artifactPath) {
+  const symlinkReason = getSymlinkPathReason(artifactPath);
+  if (symlinkReason) {
+    throw new Error(`拒绝写入证据产物：${symlinkReason}`);
+  }
+  const protectedReason = getProtectedPathReason(canonicalizePath(artifactPath));
+  if (protectedReason) {
+    throw new Error(`拒绝写入证据产物：${protectedReason}`);
+  }
+}
 
 const PYTHON_PROBE = [
   'import json, sys',
@@ -264,6 +294,28 @@ if (requestedEvidenceDir) {
     console.error('[e2e] 未创建、未写入任何文件。');
     process.exit(2);
   }
+
+  // 复审 P1-2：证据目录内若预先存在指向受保护区的 report.json / report.md 等产物符号链接，
+  // writeFileSync 会顺着链接把内容写进保护区。这里在任何写入之前一次性扫描并直接拒绝。
+  const blockedArtifacts = [];
+  for (const basename of ARTIFACT_BASENAMES) {
+    const artifactPath = join(requestedEvidenceDir, basename);
+    const symlinkReason = getSymlinkPathReason(artifactPath);
+    if (symlinkReason) {
+      blockedArtifacts.push(symlinkReason);
+      continue;
+    }
+    const artifactProtectedReason = getProtectedPathReason(canonicalizePath(artifactPath));
+    if (artifactProtectedReason) {
+      blockedArtifacts.push(artifactProtectedReason);
+    }
+  }
+  if (blockedArtifacts.length > 0) {
+    console.error('[e2e] 拒绝使用存在符号链接或受保护产物的 --evidence-dir：');
+    for (const reason of blockedArtifacts) console.error(`  - ${reason}`);
+    console.error('[e2e] 未创建、未写入任何文件。');
+    process.exit(2);
+  }
 }
 
 const requiredArtifacts = [
@@ -432,6 +484,8 @@ async function stopInstance(instance, { keepDataDir }) {
 async function runPhase(phase, config) {
   const configPath = join(evidenceDir, `phase-${phase}.config.json`);
   const outPath = join(evidenceDir, `phase-${phase}.result.json`);
+  assertWritableArtifact(configPath);
+  assertWritableArtifact(outPath);
   writeFileSync(
     configPath,
     `${JSON.stringify({ ...config, evidenceDir, runId }, null, 2)}\n`,
@@ -825,6 +879,8 @@ const reportJsonPath = join(evidenceDir, 'report.json');
 const reportMdPath = join(evidenceDir, 'report.md');
 if (keepEvidence) {
   try {
+    assertWritableArtifact(reportJsonPath);
+    assertWritableArtifact(reportMdPath);
     writeFileSync(reportJsonPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
     const lines = [
       '# music-pilot v2 E2E 回归报告',
@@ -866,8 +922,11 @@ if (keepEvidence) {
     lines.push(`- cleanup.mjs 停机/删除失败：${residuals.stopFailures.length}`);
     lines.push(`- 证据目录保留：${keepEvidence ? '是' : '否'}`);
     writeFileSync(reportMdPath, `${lines.join('\n')}\n`, 'utf8');
-  } catch {
-    // 报告写入失败不影响退出码判定。
+  } catch (error) {
+    // 报告写入失败不影响退出码判定，但必须留下可见错误。
+    console.error(
+      `[e2e] 报告写入失败：${error instanceof Error ? error.message : String(error)}`
+    );
   }
 }
 

@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getSymlinkPathReason } from './path-safety.mjs';
 
 function parseArgs(argv) {
   const opts = {
@@ -56,6 +57,13 @@ let masterKey = masterKeyFile && existsSync(masterKeyFile) ? readFileSync(master
 if (!masterKey) {
   masterKey = randomBytes(32).toString('base64');
   if (masterKeyFile) {
+    // 写入前守卫：目标若已是符号链接（含悬空链接），拒绝跟随写入，
+    // 否则 writeFileSync 会顺着链接把主密钥落进受保护目录（例如 ~/.music-pilot）。
+    const symlinkReason = getSymlinkPathReason(masterKeyFile);
+    if (symlinkReason) {
+      console.error(`[verify-server] 拒绝写入主密钥文件：${symlinkReason}`);
+      process.exit(1);
+    }
     writeFileSync(masterKeyFile, `${masterKey}\n`, { encoding: 'utf8', mode: 0o600 });
   }
 }

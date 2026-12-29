@@ -862,7 +862,18 @@ def main() -> int:
         payload["trace"] = traceback.format_exc(limit=10)
 
     payload["runId"] = args.run_id
-    Path(args.out).write_text(
+    out_path = Path(args.out)
+    # 写入前守卫：结果文件若已是符号链接（含悬空链接），拒绝跟随写入，
+    # 否则 write_text 会顺着链接把内容落进受保护目录（例如 ~/.music-pilot）。
+    if out_path.is_symlink():
+        print(
+            "[e2e-driver] 拒绝写入结果文件：目标是符号链接（会跟随写入受保护目录）："
+            f"{out_path}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    out_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return 0 if payload.get("ok") else 1
