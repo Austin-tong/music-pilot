@@ -1,57 +1,126 @@
-# music-pilot
+<div align="center">
 
-个人音乐资产库（Vault）：以只读方式采集汽水音乐、网易云音乐、QQ 音乐的红心收藏，经三级识别归并到正版曲目后，幂等同步至 Apple Music 与 Spotify 资料库，并配有 L1 暖光液态玻璃控制台。
+# 你喜欢的歌，不该散落在不同 App 里
 
-## Mac 本机快速上手（3 步）
+**平台无关的个人音乐资产库**
+在汽水、网易云、QQ 音乐随手点「喜欢」，后台自动同步进 Apple Music 与 Spotify。
+
+[**产品官网 & Mac/iOS 客户端早鸟预约 →**](https://music-pilot-ak5.pages.dev) · [**3 分钟本机 / Docker 免费自部署**](#快速上手)
+
+</div>
+
+https://github.com/user-attachments/assets/02e909d1-02a8-4aff-982e-7683af188d0a
+
+---
+
+## 为什么做这个
+
+你在汽水音乐刷到一首神曲，点了个「喜欢」。三个月后想听，它不在 Apple Music 里，也不在 Spotify 里。
+
+歌是同一首歌，只是被锁在了不同的 App 里。Music Pilot 就是那个把它们重新串起来的中间站：**你在哪儿点的「喜欢」，它就悄悄同步到你想听的地方。**
+
+## 四个理由
+
+### 1. 跨平台自动同步
+
+每 2 分钟后台温和增量同步一次「我喜欢」，只补新歌，不重复搬运。
+
+当前控制台已开箱支持 **汽水音乐 → Apple Music**。**网易云音乐、QQ 音乐与 Spotify** 的后端适配器已经就绪，控制台接线正在持续上线中。
+
+### 2. 懂版本的智能匹配
+
+同一首歌有几十个版本：官方 Live、正式翻唱、Remix、伴奏，还有乱七八糟的二次剪辑。
+
+Music Pilot **同版优先**——你收藏的是官方 Live，它就去找同款 Live。只有在目标平台确实没有同版、或者标题被改得面目全非时，才会让可选的 AI 兜底去找正式原版。
+
+AI 用你自己的密钥（BYOK），支持 DeepSeek、任意 OpenAI 兼容接口、本地 Ollama。不配也能跑，只是少了兜底那一层。
+
+每首歌都能看到「为什么匹配到这一首」，不满意就一键换绑。
+
+### 3. 零抓包快捷连接
+
+- **汽水音乐**：手机扫码登录。扫码触发平台二次验证时，展开「高级」手动粘贴凭证兜底。
+- **Apple Music**：点「一键打开网页登录」，登录完凭证自动捕获，窗口自己关掉。
+- 网易云 / QQ 音乐的扫码与一键登录、Spotify 官方 OAuth2 正在接线。
+
+不需要打开 F12 抄 Cookie。
+
+### 4. 只增不删，本地私有
+
+**绝不删改你原有的曲库**——只往里加新歌，不会把你自己整理好的歌单搞乱。
+
+账号凭据加密后存在本机的单文件 SQLite 里，不上传任何第三方服务器。数据是你的，密钥也是你的。
+
+## 实机操作演示（34 秒）
+
+从汽水点红心，到统一音乐库检索、换绑与平台设置——完整控制台操作一遍看全。
+
+https://github.com/user-attachments/assets/3dda5a2d-ee33-45f5-92b7-5466e2e9e7f0
+
+## 快速上手
 
 环境要求：**Node.js >= 22**。
 
 ```bash
-# 1) 安装依赖、构建前后端并一键零配置启动
-npm install && npm run build && npm start
-
-# 2) 在浏览器打开控制台
-#    http://127.0.0.1:8730
-
-# 3) 在「平台连接」页面扫码连接汽水音乐，并连接 Apple Music
+npm install
+npm run build
+npm start
 ```
 
-`npm start` 由 [`scripts/local-start.mjs`](scripts/local-start.mjs) 驱动，默认提供以下零配置行为：
+然后打开 <http://127.0.0.1:8730>，在「平台连接」里扫码连上汽水音乐，再点一下 Apple Music 登录。
 
-- 仅监听本机回环地址 `127.0.0.1:8730`（可通过 `HOST` / `PORT` 覆盖），默认本机免登录模式；
-- 数据目录默认位于 `~/.music-pilot/`（可通过 `MUSICPILOT_DATA_DIR` 覆盖），首次启动自动生成 32 字节 Base64 `master.key`（权限 `0600`），若已设置环境变量 `MUSICPILOT_MASTER_KEY` 则直接尊重；
-- 启动前检查 `dist/` 与 `packages/web/dist/` 是否存在，自动执行幂等 SQLite 迁移，启动摘要绝不打印主密钥原文。
+`npm start` 默认只监听本机回环地址、免登录，数据放在 `~/.music-pilot/`。
 
-## 单容器 Docker 自托管
+### Docker 自托管
 
-服务器或 NAS 部署可直接使用仓库根目录的 `Dockerfile` 与 `docker-compose.yml`：
+服务器或 NAS 上一个容器搞定：
 
 ```bash
 cp .env.example .env
-# 在 .env 中填入 MUSICPILOT_MASTER_KEY（32 字节 Base64）与强随机 MUSICPILOT_ADMIN_PASSWORD
+# 在 .env 里填入 MUSICPILOT_MASTER_KEY 与 MUSICPILOT_ADMIN_PASSWORD
 docker compose up -d --build
 ```
 
-监听非回环地址（如 `0.0.0.0`）时，服务端强制要求配置 `MUSICPILOT_ADMIN_PASSWORD`，未认证访问 `/v1/*` 返回 `401`，浏览器会自动弹出解锁浮层。完整备份、恢复、升级与反代安全说明见 [docs/docker-self-hosting.md](docs/docker-self-hosting.md)。
+<details>
+<summary>进阶：不用 compose 的单条 <code>docker run</code>、环境变量清单与 AI 配置</summary>
 
-## 可选：BYOK AI 兜底模型
+单条命令启动：
 
-默认仅使用「复用历史归属记忆（`cache`）+ 精确直配（`deterministic`）」，匹配策略为 **「同版优先，无同版再回退正式原版（Exact-Variant First, Canonical Fallback）」**——尊重官方 Live、正式翻唱与 Remix/伴奏等正式版本；仅对目标平台不存在的非官方剪辑、改名标题或缺失同款版本的条目，才启用自带密钥（BYOK）模型优雅回退匹配最佳正式原版：
+```bash
+docker build -t music-pilot .
+docker run -d --name music-pilot \
+  -p 8730:8730 \
+  -e MUSICPILOT_MASTER_KEY="$(openssl rand -base64 32)" \
+  -e MUSICPILOT_ADMIN_PASSWORD="$(openssl rand -base64 24)" \
+  -v music-pilot-data:/data \
+  music-pilot
+```
 
-- `MUSICPILOT_LLM_PROVIDER`
-- `MUSICPILOT_LLM_MODEL`
-- `MUSICPILOT_LLM_BASE_URL`
-- `MUSICPILOT_LLM_API_KEY`
+常用环境变量（完整模板见 [.env.example](.env.example)）：
 
-完整模板见 [.env.example](.env.example)。
+| 变量 | 说明 |
+| --- | --- |
+| `MUSICPILOT_MASTER_KEY` | 凭据加密主密钥，32 字节 Base64。**丢了就打不开已保存的平台凭据。** |
+| `MUSICPILOT_ADMIN_PASSWORD` | 监听非回环地址时强制要求，否则服务拒绝启动。 |
+| `MUSICPILOT_DATA_DIR` | 本机运行的数据目录，默认 `~/.music-pilot/`。 |
+| `MUSICPILOT_DB_PATH` | SQLite 文件路径，Docker 里默认 `/data/music-pilot.sqlite`。 |
+| `MUSICPILOT_COOKIE_SECURE` | 放在 HTTPS 反代后面时设为 `true`。 |
+| `MUSICPILOT_LLM_PROVIDER` / `_MODEL` / `_BASE_URL` / `_API_KEY` | 可选的 BYOK AI 兜底匹配，不配就只用精确匹配。 |
 
-## 项目结构
+备份、恢复、升级与反代安全说明见 [docs/docker-self-hosting.md](docs/docker-self-hosting.md)。
+
+</details>
+
+## 开发与贡献
+
+<details>
+<summary>项目结构、四项开发门禁与端到端验证</summary>
 
 ```text
 packages/
   core/        Vault 领域模型、7 条 Seam、SQLite 存储（Drizzle）、三级解析与同步流水线
   server/      Fastify 服务端、鉴权门禁、REST API 与静态 Web 托管
-  web/         React + Vite L1 暖光液态玻璃控制台（音乐库 / 同步动态 / 平台连接）
+  web/         React + Vite 暖光液态玻璃控制台（音乐库 / 同步动态 / 平台连接）
   adapters/
     qishui/       汽水音乐（只读来源）
     netease/      网易云音乐（只读来源）
@@ -59,14 +128,12 @@ packages/
     apple-music/  Apple Music（目标库）
     spotify/      Spotify（目标库）
 scripts/
-  local-start.mjs   Mac 本机零配置启动入口（npm start）
+  local-start.mjs   本机零配置启动入口（npm start）
 docs/               架构文档、ADR 与 Docker 自托管指南
 .agents/skills/verify-music-pilot/   端到端隔离验证 skill 与功能地图
 ```
 
-## 开发与验证
-
-提交前运行四项标准门禁：
+提交前跑四项门禁：
 
 ```bash
 npm run typecheck
@@ -77,4 +144,12 @@ npm test
 
 数据库手动迁移：`npm run db:migrate`。
 
-端到端 UI 与 API 隔离验证（默认优先使用 `orca browser`，脱离 Orca / 无头 CI 时回落 Playwright；使用独立临时 SQLite 目录、随机空闲端口与回环 mock，不接触真实音乐账号）请参阅 [`.agents/skills/verify-music-pilot/SKILL.md`](.agents/skills/verify-music-pilot/SKILL.md) 及其 [功能地图](.agents/skills/verify-music-pilot/features/README.md)。
+端到端 UI 与 API 隔离验证（优先用 `orca browser`，无头环境回落 Playwright；独立临时数据库、随机端口与回环 mock，不碰真实音乐账号）见 [`.agents/skills/verify-music-pilot/SKILL.md`](.agents/skills/verify-music-pilot/SKILL.md) 与 [功能地图](.agents/skills/verify-music-pilot/features/README.md)。
+
+延伸阅读：[架构文档](docs/architecture-v2.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr/)
+
+</details>
+
+## License
+
+[MIT](LICENSE)
