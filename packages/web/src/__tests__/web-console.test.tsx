@@ -112,8 +112,31 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  let originalLocalStorageDescriptor: PropertyDescriptor | undefined;
+
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    const store = new Map<string, string>();
+    const memoryStorage: Storage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (key: string) => store.get(key) ?? null,
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      }
+    };
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: memoryStorage
+    });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -121,9 +144,12 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
 
   afterEach(async () => {
     await act(async () => {
-      root.unmount();
+      root?.unmount();
     });
-    container.remove();
+    container?.remove();
+    if (originalLocalStorageDescriptor) {
+      Object.defineProperty(window, 'localStorage', originalLocalStorageDescriptor);
+    }
     vi.restoreAllMocks();
   });
 
@@ -2776,19 +2802,19 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 多来源历史导入：显示来源切换胶囊，切换到网易云后按钮文案联动并调 netease/import-history
-    const allHistoryRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
-      b.textContent?.trim() === '全部历史'
-    ) as HTMLButtonElement;
-    await act(async () => {
-      allHistoryRadio.click();
-    });
-    await flushPromises();
+    // 多来源历史导入：显示来源切换胶囊，切换到网易云后独立选择「全部历史」并调 netease/import-history
     const neteasePill = Array.from(container.querySelectorAll('.source-pill')).find((b) =>
       b.textContent?.includes('网易云音乐')
     ) as HTMLButtonElement;
     await act(async () => {
       neteasePill.click();
+    });
+    await flushPromises();
+    const allHistoryRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.trim() === '全部历史'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allHistoryRadio.click();
     });
     await flushPromises();
     const importBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -3551,5 +3577,511 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(patchCalls.length).toBe(2);
     expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
     expect(findSaveBridgeBtn().disabled).toBe(false);
+  });
+
+  it('回归 Bug F：TrackSheet 点击「选这首」仅目标按钮显示「同步中...」并提示正在写入，成功后收起选择区、更新为「已同步」并弹 Toast，失败保留候选列表', async () => {
+    let resolveRebind!: (res: Response) => void;
+    let rebindCallCount = 0;
+    const searchPayload: TargetSearchResponse = {
+      platform: 'apple_music',
+      query: '晴天 周杰伦',
+      items: [
+        {
+          platformTrackId: 'am-1',
+          title: '晴天 (原版)',
+          artist: '周杰伦',
+          album: '叶惠美',
+          releaseYear: 2003,
+          isrc: 'TWA530300403',
+          artworkUrl: null,
+          rawUrl: 'https://music.apple.com/cn/song/1',
+          variantKind: 'original'
+        },
+        {
+          platformTrackId: 'am-2',
+          title: '晴天 (Live)',
+          artist: '周杰伦',
+          album: '地表最强',
+          releaseYear: 2019,
+          isrc: 'TWA530300404',
+          artworkUrl: null,
+          rawUrl: 'https://music.apple.com/cn/song/2',
+          variantKind: 'live'
+        }
+      ]
+    };
+
+    const fetchImpl = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks/t1/rebind')) {
+        rebindCallCount += 1;
+        if (rebindCallCount === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                platform: 'qishui',
+                platformTrackId: 'q-t1',
+                canonicalTrackId: 't1',
+                resolutionStage: 'cache',
+                status: 'failed',
+                targetCatalogTrackId: 'am-1',
+                reason: '写入暂时失败',
+                skippedWrite: false
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRebind = resolve;
+        });
+      }
+      if (url.startsWith('/v1/vault/tracks/t1')) {
+        const status = rebindCallCount >= 2 ? 'synced' : 'failed';
+        return Promise.resolve(
+          new Response(JSON.stringify(makeTrackDetail('t1', '晴天', status)), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [makeTrackSummary('t1', '晴天', rebindCallCount >= 2 ? 'synced' : 'failed')],
+              total: 1,
+              limit: 30,
+              offset: 0
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/targets/apple-music/search')) {
+        return Promise.resolve(new Response(JSON.stringify(searchPayload), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/connections')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'conn-am',
+                  platform: 'apple_music',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: Date.now(),
+                  hasCredentials: true,
+                  createdAt: Date.now(),
+                  updatedAt: Date.now()
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: true }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    await act(async () => {
+      (container.querySelector('.song-row') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const dialog = container.querySelector('[role="dialog"]') as HTMLElement;
+    const toggleRebindBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('不对？挑一首替代')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      toggleRebindBtn.click();
+    });
+    await flushPromises();
+
+    // 第一次点击失败：保留候选列表并展示脱敏错误提示
+    let candBtns = Array.from(dialog.querySelectorAll('.cand-row button')) as HTMLButtonElement[];
+    expect(candBtns.length).toBe(2);
+    await act(async () => {
+      candBtns[0]!.click();
+    });
+    await flushPromises();
+
+    expect(dialog.textContent).toContain('晴天 (原版)');
+    expect(dialog.textContent).toContain('未能写入 Apple Music');
+    candBtns = Array.from(dialog.querySelectorAll('.cand-row button')) as HTMLButtonElement[];
+    expect(candBtns[0]!.disabled).toBe(false);
+    expect(candBtns[0]!.textContent).toBe('选这首');
+
+    // 第二次点击（hang）：只有被点的按钮显示「同步中...」，另一按钮安静禁用，顶部显示「正在写入 Apple Music...」
+    await act(async () => {
+      candBtns[1]!.click();
+    });
+    expect(dialog.textContent).toContain('正在写入 Apple Music...');
+    candBtns = Array.from(dialog.querySelectorAll('.cand-row button')) as HTMLButtonElement[];
+    expect(candBtns[0]!.disabled).toBe(true);
+    expect(candBtns[0]!.textContent).toBe('选这首');
+    expect(candBtns[1]!.disabled).toBe(true);
+    expect(candBtns[1]!.textContent).toBe('同步中...');
+    expect(candBtns[1]!.getAttribute('aria-busy')).toBe('true');
+
+    // 完成提交：收起选择区、更新目标状态为「已同步」、弹成功 Toast
+    await act(async () => {
+      resolveRebind(
+        new Response(
+          JSON.stringify({
+            platform: 'qishui',
+            platformTrackId: 'q-t1',
+            canonicalTrackId: 't1',
+            resolutionStage: 'cache',
+            status: 'synced',
+            targetCatalogTrackId: 'am-2',
+            reason: '手动替代为「晴天 (Live)」',
+            skippedWrite: false
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    expect(container.querySelector('.toast-float')?.textContent).toContain('已同步到 Apple Music');
+    expect(dialog.querySelectorAll('.cand-row').length).toBe(0);
+    expect(dialog.textContent).toContain('已同步');
+  });
+
+  it('回归 Bug G：历史红心同步起点按来源平台持久化到 localStorage，重新挂载后恢复且切换平台互不串台', async () => {
+    const now = Date.now();
+    const makeFetch = () =>
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/v1/auth/status')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+          );
+        }
+        if (url.startsWith('/v1/connections/qishui/import-history')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                page: 1,
+                pageSize: 50,
+                importedCount: 3,
+                filterMode: 'timestamp',
+                nextCursor: null,
+                hasMore: false,
+                total: 3,
+                batch: { synced: 3, failed: 0, unavailable: 0 }
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url.startsWith('/v1/connections')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    id: 'conn-qs',
+                    platform: 'qishui',
+                    status: 'connected',
+                    cursor: null,
+                    lastVerifiedAt: now,
+                    hasCredentials: true,
+                    createdAt: now,
+                    updatedAt: now
+                  },
+                  {
+                    id: 'conn-ne',
+                    platform: 'netease',
+                    status: 'connected',
+                    cursor: null,
+                    lastVerifiedAt: now,
+                    hasCredentials: true,
+                    createdAt: now,
+                    updatedAt: now
+                  }
+                ]
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url.startsWith('/v1/vault/tracks')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+          );
+        }
+        if (url.startsWith('/v1/activity')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+          );
+        }
+        if (url.startsWith('/v1/settings')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      });
+
+    const api1 = new MusicPilotApi({ fetchImpl: makeFetch() });
+    await act(async () => {
+      root.render(<App apiOverride={api1} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // 在汽水音乐上改为「从指定日期起」+ 2026-01-01 并执行一次导入
+    const sinceRadio = Array.from(container.querySelectorAll('[aria-label="同步起点"] button')).find((b) =>
+      b.textContent?.includes('从指定日期起')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sinceRadio.click();
+    });
+    const dateInput = container.querySelector('#since-date') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(dateInput, '2026-01-01');
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const importBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('立即补同步汽水音乐')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      importBtn.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('已按「2026-01-01 起」导入 3 首');
+
+    // 切换到网易云音乐：应显示网易云独立的默认状态（仅从现在开始），不串台汽水的日期
+    const neTab = Array.from(container.querySelectorAll('[aria-label="历史导入来源"] button')).find((b) =>
+      b.textContent?.includes('网易云音乐')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neTab.click();
+    });
+    const neNowRadio = Array.from(container.querySelectorAll('[aria-label="同步起点"] button')).find((b) =>
+      b.textContent?.includes('仅从现在开始')
+    ) as HTMLButtonElement;
+    expect(neNowRadio.getAttribute('aria-checked')).toBe('true');
+
+    // 模拟刷新页面（卸载并重新挂载）：仍保持选中网易云「仅从现在开始」，切回汽水完整恢复 2026-01-01 与上次导入提示
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    const api2 = new MusicPilotApi({ fetchImpl: makeFetch() });
+    await act(async () => {
+      root.render(<App apiOverride={api2} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const neTabAfter = Array.from(container.querySelectorAll('[aria-label="历史导入来源"] button')).find((b) =>
+      b.textContent?.includes('网易云音乐')
+    ) as HTMLButtonElement;
+    expect(neTabAfter.getAttribute('aria-checked')).toBe('true');
+
+    const qsTabAfter = Array.from(container.querySelectorAll('[aria-label="历史导入来源"] button')).find((b) =>
+      b.textContent?.includes('汽水音乐')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      qsTabAfter.click();
+    });
+
+    const qsSinceRadioAfter = Array.from(container.querySelectorAll('[aria-label="同步起点"] button')).find((b) =>
+      b.textContent?.includes('从指定日期起')
+    ) as HTMLButtonElement;
+    expect(qsSinceRadioAfter.getAttribute('aria-checked')).toBe('true');
+    expect((container.querySelector('#since-date') as HTMLInputElement).value).toBe('2026-01-01');
+    expect(container.textContent).toContain('已按「2026-01-01 起」导入 3 首');
+  });
+
+  it('回归 Bug B：切换筛选/清空搜索不触发 bootstrap 重拉风暴，同步后全部红心列表稳定展示，ActivityView 优先显示后端真实歌名', async () => {
+    const sampleTracks = Array.from({ length: 6 }, (_, i) =>
+      makeTrackSummary(`t-${i + 1}`, `收藏歌曲 ${i + 1}`, i === 0 ? 'failed' : 'synced')
+    );
+    let authStatusCalls = 0;
+
+    const fetchImpl = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/v1/auth/status')) {
+        authStatusCalls += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'none' }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/sync/run')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ status: 'ok', batches: [{ synced: 6, skipped: 6, unavailable: 0, failed: 0 }] }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        const sp = new URLSearchParams(url.split('?')[1] ?? '');
+        const status = sp.get('status');
+        const keyword = sp.get('keyword') ?? '';
+        let filtered = sampleTracks;
+        if (status) {
+          filtered = filtered.filter((t) => t.aggregateStatus === status);
+        }
+        if (keyword) {
+          filtered = filtered.filter((t) => t.canonical.title.includes(keyword));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ items: filtered, total: filtered.length, limit: 30, offset: 0 }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'ev-1',
+                  userId: 'local-user',
+                  canonicalTrackId: 'missing-from-list',
+                  trackTitle: '后端直返真实歌名',
+                  sourcePlatform: 'qishui',
+                  targetPlatform: 'apple_music',
+                  resolutionStage: 'deterministic',
+                  status: 'synced',
+                  reason: '已精确匹配写入',
+                  modelProvider: null,
+                  modelId: null,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  latencyMs: 12,
+                  createdAt: Date.now()
+                }
+              ],
+              total: 1,
+              limit: 50,
+              offset: 0
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/connections')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: true }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    expect(authStatusCalls).toBe(1);
+    expect(container.querySelectorAll('.song-row').length).toBe(6);
+    expect(container.textContent).toContain('6 首红心收藏');
+    expect(container.textContent).toContain('需留意 (1)');
+
+    // 输入搜索再清空，不应反复触发 /v1/auth/status，清空后立刻恢复全部 6 首且无空态闪烁
+    const searchInput = container.querySelector('input[aria-label="搜索音乐库"]') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(searchInput, '不存在的歌');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('没有找到相关歌曲');
+
+    await act(async () => {
+      setter?.call(searchInput, '');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await flushPromises();
+    expect(authStatusCalls).toBe(1);
+    expect(container.querySelectorAll('.song-row').length).toBe(6);
+
+    // 切换「需留意」再触发「立即同步」：不应重拉 /v1/auth/status，且「需留意」胶囊始终可见
+    const attentionBtn = Array.from(container.querySelectorAll('button.seg-pill')).find((b) =>
+      b.textContent?.includes('需留意')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      attentionBtn.click();
+    });
+    await flushPromises();
+    expect(authStatusCalls).toBe(1);
+    expect(container.querySelectorAll('.song-row').length).toBe(1);
+
+    const allBtn = Array.from(container.querySelectorAll('button.seg-pill')).find((b) =>
+      b.textContent?.trim() === '全部'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allBtn.click();
+    });
+    await flushPromises();
+    const syncBtn = container.querySelector('.sync-pill') as HTMLButtonElement;
+    await act(async () => {
+      syncBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelectorAll('.song-row').length).toBe(6);
+    expect(container.querySelectorAll('.h-card').length).toBe(6);
+
+    // 切到同步动态，确认优先展示后端直返真实歌名而非「同步曲目」兜底
+    const activityTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('同步动态')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      activityTab.click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('后端直返真实歌名');
+    expect(container.textContent).not.toContain('同步曲目');
+    expect(container.textContent).toContain('汽水音乐 → Apple Music');
   });
 });

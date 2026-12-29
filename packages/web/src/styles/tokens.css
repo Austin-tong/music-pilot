@@ -886,6 +886,20 @@ html, body, #root {
   margin-top: 6px;
 }
 
+.cand-row.is-busy {
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 0 0 1px rgba(232, 74, 39, 0.24);
+}
+
+.mp-shell button.cand-btn-busy:disabled {
+  opacity: 0.92;
+  cursor: wait;
+}
+
+.cand-status-banner {
+  margin-top: 8px;
+}
+
 .empty-state {
   padding: 32px 16px;
   text-align: center;

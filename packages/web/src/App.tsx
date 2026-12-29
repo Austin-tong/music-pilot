@@ -82,6 +82,10 @@ export function App({ apiOverride }: AppProps = {}) {
   const detailReqIdRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
   const selectedTrackIdRef = useRef<string | null>(null);
+  const committedQueryRef = useRef('');
+  const filterRef = useRef<VaultFilter>('all');
+  committedQueryRef.current = committedQuery;
+  filterRef.current = filter;
 
   const api = useMemo(
     () =>
@@ -156,10 +160,20 @@ export function App({ apiOverride }: AppProps = {}) {
             )
           ]);
           if (reqId !== listReqIdRef.current) return;
-          const merged = [...failedRes.items, ...unavailableRes.items].sort(
+          const failedItems = Array.isArray(failedRes.items) ? failedRes.items : [];
+          const unavailableItems = Array.isArray(unavailableRes.items) ? unavailableRes.items : [];
+          const merged = [...failedItems, ...unavailableItems].sort(
             (a, b) => b.canonical.updatedAt - a.canonical.updatedAt
           );
-          const combinedTotal = failedRes.total + unavailableRes.total;
+          const failedTotal =
+            typeof failedRes.total === 'number' && Number.isFinite(failedRes.total)
+              ? failedRes.total
+              : failedItems.length;
+          const unavailableTotal =
+            typeof unavailableRes.total === 'number' && Number.isFinite(unavailableRes.total)
+              ? unavailableRes.total
+              : unavailableItems.length;
+          const combinedTotal = failedTotal + unavailableTotal;
           setTracks((prev) => (opts.append ? [...prev, ...merged] : merged));
           setTotalTracks(combinedTotal);
           if (!opts.keyword.trim()) {
@@ -171,10 +185,13 @@ export function App({ apiOverride }: AppProps = {}) {
             controller.signal
           );
           if (reqId !== listReqIdRef.current) return;
-          setTracks((prev) => (opts.append ? [...prev, ...res.items] : res.items));
-          setTotalTracks(res.total);
+          const items = Array.isArray(res.items) ? res.items : [];
+          const total =
+            typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : items.length;
+          setTracks((prev) => (opts.append ? [...prev, ...items] : items));
+          setTotalTracks(total);
           if (!opts.append && !opts.keyword.trim()) {
-            setRecentTracks(res.items.slice(0, 6));
+            setRecentTracks(items.slice(0, 6));
           }
         }
       } catch (err) {
@@ -237,12 +254,17 @@ export function App({ apiOverride }: AppProps = {}) {
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
-      loadTracks({ keyword: committedQuery, filter, offset: 0, append: false }),
+      loadTracks({
+        keyword: committedQueryRef.current,
+        filter: filterRef.current,
+        offset: 0,
+        append: false
+      }),
       refreshAttentionCount(),
       loadActivity(),
       loadConnectionsAndSettings()
     ]);
-  }, [loadTracks, committedQuery, filter, refreshAttentionCount, loadActivity, loadConnectionsAndSettings]);
+  }, [loadTracks, refreshAttentionCount, loadActivity, loadConnectionsAndSettings]);
 
   // 检测并处理 Spotify OAuth2 回跳参数
   useEffect(() => {
@@ -338,7 +360,7 @@ export function App({ apiOverride }: AppProps = {}) {
       window.clearTimeout(searchDebounceRef.current);
       searchDebounceRef.current = null;
     }
-    if (immediate) {
+    if (immediate || value.trim().length === 0) {
       setCommittedQuery(value);
       void loadTracks({ keyword: value, filter, offset: 0, append: false });
       return;
@@ -463,6 +485,7 @@ export function App({ apiOverride }: AppProps = {}) {
     targetPlatform: TargetPlatformId = 'apple_music'
   ): Promise<boolean> => {
     const activeReqId = detailReqIdRef.current;
+    const targetName = formatPlatformName(targetPlatform);
     try {
       const outcome = await api.rebindTrack(trackId, {
         targetPlatform,
@@ -474,24 +497,61 @@ export function App({ apiOverride }: AppProps = {}) {
         matchReason: `手动替代为「${candidate.title}」`
       });
       if (outcome.status !== 'synced') {
-        showToast(sanitizeErrorMessage(outcome.reason, '换绑未能写入目标库，请重试'), 'error');
+        showToast(sanitizeErrorMessage(outcome.reason, `未能写入 ${targetName}，请重试`), 'error');
         return false;
       }
-      showToast(`已替换为「${candidate.title}」`);
+      showToast(`已同步到 ${targetName}`);
+      // 立即乐观更新当前打开详情的目标状态徽章，避免等待刷新期间闪烁
+      if (selectedTrackIdRef.current === trackId && detailReqIdRef.current === activeReqId) {
+        const now = Date.now();
+        setSheetDetail((prev) => {
+          if (!prev || prev.canonical.id !== trackId) return prev;
+          const idx = prev.targetItems.findIndex((item) => item.platform === targetPlatform);
+          const nextItem = {
+            id: idx >= 0 ? (prev.targetItems[idx]?.id ?? `tgt-${targetPlatform}-${now}`) : `tgt-${targetPlatform}-${now}`,
+            userId: prev.canonical.userId,
+            canonicalTrackId: trackId,
+            platform: targetPlatform,
+            role: 'target' as const,
+            platformTrackId: candidate.platformTrackId,
+            rawTitle: candidate.title,
+            rawArtist: candidate.artist,
+            rawAlbum: candidate.album,
+            rawUrl: candidate.rawUrl,
+            variantKind: candidate.variantKind,
+            syncStatus: 'synced' as const,
+            matchReason: `手动替代为「${candidate.title}」`,
+            createdAt: idx >= 0 ? (prev.targetItems[idx]?.createdAt ?? now) : now,
+            updatedAt: now
+          };
+          const nextTargetItems =
+            idx >= 0
+              ? prev.targetItems.map((item, i) => (i === idx ? nextItem : item))
+              : [...prev.targetItems, nextItem];
+          return { ...prev, targetItems: nextTargetItems };
+        });
+      }
       await Promise.all([
         loadTracks({ keyword: committedQuery, filter, offset: 0, append: false }),
         refreshAttentionCount(),
         loadActivity()
       ]);
       if (selectedTrackIdRef.current === trackId && detailReqIdRef.current === activeReqId) {
-        await openTrackDetail(trackId, false);
+        try {
+          const refreshed = await api.getTrackDetail(trackId);
+          if (selectedTrackIdRef.current === trackId && detailReqIdRef.current === activeReqId) {
+            setSheetDetail(refreshed);
+          }
+        } catch {
+          // 保留乐观更新后的详情状态，避免闪烁报错
+        }
       }
       return true;
     } catch (err) {
       showToast(
         err instanceof ApiError
-          ? sanitizeErrorMessage(err.message, '换绑未能完成，请重试')
-          : '换绑未能完成，请重试',
+          ? sanitizeErrorMessage(err.message, `写入 ${targetName} 失败，请重试`)
+          : `写入 ${targetName} 失败，请重试`,
         'error'
       );
       return false;

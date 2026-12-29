@@ -46,6 +46,12 @@ export interface SyncEvent {
   id: string;
   userId: string;
   canonicalTrackId: string | null;
+  trackTitle?: string | null;
+  title?: string | null;
+  canonicalTrack?: {
+    title?: string | null;
+    artist?: string | null;
+  } | null;
   sourcePlatform: PlatformId;
   targetPlatform: PlatformId | null;
   resolutionStage: ResolutionStage;

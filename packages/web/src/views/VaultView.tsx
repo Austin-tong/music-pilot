@@ -121,13 +121,13 @@ export function VaultView({
           全部
         </button>
 
-        {attentionCount > 0 ? (
+        {attentionCount > 0 || filter === 'attention' ? (
           <button
             type="button"
             className={`seg-pill ${filter === 'attention' ? 'active' : ''}`}
             onClick={() => onFilterChange('attention')}
           >
-            需留意 ({attentionCount})
+            {attentionCount > 0 ? `需留意 (${attentionCount})` : '需留意'}
           </button>
         ) : null}
       </div>
