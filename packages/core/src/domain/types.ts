@@ -66,6 +66,12 @@ export interface PlatformItem {
   variantKind: VariantKind;
   syncStatus: SyncStatus;
   matchReason: string | null;
+  /**
+   * 目标条目（role === 'target'）投递完成时绑定的目标账号行主键。
+   * 用于把「已投递」状态限定到具体目标绑定实例：更换目标账号后旧 synced 状态不再视为新账号已投递。
+   * 来源条目与历史数据为 null。
+   */
+  targetAccountId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -135,6 +141,8 @@ export interface UserSettings {
   llmModelId?: string | null;
   hasLlmApiKey?: boolean;
   llmApiKeyHint?: string | null;
+  spotifyClientId?: string | null;
+  neteaseBridgeUrl?: string | null;
   updatedAt: number;
 }
 

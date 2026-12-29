@@ -1,7 +1,9 @@
 export {
   SyncPipeline,
   SourceChangedError,
+  TargetChangedError,
   sameSourceVersion,
+  sameTargetVersion,
   type BatchSyncResult,
   type IngestAndSyncOptions,
   type RebindAndDeliverOptions,

@@ -38,3 +38,22 @@ export {
   type QqQrLoginSession,
   type QqQrPollResult
 } from './qr-login.js';
+export {
+  DEFAULT_QQ_DATA_DIR,
+  DEFAULT_QQ_WEB_LOGIN_TIMEOUT_MS,
+  DEFAULT_QQ_WEB_LOGIN_URL,
+  QqMusicWebLoginManager,
+  defaultLaunchQqBrowser,
+  detectQqChromiumExecutable,
+  isAllowedQqDomain,
+  type QqAccountVersionSnapshot,
+  type QqBrowserDetector,
+  type QqBrowserLauncher,
+  type QqCdpWebSocketFactory,
+  type QqCdpWebSocketLike,
+  type QqLaunchBrowserInput,
+  type QqMusicWebLoginManagerOptions,
+  type QqSpawnedBrowserHandle,
+  type QqWebLoginPublicState,
+  type QqWebLoginSessionStatus
+} from './web-login.js';

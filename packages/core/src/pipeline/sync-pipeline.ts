@@ -11,6 +11,7 @@ import {
 import { platformIdSchema, variantKindSchema } from '../domain/schemas.js';
 import type {
   PlatformId,
+  PlatformItem,
   ResolutionStage,
   SyncStatus,
   UsageMetrics
@@ -31,6 +32,13 @@ export interface SyncPipelineOptions {
 
 export class SourceChangedError extends Error {}
 
+/** 同步期间目标账号绑定发生变化（断开 / 换绑 / 重新授权）时抛出，用于阻断一切后续写入。 */
+export class TargetChangedError extends ConflictError {
+  constructor(message = '目标平台账号绑定已变更，本次同步已中止') {
+    super(message);
+  }
+}
+
 export function sameSourceVersion(
   snapshot: DecryptedPlatformAccount,
   current: DecryptedPlatformAccount | null
@@ -41,6 +49,21 @@ export function sameSourceVersion(
     current.updatedAt === snapshot.updatedAt &&
     current.credentials === snapshot.credentials &&
     current.cursor === snapshot.cursor;
+}
+
+/**
+ * 目标绑定实例版本比对：仅比较行主键与状态。
+ * 行主键即「绑定实例」（DELETE 断开后重新绑定必定生成新主键），
+ * 因此在途请求可以安全容忍同一绑定实例内的 Token 自动轮换，
+ * 但绝不能向已断开或已换绑的目标继续写入。
+ */
+export function sameTargetVersion(
+  snapshot: DecryptedPlatformAccount,
+  current: DecryptedPlatformAccount | null
+): boolean {
+  return current !== null &&
+    current.id === snapshot.id &&
+    current.status === snapshot.status;
 }
 
 export interface IngestAndSyncOptions {
@@ -75,6 +98,8 @@ export interface BatchSyncResult {
   unavailable: number;
   failed: number;
   abortedByAuthExpired: boolean;
+  /** 同步期间目标账号绑定发生变化（断开 / 换绑）导致整批零写入中止。 */
+  abortedByTargetChanged: boolean;
   results: TrackSyncOutcome[];
 }
 
@@ -303,6 +328,7 @@ export class SyncPipeline {
         unavailable: 0,
         failed: 0,
         abortedByAuthExpired: false,
+        abortedByTargetChanged: false,
         results: []
       };
 
@@ -312,6 +338,18 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(options.targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, options.targetPlatform);
+      // 目标绑定快照：整个批次内任何写入前都必须复核，失配即零写入中止
+      const targetSnapshot = targetAccount;
+      const checkTarget = () => {
+        if (
+          !sameTargetVersion(
+            targetSnapshot,
+            this.vaultStore.getAccount(userId, options.targetPlatform)
+          )
+        ) {
+          throw new TargetChangedError();
+        }
+      };
       const effectiveAllowAgentFallback =
         options.allowAgentFallback ?? this.vaultStore.getUserSettings(userId).aiFallbackEnabled;
 
@@ -320,20 +358,33 @@ export class SyncPipeline {
         if (!sourceItem) {
           continue;
         }
-        if (i > 0) checkSource();
-        const outcome = await this.processSingleTrack(
-          userId,
-          sourceItem,
-          targetAdapter,
-          targetAccount,
-          {
-            allowAgentFallback: effectiveAllowAgentFallback,
-            maxAgentTurns: options.maxAgentTurns,
-            dryRun,
-            checkSource,
-            persistSourceItem: true
+        if (i > 0) {
+          checkSource();
+          checkTarget();
+        }
+        let outcome: { result: TrackSyncOutcome; authExpired: boolean };
+        try {
+          outcome = await this.processSingleTrack(
+            userId,
+            sourceItem,
+            targetAdapter,
+            targetAccount,
+            {
+              allowAgentFallback: effectiveAllowAgentFallback,
+              maxAgentTurns: options.maxAgentTurns,
+              dryRun,
+              checkSource,
+              checkTarget,
+              persistSourceItem: true
+            }
+          );
+        } catch (error) {
+          if (error instanceof TargetChangedError) {
+            summary.abortedByTargetChanged = true;
+            break;
           }
-        );
+          throw error;
+        }
 
         summary.results.push(outcome.result);
         if (outcome.result.status === 'synced') {
@@ -379,6 +430,14 @@ export class SyncPipeline {
       // 账户连接状态校验提前到一切幂等快捷返回与目标写入之前
       const targetAdapter = this.requireTargetAdapter(targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      const targetSnapshot = targetAccount;
+      const checkTarget = () => {
+        if (
+          !sameTargetVersion(targetSnapshot, this.vaultStore.getAccount(userId, targetPlatform))
+        ) {
+          throw new TargetChangedError();
+        }
+      };
 
       // 写前冲突校验：严禁抢占同用户另一首曲目的目标条目，且在调用 addToLibrary 前拦截
       this.assertTargetNotOwnedByAnotherTrack(userId, targetPlatform, targetCatalogId, canonicalTrackId);
@@ -387,12 +446,12 @@ export class SyncPipeline {
       const sourceTrackId = detail.sourceItems[0]?.platformTrackId ?? canonicalTrackId;
       const matchReason = options?.matchReason ?? `人工换绑至 ${targetPlatform}:${targetCatalogId}`;
 
-      // 幂等校验：当前曲目已 synced 到同一 targetCatalogId 时跳过重复写入
+      // 幂等校验：当前曲目已由「当前目标绑定实例」synced 到同一 targetCatalogId 时跳过重复写入
       const alreadySyncedSameTarget = detail.targetItems.find(
         (item) =>
           item.platform === targetPlatform &&
           item.platformTrackId === targetCatalogId &&
-          item.syncStatus === 'synced'
+          this.isDeliveredToCurrentTarget(item, targetAccount)
       );
       if (alreadySyncedSameTarget) {
         const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
@@ -425,7 +484,9 @@ export class SyncPipeline {
       const rawUrl = options?.rawUrl ?? null;
 
       try {
+        checkTarget();
         const delivery = await targetAdapter.addToLibrary(targetAccount, targetCatalogId);
+        checkTarget();
         const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
 
         this.vaultStore.rebindTargetItem({
@@ -438,7 +499,8 @@ export class SyncPipeline {
           rawAlbum,
           rawUrl,
           matchReason,
-          syncStatus: 'synced'
+          syncStatus: 'synced',
+          targetAccountId: targetAccount.id
         });
 
         this.vaultStore.recordSyncEvent({
@@ -467,6 +529,9 @@ export class SyncPipeline {
         };
       } catch (error) {
         const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+        if (error instanceof TargetChangedError) {
+          throw error;
+        }
         if (error instanceof AuthExpiredError) {
           this.markAccountExpired(targetAccount);
           this.vaultStore.recordSyncEvent({
@@ -557,6 +622,14 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      const targetSnapshot = targetAccount;
+      const checkTarget = () => {
+        if (
+          !sameTargetVersion(targetSnapshot, this.vaultStore.getAccount(userId, targetPlatform))
+        ) {
+          throw new TargetChangedError();
+        }
+      };
       const effectiveAllowAgentFallback =
         options?.allowAgentFallback ?? this.vaultStore.getUserSettings(userId).aiFallbackEnabled;
 
@@ -570,6 +643,7 @@ export class SyncPipeline {
           maxAgentTurns: options?.maxAgentTurns,
           dryRun: false,
           forcedCanonicalTrackId: canonicalTrackId,
+          checkTarget,
           persistSourceItem: hasSourceItem
         }
       );
@@ -593,6 +667,7 @@ export class SyncPipeline {
       dryRun: boolean;
       forcedCanonicalTrackId?: string;
       checkSource?: () => void;
+      checkTarget?: () => void;
       persistSourceItem: boolean;
     }
   ): Promise<{ result: TrackSyncOutcome; authExpired: boolean }> {
@@ -614,6 +689,7 @@ export class SyncPipeline {
       });
     } catch (error) {
       options.checkSource?.();
+      options.checkTarget?.();
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
       if (error instanceof ResolverAuthExpiredError) {
         if (!options.dryRun) {
@@ -715,6 +791,7 @@ export class SyncPipeline {
 
     // 解析可能长时间等待。成功与失败都必须在第一笔写入之前复核。
     options.checkSource?.();
+    options.checkTarget?.();
     if (resolution.kind === 'unavailable') {
       let canonicalId = knownCanonicalId ?? null;
       if (!options.dryRun) {
@@ -938,9 +1015,15 @@ export class SyncPipeline {
     }
 
     const detail = this.vaultStore.getTrackDetail(userId, canonical.id);
-    const alreadySyncedTarget = detail?.targetItems.find(
-      (item) => item.platform === targetAdapter.id && item.syncStatus === 'synced'
+    const targetItemsForPlatform =
+      detail?.targetItems.filter((item) => item.platform === targetAdapter.id) ?? [];
+    const alreadySyncedTarget = targetItemsForPlatform.find((item) =>
+      this.isDeliveredToCurrentTarget(item, targetAccount)
     );
+    // 旧目标绑定实例遗留的 synced 条目：必须向当前账号实际补投一次，不得假成功跳过
+    const staleTargetRow = alreadySyncedTarget
+      ? null
+      : (targetItemsForPlatform.find((item) => item.syncStatus === 'synced') ?? null);
 
     if (alreadySyncedTarget) {
       if (options.persistSourceItem) {
@@ -1001,10 +1084,12 @@ export class SyncPipeline {
     );
 
     options.checkSource?.();
+    options.checkTarget?.();
     // 写入目标库（只增不删、幂等）
     try {
       const addResult = await targetAdapter.addToLibrary(targetAccount, targetTrack.catalogTrackId);
       options.checkSource?.();
+      options.checkTarget?.();
 
       if (options.persistSourceItem) {
         this.vaultStore.linkPlatformItem({
@@ -1023,20 +1108,39 @@ export class SyncPipeline {
         });
       }
 
-      this.vaultStore.linkPlatformItem({
-        userId,
-        canonicalTrackId: canonical.id,
-        platform: targetAdapter.id,
-        role: 'target',
-        platformTrackId: targetTrack.catalogTrackId,
-        rawTitle: targetTrack.title,
-        rawArtist: targetTrack.artist,
-        rawAlbum: targetTrack.album,
-        rawUrl: targetTrack.url,
-        variantKind: targetTrack.variantKind,
-        syncStatus: 'synced',
-        matchReason: resolution.reason
-      });
+      if (staleTargetRow && staleTargetRow.platformTrackId !== targetTrack.catalogTrackId) {
+        // 复用已有目标条目行（保留目录映射），避免同一权威曲目堆积多条目标条目
+        this.vaultStore.rebindTargetItem({
+          userId,
+          canonicalTrackId: canonical.id,
+          platform: targetAdapter.id,
+          newPlatformTrackId: targetTrack.catalogTrackId,
+          rawTitle: targetTrack.title || staleTargetRow.rawTitle,
+          rawArtist: targetTrack.artist || staleTargetRow.rawArtist,
+          rawAlbum: targetTrack.album ?? staleTargetRow.rawAlbum,
+          rawUrl: targetTrack.url ?? staleTargetRow.rawUrl,
+          variantKind: targetTrack.variantKind,
+          matchReason: resolution.reason,
+          syncStatus: 'synced',
+          targetAccountId: targetAccount.id
+        });
+      } else {
+        this.vaultStore.linkPlatformItem({
+          userId,
+          canonicalTrackId: canonical.id,
+          platform: targetAdapter.id,
+          role: 'target',
+          platformTrackId: targetTrack.catalogTrackId,
+          rawTitle: targetTrack.title,
+          rawArtist: targetTrack.artist,
+          rawAlbum: targetTrack.album,
+          rawUrl: targetTrack.url,
+          variantKind: targetTrack.variantKind,
+          syncStatus: 'synced',
+          matchReason: resolution.reason,
+          targetAccountId: targetAccount.id
+        });
+      }
 
       this.vaultStore.recordSyncEvent({
         userId,
@@ -1071,7 +1175,9 @@ export class SyncPipeline {
       };
     } catch (error) {
       if (error instanceof SourceChangedError) throw error;
+      if (error instanceof TargetChangedError) throw error;
       options.checkSource?.();
+      options.checkTarget?.();
       if (error instanceof AuthExpiredError) {
         this.markAccountExpired(targetAccount);
         if (options.persistSourceItem) {
@@ -1172,6 +1278,25 @@ export class SyncPipeline {
     }
   }
 
+  /**
+   * 投递完成态是否属于「当前目标绑定实例」。
+   * - 新数据：target_account_id 必须等于当前目标账号行主键；
+   * - 历史数据（target_account_id 为 NULL）：仅当该条目写入时间不早于当前绑定行创建时间才视为已投递，
+   *   即删除后重新绑定的新账号不会被旧 synced 状态假成功跳过。
+   */
+  private isDeliveredToCurrentTarget(
+    item: PlatformItem,
+    targetAccount: DecryptedPlatformAccount
+  ): boolean {
+    if (item.syncStatus !== 'synced') {
+      return false;
+    }
+    if (item.targetAccountId !== null) {
+      return item.targetAccountId === targetAccount.id;
+    }
+    return item.updatedAt >= targetAccount.createdAt;
+  }
+
   private assertTargetNotOwnedByAnotherTrack(
     userId: string,
     platform: PlatformId,
@@ -1224,6 +1349,27 @@ export class SyncPipeline {
   }
 
   private markAccountExpired(account: DecryptedPlatformAccount): void {
+    // 优先走条件更新：仅当该行仍存在且与快照完全一致时才置 expired，
+    // 严禁重新插入已删除行或用旧凭据覆盖重连后的新凭据。
+    if (typeof this.vaultStore.markAccountExpiredIfUnchanged === 'function') {
+      try {
+        this.vaultStore.markAccountExpiredIfUnchanged(account);
+        return;
+      } catch {
+        // 条件更新异常时宁可保留原状态，也不允许回退到会复活/覆盖的写入路径
+        return;
+      }
+    }
+
+    const current = this.vaultStore.getAccount(account.userId, account.platform);
+    if (
+      !current ||
+      current.id !== account.id ||
+      current.updatedAt !== account.updatedAt ||
+      current.credentials !== account.credentials
+    ) {
+      return;
+    }
     this.vaultStore.saveAccount({
       id: account.id,
       userId: account.userId,
