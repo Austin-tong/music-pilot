@@ -879,4 +879,161 @@ describe('QishuiSourceAdapter', () => {
     expect(capturedUrls[0]?.searchParams.get('app_name')).toBe('luna_pc');
     expect(capturedUrls[0]?.searchParams.get('version_name')).toBe('3.3.0');
   });
+
+  it('回归 #14：collection/mixed 返回仅含 status_info 空信封时回退 me/playlist 与 playlist/detail', async () => {
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      requestedPaths.push(url.pathname);
+      if (url.pathname === '/luna/pc/user/collection/mixed') {
+        return Promise.resolve(
+          Response.json({
+            status_info: { log_id: 'fake-log-id', now: 1_700_000_000, now_ts_ms: 1_700_000_000_000 }
+          })
+        );
+      }
+      if (url.pathname === '/luna/pc/me/playlist') {
+        return Promise.resolve(
+          Response.json({
+            status_info: { log_id: 'fake-log-id-2', now: 1_700_000_000, now_ts_ms: 1_700_000_000_000 },
+            playlists: [
+              { id: 'pl-douyin', title: '抖音收藏的音乐', type: 4 },
+              { id: 'pl-liked', title: '我喜欢的音乐', type: 1, count_tracks: 3 }
+            ],
+            total_num: 2
+          })
+        );
+      }
+      if (url.pathname === '/luna/pc/playlist/detail') {
+        const cursor = url.searchParams.get('cursor');
+        expect(url.searchParams.get('playlist_id')).toBe('pl-liked');
+        if (!cursor) {
+          return Promise.resolve(
+            Response.json({
+              status_info: { log_id: 'fake-log-id-3', now: 1_700_000_000, now_ts_ms: 1_700_000_000_000 },
+              has_more: true,
+              next_cursor: 'p2',
+              playlist: { id: 'pl-liked', title: '我喜欢的音乐', type: 1, count_tracks: 3 },
+              media_resources: [
+                {
+                  id: 'mr-1',
+                  type: 'track',
+                  entity: {
+                    track_wrapper: {
+                      track: {
+                        id: 'trk-new',
+                        name: '示例新歌',
+                        artists: [{ name: '示例歌手' }],
+                        album: { name: '示例专辑' },
+                        duration: 249429
+                      }
+                    }
+                  }
+                },
+                {
+                  id: 'mr-video',
+                  type: 'video',
+                  entity: {
+                    track_wrapper: {
+                      track: { id: 'vid-1', name: '应被跳过的视频', artists: [{ name: 'X' }] }
+                    }
+                  }
+                }
+              ]
+            })
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            status_info: { log_id: 'fake-log-id-4', now: 1_700_000_000, now_ts_ms: 1_700_000_000_000 },
+            has_more: false,
+            next_cursor: '',
+            playlist: { id: 'pl-liked', title: '我喜欢的音乐', type: 1, count_tracks: 3 },
+            media_resources: [
+              {
+                id: 'mr-2',
+                type: 'track',
+                entity: {
+                  track_wrapper: {
+                    track: {
+                      id: 'trk-anchor',
+                      name: '既有锚点曲目',
+                      artists: [{ name: '旧歌手' }],
+                      duration: 180000
+                    }
+                  }
+                }
+              }
+            ]
+          })
+        );
+      }
+      return Promise.reject(new Error(`Unexpected path: ${url.pathname}`));
+    }) as unknown as typeof fetch;
+
+    const adapter = new QishuiSourceAdapter({ fetchImpl: fetchMock, pageSize: 2 });
+    const delta = await adapter.fetchLikesSince(makeAccount(validCreds, 'trk-anchor'), 'trk-anchor');
+    expect(delta.items).toHaveLength(1);
+    expect(delta.items[0]?.platformTrackId).toBe('trk-new');
+    expect(delta.items[0]?.title).toBe('示例新歌');
+    expect(delta.items[0]?.durationMs).toBe(249429);
+    expect(delta.hasMore).toBe(false);
+    expect(parseBaselineCursor(delta.nextCursor)?.anchorTrackId).toBe('trk-new');
+    // 同一轮翻页只查一次 me/playlist
+    expect(requestedPaths).toEqual([
+      '/luna/pc/user/collection/mixed',
+      '/luna/pc/me/playlist',
+      '/luna/pc/playlist/detail',
+      '/luna/pc/playlist/detail'
+    ]);
+
+    const batch = await adapter.fetchHistoryBatch(makeAccount(validCreds), 1, 2);
+    expect(batch.total).toBe(3);
+    expect(batch.items.map((item) => item.platformTrackId)).toEqual(['trk-new']);
+    expect(batch.hasMore).toBe(true);
+    expect(batch.nextCursor).toBe('p2');
+  });
+
+  it('回归 #15：显式非法 mixed_collections 或回退歌单/详情缺少有效列表时仍抛 UPSTREAM_ERROR', async () => {
+    const adapter1 = new QishuiSourceAdapter({
+      fetchImpl: vi.fn().mockResolvedValueOnce(
+        Response.json({
+          status_info: { log_id: 'fake' },
+          mixed_collections: 'not-an-array'
+        })
+      ) as unknown as typeof fetch
+    });
+    await expect(adapter1.fetchLikesSince(makeAccount(validCreds, null), null)).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: '汽水喜爱列表响应缺少有效条目列表'
+    });
+
+    const adapter2 = new QishuiSourceAdapter({
+      fetchImpl: vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ status_info: { log_id: 'fake' } }))
+        .mockResolvedValueOnce(Response.json({ status_info: { log_id: 'fake' }, playlists: [] })) as unknown as typeof fetch
+    });
+    await expect(adapter2.fetchLikesSince(makeAccount(validCreds, null), null)).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: '汽水喜爱列表响应缺少有效条目列表'
+    });
+
+    const adapter3 = new QishuiSourceAdapter({
+      fetchImpl: vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ status_info: { log_id: 'fake' } }))
+        .mockResolvedValueOnce(
+          Response.json({
+            status_info: { log_id: 'fake' },
+            playlists: [{ id: 'pl-liked', title: '我喜欢的音乐', type: 1 }]
+          })
+        )
+        .mockResolvedValueOnce(Response.json({ status_info: { log_id: 'fake' } })) as unknown as typeof fetch
+    });
+    await expect(adapter3.fetchLikesSince(makeAccount(validCreds, null), null)).rejects.toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      message: '汽水喜爱列表响应缺少有效条目列表'
+    });
+  });
 });
