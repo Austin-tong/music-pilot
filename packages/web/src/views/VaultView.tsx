@@ -71,7 +71,7 @@ export function VaultView({
       <div className="page-head">
         <h1 className="page-title">音乐库</h1>
         <div className="page-subtitle">
-          {total > 0 ? `${total.toLocaleString('zh-CN')} 首红心收藏 · 汽水点赞自动归属正版` : '汽水点赞自动归属 Apple Music 正版'}
+          {total > 0 ? `${total.toLocaleString('zh-CN')} 首红心收藏 · 红心点赞自动归属正版` : '红心点赞自动归属正版曲目'}
         </div>
       </div>
 

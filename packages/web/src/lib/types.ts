@@ -1,4 +1,7 @@
-export type PlatformId = 'qishui' | 'netease' | 'qq' | 'apple_music' | 'spotify';
+export type SourcePlatformId = 'qishui' | 'netease' | 'qq';
+export type TargetPlatformId = 'apple_music' | 'spotify';
+export type TargetPlatformAlias = 'apple-music' | 'spotify';
+export type PlatformId = SourcePlatformId | TargetPlatformId;
 export type VariantKind = 'original' | 'cover' | 'live' | 'instrumental' | 'remix' | 'unofficial_clip';
 export type SyncStatus = 'pending' | 'synced' | 'unavailable' | 'failed' | 'suppressed';
 export type ResolutionStage = 'cache' | 'deterministic' | 'agent';
@@ -111,18 +114,48 @@ export interface UserSettingsView {
   autoSyncEnabled: boolean;
   aiFallbackEnabled: boolean;
   aiConfigured: boolean;
+  spotifyClientId?: string | null;
+  neteaseBridgeUrl?: string | null;
   llmConfig?: LlmConfigView;
   presets?: LlmPresetView[];
 }
 
-export interface AppleMusicWebLoginResponse {
+export interface WebLoginResponse {
   sessionId: string;
   status: 'waiting' | 'confirmed' | 'expired' | 'failed';
   message: string;
-  storefront: string | null;
-  accountLabel: string | null;
+  storefront?: string | null;
+  accountLabel?: string | null;
   expiresAt: number;
   account?: PublicConnectionView | null;
+}
+
+export type AppleMusicWebLoginResponse = WebLoginResponse;
+
+export interface SpotifyOAuthStartResponse {
+  state: string;
+  authUrl: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+export interface SpotifyOAuthCallbackResponse {
+  connection: PublicConnectionView;
+  accountLabel?: string | null;
+}
+
+export interface DisconnectResponse {
+  ok: boolean;
+  disconnected: boolean;
+  platform?: PlatformId;
+}
+
+export interface ConnectionVerifyResponse {
+  valid: boolean;
+  accountLabel: string | null;
+  latencyMs?: number;
+  reason?: string;
+  connection: PublicConnectionView | null;
 }
 
 export interface LlmTestResponse {
@@ -175,6 +208,15 @@ export interface SyncBatchSummary {
   abortedByAuthExpired?: boolean;
 }
 
+export interface ImportHistoryRequest {
+  range: ImportRange;
+  since?: string;
+  page?: number;
+  pageSize?: number;
+  cursor?: string | null;
+  importSessionId?: string | null;
+}
+
 export interface ImportHistoryResponse {
   status?: string;
   aborted?: boolean;
@@ -188,6 +230,7 @@ export interface ImportHistoryResponse {
   hasMore: boolean;
   total: number | null;
   batch?: SyncBatchSummary | null;
+  batches?: SyncBatchSummary[] | null;
 }
 
 export interface AuthStatusResponse {

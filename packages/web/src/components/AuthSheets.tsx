@@ -38,6 +38,65 @@ export function useIsMobileViewport(breakpointPx = 640): boolean {
   return isMobile;
 }
 
+interface DisconnectFooterProps {
+  label: string;
+  confirmText: string;
+  isMobile: boolean;
+  busy: boolean;
+  open: boolean;
+  onOpen: () => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+function DisconnectFooter({
+  label,
+  confirmText,
+  isMobile,
+  busy,
+  open,
+  onOpen,
+  onCancel,
+  onConfirm
+}: DisconnectFooterProps) {
+  return (
+    <div className="disconnect-footer">
+      {open ? (
+        <div className="disconnect-confirm" role="alert">
+          <span>{confirmText}</span>
+          <div className="disconnect-confirm-actions">
+            <button
+              type="button"
+              className="btn-sec btn-sm"
+              disabled={busy}
+              onClick={onCancel}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-danger-soft"
+              disabled={busy}
+              onClick={onConfirm}
+            >
+              {busy ? '断开中...' : '确认断开'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="btn-ghost"
+          style={{ color: '#B91C1C', paddingLeft: 2, minHeight: isMobile ? 44 : undefined }}
+          onClick={onOpen}
+        >
+          {label}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /* =========================================================
    Apple Music 双端登录与续期 Sheet
    ========================================================= */
@@ -47,6 +106,8 @@ interface AppleMusicAuthSheetProps {
   open: boolean;
   api: MusicPilotApi;
   isMobile: boolean;
+  connected?: boolean;
+  hasBinding?: boolean;
   onClose: () => void;
   onConnected: () => Promise<void>;
   onToast: (message: string, tone?: 'info' | 'error') => void;
@@ -56,10 +117,13 @@ export function AppleMusicAuthSheet({
   open,
   api,
   isMobile,
+  connected = false,
+  hasBinding,
   onClose,
   onConnected,
   onToast
 }: AppleMusicAuthSheetProps) {
+  const showDisconnect = hasBinding ?? connected;
   const [step, setStep] = useState<AmFlowStep>('idle');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [storefrontBadge, setStorefrontBadge] = useState<string>('已连接');
@@ -71,6 +135,8 @@ export function AppleMusicAuthSheet({
   const [manualError, setManualError] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
+  const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
 
   const stopPolling = () => {
@@ -85,6 +151,8 @@ export function AppleMusicAuthSheet({
       stopPolling();
       return;
     }
+    setDisconnectConfirmOpen(false);
+    setDisconnectBusy(false);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
@@ -98,6 +166,30 @@ export function AppleMusicAuthSheet({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const handleDisconnect = async () => {
+    if (disconnectBusy) return;
+    stopPolling();
+    setDisconnectBusy(true);
+    try {
+      await api.disconnectAppleMusic();
+      setDisconnectConfirmOpen(false);
+      setStep('idle');
+      setSessionId(null);
+      setManualError('');
+      onToast('已断开 Apple Music 连接');
+      await onConnected();
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
+          : '断开连接失败，请稍后重试',
+        'error'
+      );
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
 
   const pollSession = (activeSessionId: string) => {
     stopPolling();
@@ -464,6 +556,19 @@ export function AppleMusicAuthSheet({
             </div>
           ) : null}
         </div>
+
+        {showDisconnect ? (
+          <DisconnectFooter
+            label="断开当前 Apple Music 账号"
+            confirmText="断开后将停止同步到 Apple Music，已写入的歌曲不会被删除"
+            isMobile={isMobile}
+            busy={disconnectBusy}
+            open={disconnectConfirmOpen}
+            onOpen={() => setDisconnectConfirmOpen(true)}
+            onCancel={() => setDisconnectConfirmOpen(false)}
+            onConfirm={() => void handleDisconnect()}
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -514,6 +619,8 @@ export function QishuiAuthSheet({
   const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
   const attemptIdRef = useRef<number>(0);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -1183,40 +1290,1729 @@ export function QishuiAuthSheet({
         </div>
 
         {showDisconnect ? (
-          <div className="disconnect-footer">
-            {disconnectConfirmOpen ? (
-              <div className="disconnect-confirm" role="alert">
-                <span>断开后将暂停自动同步，已入库歌曲不会删除</span>
-                <div className="disconnect-confirm-actions">
-                  <button
-                    type="button"
-                    className="btn-sec btn-sm"
-                    disabled={disconnectBusy}
-                    onClick={() => setDisconnectConfirmOpen(false)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-danger-soft"
-                    disabled={disconnectBusy}
-                    onClick={() => void handleDisconnect()}
-                  >
-                    {disconnectBusy ? '断开中...' : '确认断开'}
-                  </button>
-                </div>
+          <DisconnectFooter
+            label="断开当前汽水账号"
+            confirmText="断开后将暂停自动同步，已入库歌曲不会删除"
+            isMobile={isMobile}
+            busy={disconnectBusy}
+            open={disconnectConfirmOpen}
+            onOpen={() => setDisconnectConfirmOpen(true)}
+            onCancel={() => setDisconnectConfirmOpen(false)}
+            onConfirm={() => void handleDisconnect()}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* =========================================================
+   Spotify 官方 OAuth2 PKCE 授权 Sheet
+   ========================================================= */
+interface SpotifyAuthSheetProps {
+  open: boolean;
+  api: MusicPilotApi;
+  isMobile: boolean;
+  connected?: boolean;
+  hasBinding?: boolean;
+  clientId?: string | null;
+  callbackError?: string | null;
+  onClearCallbackError?: () => void;
+  onClose: () => void;
+  onConnected: () => Promise<void>;
+  onToast: (message: string, tone?: 'info' | 'error') => void;
+  onRedirect?: (authUrl: string) => void;
+}
+
+function getDefaultSpotifyRedirectUri(): string {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return 'http://localhost:5173/';
+  }
+  return `${window.location.origin}${window.location.pathname}`;
+}
+
+export function SpotifyAuthSheet({
+  open,
+  api,
+  isMobile,
+  connected = false,
+  hasBinding,
+  clientId: savedClientId,
+  callbackError,
+  onClearCallbackError,
+  onClose,
+  onConnected,
+  onToast,
+  onRedirect
+}: SpotifyAuthSheetProps) {
+  const showDisconnect = hasBinding ?? connected;
+  const hasSavedClientId = Boolean(savedClientId && savedClientId.trim().length > 0);
+  const [clientIdInput, setClientIdInput] = useState<string>(savedClientId ?? '');
+  const [configOpen, setConfigOpen] = useState<boolean>(false);
+  const [savingConfig, setSavingConfig] = useState<boolean>(false);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [formError, setFormError] = useState<string>('');
+  const [copiedRedirect, setCopiedRedirect] = useState<boolean>(false);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
+  const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
+  const prevOpenRef = useRef<boolean>(false);
+  const redirectUri = getDefaultSpotifyRedirectUri();
+
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open || wasOpen) return;
+    setClientIdInput(savedClientId ?? '');
+    setConfigOpen(false);
+    setFormError('');
+    setAuthBusy(false);
+    setSavingConfig(false);
+    setCopiedRedirect(false);
+    setDisconnectConfirmOpen(false);
+    setDisconnectBusy(false);
+  }, [open, savedClientId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const handleCopyRedirect = async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(redirectUri);
+      }
+      setCopiedRedirect(true);
+      onToast('已复制回调地址');
+      window.setTimeout(() => setCopiedRedirect(false), 2000);
+    } catch {
+      onToast('请手动复制回调地址', 'error');
+    }
+  };
+
+  const handleSaveClientId = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (savingConfig) return;
+    const trimmed = clientIdInput.trim();
+    if (!trimmed) {
+      setFormError('请填写 Spotify 应用编号（Client ID）。');
+      return;
+    }
+    setSavingConfig(true);
+    setFormError('');
+    try {
+      await api.updateSettings({ spotifyClientId: trimmed });
+      setConfigOpen(false);
+      onToast('Spotify 应用编号已保存');
+      await onConnected();
+    } catch (err) {
+      setFormError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '保存应用编号失败，请重试')
+          : '保存应用编号失败，请重试'
+      );
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleStartOAuth = async () => {
+    if (authBusy) return;
+    const activeClientId = (savedClientId ?? clientIdInput).trim();
+    if (!activeClientId) {
+      setFormError('请先填写并保存 Spotify 应用编号（Client ID）。');
+      return;
+    }
+    setAuthBusy(true);
+    setFormError('');
+    onClearCallbackError?.();
+    try {
+      const res = await api.startSpotifyOAuth({
+        clientId: activeClientId,
+        redirectUri
+      });
+      if (onRedirect) {
+        onRedirect(res.authUrl);
+      } else if (typeof window !== 'undefined') {
+        window.location.assign(res.authUrl);
+      }
+    } catch (err) {
+      setAuthBusy(false);
+      setFormError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '未能发起 Spotify 授权，请检查配置后重试')
+          : '未能发起 Spotify 授权，请检查配置后重试'
+      );
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (disconnectBusy) return;
+    setDisconnectBusy(true);
+    try {
+      await api.disconnectSpotify();
+      setDisconnectConfirmOpen(false);
+      setFormError('');
+      onToast('已断开 Spotify 连接');
+      await onConnected();
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
+          : '断开连接失败，请稍后重试',
+        'error'
+      );
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
+
+  const renderClientIdForm = (submitLabel: string) => (
+    <form
+      style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}
+      onSubmit={(event) => void handleSaveClientId(event)}
+    >
+      <div className="field" style={{ marginTop: 0 }}>
+        <label htmlFor="spotify-client-id">应用编号（Client ID）</label>
+        <input
+          id="spotify-client-id"
+          type="text"
+          autoComplete="off"
+          className="inp mono"
+          placeholder="例如：8a1b2c3d4e5f..."
+          value={clientIdInput}
+          onChange={(event) => {
+            setClientIdInput(event.target.value);
+            setFormError('');
+          }}
+        />
+      </div>
+      <div className="field" style={{ marginTop: 0 }}>
+        <label htmlFor="spotify-redirect-uri">回调地址</label>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            id="spotify-redirect-uri"
+            type="text"
+            readOnly
+            className="inp mono"
+            style={{ flex: 1, minWidth: 160 }}
+            value={redirectUri}
+          />
+          <button
+            type="button"
+            className="btn-sec"
+            onClick={() => void handleCopyRedirect()}
+          >
+            <CopyIcon />
+            <span>{copiedRedirect ? '已复制' : '复制回调地址'}</span>
+          </button>
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button type="submit" className="btn-pri" disabled={savingConfig}>
+          {savingConfig ? '保存中...' : submitLabel}
+        </button>
+      </div>
+    </form>
+  );
+
+  return (
+    <div className="sheet-bg center" onClick={onClose}>
+      <div
+        className="sheet sheet-ext glass"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Spotify 登录与授权"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="sheet-handle" />
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginBottom: 12
+          }}
+        >
+          <strong style={{ fontSize: 16, letterSpacing: '-0.015em' }}>
+            Spotify 登录与授权
+          </strong>
+          <button type="button" className="icon-close" onClick={onClose} aria-label="关闭">
+            <CloseIcon />
+          </button>
+        </div>
+
+        <div className="sub-txt" style={{ marginBottom: 8 }}>
+          通过 Spotify 官方页面完成授权，安全自动续期，无需复制任何凭证。
+        </div>
+
+        {callbackError ? (
+          <div className="notice-box notice-err" style={{ marginBottom: 10 }} role="alert">
+            <WarnIcon />
+            <div>{callbackError}</div>
+          </div>
+        ) : null}
+
+        {hasSavedClientId ? (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn-pri"
+                style={{ width: isMobile ? '100%' : undefined }}
+                disabled={authBusy}
+                onClick={() => void handleStartOAuth()}
+              >
+                {authBusy ? (
+                  <>
+                    <span className="spinning">
+                      <SyncIcon />
+                    </span>
+                    <span>正在前往 Spotify...</span>
+                  </>
+                ) : (
+                  <>
+                    <GlobeIcon />
+                    <span>前往 Spotify 官方授权</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {formError ? (
+              <div className="notice-box notice-err" style={{ marginTop: 10 }} role="alert">
+                <WarnIcon />
+                <div>{formError}</div>
               </div>
-            ) : (
+            ) : null}
+
+            <div style={{ marginTop: 12 }}>
               <button
                 type="button"
                 className="btn-ghost"
-                style={{ color: '#B91C1C', paddingLeft: 2, minHeight: isMobile ? 44 : undefined }}
-                onClick={() => setDisconnectConfirmOpen(true)}
+                style={{ paddingLeft: 2 }}
+                aria-expanded={configOpen}
+                onClick={() => setConfigOpen((prev) => !prev)}
               >
-                断开当前汽水账号
+                高级：修改 Spotify 应用配置 {configOpen ? '▴' : '▾'}
+              </button>
+              {configOpen ? (
+                <div className="inline-panel" style={{ marginTop: 6, paddingTop: 10 }}>
+                  {renderClientIdForm('保存应用配置')}
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <div>
+            <div className="notice-box notice-warm">
+              <WarnIcon />
+              <div>
+                <strong>需要先填写 Spotify 应用编号</strong>
+                <div style={{ marginTop: 3, lineHeight: 1.45 }}>
+                  首次使用需在 Spotify 开发者后台创建一个应用并填入 Client ID，保存一次即可永久一键授权。
+                </div>
+              </div>
+            </div>
+            {renderClientIdForm('保存并继续授权')}
+            {formError ? (
+              <div className="notice-box notice-err" style={{ marginTop: 10 }} role="alert">
+                <WarnIcon />
+                <div>{formError}</div>
+              </div>
+            ) : null}
+          </div>
+        )}
+
+        {showDisconnect ? (
+          <DisconnectFooter
+            label="断开当前 Spotify 账号"
+            confirmText="断开后将停止同步到 Spotify，已写入的歌曲不会被删除"
+            isMobile={isMobile}
+            busy={disconnectBusy}
+            open={disconnectConfirmOpen}
+            onOpen={() => setDisconnectConfirmOpen(true)}
+            onCancel={() => setDisconnectConfirmOpen(false)}
+            onConfirm={() => void handleDisconnect()}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* =========================================================
+   QQ 音乐 桌面双选 + 手机双出路登录 Sheet
+   ========================================================= */
+type QqDesktopMode = 'web' | 'qr';
+type QqWebStep = 'idle' | 'launching' | 'waiting' | 'verifying' | 'done' | 'headless_err';
+
+interface QqAuthSheetProps {
+  open: boolean;
+  api: MusicPilotApi;
+  isMobile: boolean;
+  connected?: boolean;
+  hasBinding?: boolean;
+  onClose: () => void;
+  onConnected: () => Promise<void>;
+  onToast: (message: string, tone?: 'info' | 'error') => void;
+}
+
+export function QqAuthSheet({
+  open,
+  api,
+  isMobile,
+  connected = false,
+  hasBinding,
+  onClose,
+  onConnected,
+  onToast
+}: QqAuthSheetProps) {
+  const showDisconnect = hasBinding ?? connected;
+  const [desktopMode, setDesktopMode] = useState<QqDesktopMode>('web');
+  const [webStep, setWebStep] = useState<QqWebStep>('idle');
+  const [webError, setWebError] = useState<string>('');
+  const [webBusy, setWebBusy] = useState<boolean>(false);
+
+  const [qrSession, setQrSession] = useState<QrStartResponse | null>(null);
+  const [qrState, setQrState] = useState<QrUiState>('waiting');
+  const [qrMessage, setQrMessage] = useState<string>('');
+  const [qrBusy, setQrBusy] = useState<boolean>(false);
+
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+  const [manualOpen, setManualOpen] = useState<boolean>(false);
+  const [manualCookie, setManualCookie] = useState<string>('');
+  const [manualError, setManualError] = useState<string>('');
+  const [manualBusy, setManualBusy] = useState<boolean>(false);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
+  const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
+
+  const webPollRef = useRef<number | null>(null);
+  const qrPollRef = useRef<number | null>(null);
+  const attemptRef = useRef<number>(0);
+  const webSessionIdRef = useRef<string | null>(null);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
+
+  const stopWebPoll = () => {
+    if (webPollRef.current !== null) {
+      window.clearTimeout(webPollRef.current);
+      webPollRef.current = null;
+    }
+  };
+
+  const stopQrPoll = () => {
+    if (qrPollRef.current !== null) {
+      window.clearTimeout(qrPollRef.current);
+      qrPollRef.current = null;
+    }
+  };
+
+  const stopAllPolls = () => {
+    stopWebPoll();
+    stopQrPoll();
+    attemptRef.current += 1;
+    return attemptRef.current;
+  };
+
+  const cancelActiveWebSession = () => {
+    const activeId = webSessionIdRef.current;
+    webSessionIdRef.current = null;
+    if (activeId) {
+      void api.cancelQqWebLogin(activeId).catch(() => {
+        // 会话可能已结束
+      });
+    }
+  };
+
+  const pollQr = (activeSessionId: string, attemptId: number) => {
+    stopQrPoll();
+    qrPollRef.current = window.setTimeout(async () => {
+      if (attemptRef.current !== attemptId) return;
+      try {
+        const res = await api.pollQqQr(activeSessionId);
+        if (attemptRef.current !== attemptId) return;
+        if (res.status === 'confirmed') {
+          stopQrPoll();
+          setQrState('done');
+          setQrMessage('QQ 音乐已连接，自动巡检已就绪');
+          onToast('QQ 音乐已连接');
+          await onConnected();
+          return;
+        }
+        if (res.status === 'scanned') {
+          setQrState('scanned');
+          setQrMessage(res.message || '手机已识别二维码，请在 App 中确认登录');
+          pollQr(activeSessionId, attemptId);
+          return;
+        }
+        if (res.status === 'expired' || res.status === 'cancelled') {
+          stopQrPoll();
+          setQrState('expired');
+          setQrMessage(res.message || '二维码已过期，请刷新后重试');
+          return;
+        }
+        if (res.status === 'failed') {
+          stopQrPoll();
+          setQrState('failed');
+          setQrMessage(sanitizeErrorMessage(res.message, '扫码未能完成，请刷新后重试'));
+          return;
+        }
+        setQrState(res.cooling ? 'cooldown' : 'waiting');
+        setQrMessage('');
+        pollQr(activeSessionId, attemptId);
+      } catch {
+        if (attemptRef.current !== attemptId) return;
+        stopQrPoll();
+        setQrState('expired');
+        setQrMessage('扫码状态暂未确认，请刷新二维码重试');
+      }
+    }, 3000);
+  };
+
+  const startQr = async (showToast = false) => {
+    const attemptId = stopAllPolls();
+    setQrBusy(true);
+    setQrState('waiting');
+    setQrMessage('正在获取 QQ 音乐登录二维码...');
+    try {
+      const session = await api.startQqQr();
+      if (attemptRef.current !== attemptId) return;
+      setQrSession(session);
+      setQrMessage('');
+      if (showToast) {
+        onToast('已生成新二维码');
+      }
+      pollQr(session.sessionId, attemptId);
+    } catch (err) {
+      if (attemptRef.current !== attemptId) return;
+      setQrState('expired');
+      setQrMessage(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '未能获取二维码，请稍后重试')
+          : '未能获取二维码，请稍后重试'
+      );
+    } finally {
+      if (attemptRef.current === attemptId) {
+        setQrBusy(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      stopAllPolls();
+      cancelActiveWebSession();
+      setWebBusy(false);
+      return;
+    }
+    setDesktopMode('web');
+    setWebStep('idle');
+    webSessionIdRef.current = null;
+    setWebError('');
+    setWebBusy(false);
+    setManualOpen(false);
+    setManualCookie('');
+    setManualError('');
+    setManualBusy(false);
+    setDisconnectConfirmOpen(false);
+    setDisconnectBusy(false);
+    if (isMobile) {
+      void startQr(false);
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      stopAllPolls();
+      cancelActiveWebSession();
+      setWebBusy(false);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, isMobile]);
+
+  if (!open) return null;
+
+  const pollWebLogin = (activeSessionId: string, attemptId: number) => {
+    stopWebPoll();
+    webPollRef.current = window.setTimeout(async () => {
+      if (attemptRef.current !== attemptId) return;
+      try {
+        const res = await api.pollQqWebLogin(activeSessionId);
+        if (attemptRef.current !== attemptId) return;
+        if (res.status === 'confirmed') {
+          stopWebPoll();
+          setWebStep('done');
+          webSessionIdRef.current = null;
+          onToast('QQ 音乐已连接');
+          await onConnected();
+          return;
+        }
+        if (res.status === 'expired' || res.status === 'failed') {
+          stopWebPoll();
+          webSessionIdRef.current = null;
+          setWebStep('idle');
+          setWebError(sanitizeErrorMessage(res.message, '登录窗口已关闭，请重新尝试'));
+          return;
+        }
+        setWebStep(res.message.includes('验证') ? 'verifying' : 'waiting');
+        pollWebLogin(activeSessionId, attemptId);
+      } catch {
+        if (attemptRef.current !== attemptId) return;
+        stopWebPoll();
+        webSessionIdRef.current = null;
+        setWebStep('idle');
+        setWebError('网页登录状态查询中断，请稍后重试');
+      }
+    }, 2000);
+  };
+
+  const handleStartWebLogin = async () => {
+    if (webBusy) return;
+    const attemptId = stopAllPolls();
+    cancelActiveWebSession();
+    setWebBusy(true);
+    setWebError('');
+    setWebStep('launching');
+    try {
+      const res = await api.startQqWebLogin();
+      if (attemptRef.current !== attemptId || !isOpenRef.current) {
+        if (res.sessionId) {
+          void api.cancelQqWebLogin(res.sessionId).catch(() => {
+            // 会话可能已结束
+          });
+        }
+        return;
+      }
+      webSessionIdRef.current = res.sessionId;
+      setWebStep('waiting');
+      pollWebLogin(res.sessionId, attemptId);
+    } catch (err) {
+      if (attemptRef.current !== attemptId || !isOpenRef.current) return;
+      webSessionIdRef.current = null;
+      if (
+        err instanceof ApiError &&
+        (err.code === 'BROWSER_UNAVAILABLE' || err.message.includes('无法弹出'))
+      ) {
+        setWebStep('headless_err');
+        setManualOpen(true);
+      } else {
+        setWebStep('idle');
+        setWebError(
+          err instanceof ApiError
+            ? sanitizeErrorMessage(err.message, '未能打开 QQ 音乐登录窗口，请切换扫码登录或展开手动凭证')
+            : '未能打开 QQ 音乐登录窗口，请切换扫码登录或展开手动凭证'
+        );
+      }
+    } finally {
+      if (attemptRef.current === attemptId) {
+        setWebBusy(false);
+      }
+    }
+  };
+
+  const handleCancelWebLogin = () => {
+    stopAllPolls();
+    cancelActiveWebSession();
+    setWebBusy(false);
+    setWebStep('idle');
+    onToast('已取消本次网页登录');
+  };
+
+  const handleSwitchDesktopMode = (next: QqDesktopMode) => {
+    if (next === desktopMode) return;
+    stopAllPolls();
+    cancelActiveWebSession();
+    setWebBusy(false);
+    setDesktopMode(next);
+    if (next === 'qr') {
+      void startQr(false);
+    } else {
+      setWebStep('idle');
+      setWebError('');
+    }
+  };
+
+  const handleSaveQrImage = () => {
+    if (!qrSession?.qrImageDataUrl) {
+      onToast('二维码加载中，请稍候再保存', 'error');
+      return;
+    }
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = qrSession.qrImageDataUrl;
+      anchor.download = 'qq-music-login-qr.png';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      onToast('二维码图片已保存到手机相册');
+    } catch {
+      onToast('请长按二维码图片手动保存到相册', 'error');
+    }
+  };
+
+  const handleCopyUrl = async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(window.location.href);
+      }
+      setCopiedUrl(true);
+      onToast('已复制本页链接，可在电脑浏览器打开');
+      window.setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      onToast('请长按地址栏复制本页链接到电脑打开', 'error');
+    }
+  };
+
+  const handleSaveManualCookie = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (manualBusy) return;
+    if (!manualCookie.trim()) {
+      setManualError('请粘贴 QQ 音乐 Cookie 登录凭证。');
+      return;
+    }
+    setManualBusy(true);
+    setManualError('');
+    try {
+      await api.connectQq({ cookie: manualCookie.trim() });
+      setManualCookie('');
+      setManualOpen(false);
+      onToast('QQ 音乐凭证已验证并保存');
+      await onConnected();
+      onClose();
+    } catch (err) {
+      setManualError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, 'QQ 音乐凭证无效或已过期，请检查后重试')
+          : 'QQ 音乐凭证无效或已过期，请检查后重试'
+      );
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (disconnectBusy) return;
+    stopAllPolls();
+    setDisconnectBusy(true);
+    try {
+      await api.disconnectQq();
+      setDisconnectConfirmOpen(false);
+      setWebStep('idle');
+      setWebError('');
+      setManualCookie('');
+      setManualError('');
+      onToast('已断开 QQ 音乐连接');
+      await onConnected();
+      if (isMobile || desktopMode === 'qr') {
+        void startQr(false);
+      }
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
+          : '断开连接失败，请稍后重试',
+        'error'
+      );
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
+
+  const webStepMap: Record<Exclude<QqWebStep, 'idle' | 'headless_err'>, { idx: number; title: string; desc: string }> = {
+    launching: {
+      idx: 1,
+      title: '正在打开 QQ 音乐网页...',
+      desc: '请稍等 2 秒，系统正在本机启动 QQ 音乐网页'
+    },
+    waiting: {
+      idx: 2,
+      title: '请在弹出的 QQ 音乐窗口完成登录',
+      desc: '登录完成后窗口会自动关闭，无需手动复制任何凭证'
+    },
+    verifying: {
+      idx: 3,
+      title: '正在验证登录态...',
+      desc: '即将完成连接并恢复同步'
+    },
+    done: {
+      idx: 4,
+      title: '已连接 QQ 音乐',
+      desc: '登录态已安全加密保存'
+    }
+  };
+
+  const qrStateMeta: Record<QrUiState, { pill: string; bg: string; fg: string; desc: string }> = {
+    waiting: {
+      pill: '等待扫码',
+      bg: 'rgba(232,74,39,0.11)',
+      fg: '#B83214',
+      desc: isMobile
+        ? '保存二维码到相册后，用 QQ 或微信扫一扫选图即可'
+        : '打开 QQ 或微信扫一扫，每 3 秒自动检测'
+    },
+    scanned: {
+      pill: '已扫码 · 请确认',
+      bg: 'rgba(245,158,11,0.15)',
+      fg: '#92400E',
+      desc: '手机已识别二维码，请在手机上点击「确认登录」'
+    },
+    pending_recovery: {
+      pill: '待确认账号',
+      bg: 'rgba(245,158,11,0.15)',
+      fg: '#92400E',
+      desc: '请确认当前账号'
+    },
+    expired: {
+      pill: '二维码已过期',
+      bg: 'rgba(28,25,23,0.08)',
+      fg: '#44403C',
+      desc: '二维码已失效，请刷新后重试'
+    },
+    failed: {
+      pill: '扫码未完成',
+      bg: 'rgba(239,68,68,0.12)',
+      fg: '#B91C1C',
+      desc: '扫码未能完成，请重新生成二维码再试'
+    },
+    cooldown: {
+      pill: '操作稍快 · 请稍等',
+      bg: 'rgba(239,68,68,0.12)',
+      fg: '#B91C1C',
+      desc: '刷新过于频繁，请稍后再试'
+    },
+    done: {
+      pill: '已连接',
+      bg: 'rgba(16,185,129,0.13)',
+      fg: '#047857',
+      desc: 'QQ 音乐连接成功'
+    }
+  };
+  const qMeta = qrStateMeta[qrState];
+
+  const renderQrSection = () => (
+    <div className="qr-wrap" style={{ marginTop: 8 }}>
+      <div className="qr-frame">
+        {qrSession?.qrImageDataUrl ? (
+          <img src={qrSession.qrImageDataUrl} alt="QQ 音乐登录二维码" />
+        ) : (
+          <div className="sub-txt" style={{ textAlign: 'center', fontSize: 11.5 }}>
+            {qrBusy ? '生成中...' : '暂无二维码'}
+          </div>
+        )}
+
+        {qrState === 'expired' || qrState === 'failed' ? (
+          <div className="qr-mask">
+            <span>{qrState === 'failed' ? '扫码未完成' : '二维码已过期'}</span>
+            <button
+              type="button"
+              className="btn-pri btn-sm"
+              disabled={qrBusy}
+              onClick={() => void startQr(true)}
+            >
+              点击刷新
+            </button>
+          </div>
+        ) : null}
+
+        {qrState === 'scanned' ? (
+          <div className="qr-mask">
+            <span style={{ color: '#047857' }}>
+              <CheckIcon />
+            </span>
+            <span>请在手机确认</span>
+          </div>
+        ) : null}
+
+        {qrState === 'done' ? (
+          <div className="qr-mask">
+            <span style={{ color: '#047857' }}>
+              <CheckIcon />
+            </span>
+            <span>已连接</span>
+          </div>
+        ) : null}
+      </div>
+
+      <div style={{ flex: 1, minWidth: 190 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 7,
+            justifyContent: isMobile ? 'center' : 'flex-start',
+            marginBottom: 5
+          }}
+        >
+          <span className="q-pill" style={{ background: qMeta.bg, color: qMeta.fg }}>
+            <span
+              className={`dot ${qrState === 'waiting' || qrState === 'scanned' ? 'pulsing' : ''}`}
+              style={{ background: qMeta.fg }}
+            />
+            {qMeta.pill}
+          </span>
+        </div>
+        <div className="sub-txt">{qrMessage || qMeta.desc}</div>
+
+        {isMobile ? (
+          <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {qrState === 'expired' || qrState === 'failed' ? (
+              <button
+                type="button"
+                className="btn-pri"
+                style={{ width: '100%' }}
+                disabled={qrBusy}
+                onClick={() => void startQr(true)}
+              >
+                刷新二维码
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-pri"
+                style={{ width: '100%' }}
+                disabled={qrState === 'cooldown' || qrState === 'done' || qrBusy}
+                onClick={handleSaveQrImage}
+              >
+                <DownloadIcon />
+                <span>保存二维码到相册</span>
               </button>
             )}
+            <div className="mob-steps">
+              <div className="mob-step">
+                <span className="mob-step-num">1</span>
+                <span>点上方按钮把二维码存进相册</span>
+              </div>
+              <div className="mob-step">
+                <span className="mob-step-num">2</span>
+                <span>打开 QQ 或微信扫一扫</span>
+              </div>
+              <div className="mob-step">
+                <span className="mob-step-num">3</span>
+                <span>点右下角「相册」选刚存的图完成确认</span>
+              </div>
+            </div>
           </div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn-sec btn-sm"
+              disabled={qrState === 'cooldown' || qrBusy}
+              onClick={() => void startQr(true)}
+            >
+              刷新二维码
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="sheet-bg center" onClick={onClose}>
+      <div
+        className="sheet sheet-ext glass"
+        role="dialog"
+        aria-modal="true"
+        aria-label="QQ 音乐登录与续期"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="sheet-handle" />
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginBottom: 12
+          }}
+        >
+          <strong style={{ fontSize: 16, letterSpacing: '-0.015em' }}>
+            QQ 音乐登录与续期
+          </strong>
+          <button type="button" className="icon-close" onClick={onClose} aria-label="关闭">
+            <CloseIcon />
+          </button>
+        </div>
+
+        {isMobile ? (
+          <>
+            {renderQrSection()}
+            <div className="notice-box notice-info" style={{ marginTop: 10 }}>
+              <div style={{ flex: 1 }}>
+                <strong>也可以在电脑端一键网页登录</strong>
+                <div style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-sec"
+                    onClick={() => void handleCopyUrl()}
+                  >
+                    <CopyIcon />
+                    <span>{copiedUrl ? '已复制本页链接' : '复制本页链接到电脑'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="seg-row" role="radiogroup" aria-label="QQ 音乐登录方式" style={{ marginBottom: 10 }}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={desktopMode === 'web'}
+                className={`seg-opt ${desktopMode === 'web' ? 'active' : ''}`}
+                onClick={() => handleSwitchDesktopMode('web')}
+              >
+                一键网页登录（推荐）
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={desktopMode === 'qr'}
+                className={`seg-opt ${desktopMode === 'qr' ? 'active' : ''}`}
+                onClick={() => handleSwitchDesktopMode('qr')}
+              >
+                扫码登录
+              </button>
+            </div>
+
+            {desktopMode === 'qr' ? (
+              renderQrSection()
+            ) : webStep === 'headless_err' ? (
+              <div className="notice-box notice-warm" role="alert">
+                <WarnIcon />
+                <div>
+                  <strong>当前服务器无法弹出浏览器</strong>
+                  <div style={{ marginTop: 3 }}>
+                    检测到无界面环境，可切换上方「扫码登录」或展开下方手动填入凭证。
+                  </div>
+                </div>
+              </div>
+            ) : webStep !== 'idle' ? (
+              <div className="auth-progress" role="status">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 12.5 }}>
+                    {webStep === 'done' ? (
+                      <span style={{ color: '#047857' }}>
+                        <CheckIcon />
+                      </span>
+                    ) : (
+                      <span
+                        className="dot pulsing"
+                        style={{ background: 'var(--mp-accent)', width: 8, height: 8 }}
+                      />
+                    )}
+                    <span>{webStepMap[webStep].title}</span>
+                  </div>
+                  {webStep !== 'done' ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ color: '#B91C1C' }}
+                      onClick={() => void handleCancelWebLogin()}
+                    >
+                      取消
+                    </button>
+                  ) : null}
+                </div>
+                <div className="sub-txt" style={{ marginTop: 4 }}>
+                  {webStepMap[webStep].desc}
+                </div>
+                <div className="step-dots" aria-hidden="true">
+                  <div className={`step-pill ${webStepMap[webStep].idx > 1 ? 'done' : webStepMap[webStep].idx === 1 ? 'now' : ''}`} />
+                  <div className={`step-pill ${webStepMap[webStep].idx > 2 ? 'done' : webStepMap[webStep].idx === 2 ? 'now' : ''}`} />
+                  <div className={`step-pill ${webStepMap[webStep].idx > 3 ? 'done' : webStepMap[webStep].idx === 3 ? 'now' : ''}`} />
+                  <div className={`step-pill ${webStepMap[webStep].idx >= 4 ? 'done' : ''}`} />
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="sub-txt" style={{ marginBottom: 10 }}>
+                  自动弹出 QQ 音乐网页完成登录，无需手动复制凭证。
+                </div>
+                <button
+                  type="button"
+                  className="btn-pri"
+                  disabled={webBusy}
+                  onClick={() => void handleStartWebLogin()}
+                >
+                  <GlobeIcon />
+                  <span>一键打开网页登录</span>
+                </button>
+                {webError ? (
+                  <div className="notice-box notice-err" style={{ marginTop: 8 }} role="alert">
+                    <WarnIcon />
+                    <div>{webError}</div>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </>
+        )}
+
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ paddingLeft: 2 }}
+            aria-expanded={manualOpen}
+            onClick={() => setManualOpen((prev) => !prev)}
+          >
+            高级：手动填入凭证 {manualOpen ? '▴' : '▾'}
+          </button>
+
+          {manualOpen ? (
+            <form
+              className="inline-panel"
+              style={{ marginTop: 6, paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}
+              onSubmit={(event) => void handleSaveManualCookie(event)}
+            >
+              <label htmlFor="qq-manual-cookie" style={{ fontSize: 13, fontWeight: 600 }}>
+                手动粘贴 QQ 音乐登录凭证
+              </label>
+              <input
+                id="qq-manual-cookie"
+                type="password"
+                autoComplete="off"
+                className="inp mono"
+                style={{ fontSize: 12 }}
+                placeholder="粘贴 QQ 音乐 Cookie..."
+                value={manualCookie}
+                onChange={(event) => {
+                  setManualCookie(event.target.value);
+                  setManualError('');
+                }}
+              />
+              <div>
+                <button type="submit" className="btn-pri" disabled={manualBusy}>
+                  {manualBusy ? '正在验证...' : '验证并保存'}
+                </button>
+              </div>
+              {manualError ? (
+                <div className="notice-box notice-err" role="alert">
+                  <WarnIcon />
+                  <div>{manualError}</div>
+                </div>
+              ) : null}
+            </form>
+          ) : null}
+        </div>
+
+        {showDisconnect ? (
+          <DisconnectFooter
+            label="断开当前 QQ 音乐账号"
+            confirmText="断开后将暂停从 QQ 音乐收录新红心，已入库歌曲不会删除"
+            isMobile={isMobile}
+            busy={disconnectBusy}
+            open={disconnectConfirmOpen}
+            onOpen={() => setDisconnectConfirmOpen(true)}
+            onCancel={() => setDisconnectConfirmOpen(false)}
+            onConfirm={() => void handleDisconnect()}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* =========================================================
+   网易云音乐 扫码认证 Sheet（含连接服务地址引导）
+   ========================================================= */
+interface NeteaseAuthSheetProps {
+  open: boolean;
+  api: MusicPilotApi;
+  isMobile: boolean;
+  connected?: boolean;
+  hasBinding?: boolean;
+  bridgeUrl?: string | null;
+  onClose: () => void;
+  onConnected: () => Promise<void>;
+  onToast: (message: string, tone?: 'info' | 'error') => void;
+}
+
+export function NeteaseAuthSheet({
+  open,
+  api,
+  isMobile,
+  connected = false,
+  hasBinding,
+  bridgeUrl: savedBridgeUrl,
+  onClose,
+  onConnected,
+  onToast
+}: NeteaseAuthSheetProps) {
+  const showDisconnect = hasBinding ?? connected;
+  const [qrSession, setQrSession] = useState<QrStartResponse | null>(null);
+  const [qrState, setQrState] = useState<QrUiState>('waiting');
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [busy, setBusy] = useState<boolean>(false);
+  const [bridgeUnavailable, setBridgeUnavailable] = useState<boolean>(false);
+  const [advOpen, setAdvOpen] = useState<boolean>(false);
+  const [bridgeUrlInput, setBridgeUrlInput] = useState<string>(savedBridgeUrl ?? '');
+  const [bridgeSaving, setBridgeSaving] = useState<boolean>(false);
+  const [manualCookie, setManualCookie] = useState<string>('');
+  const [manualError, setManualError] = useState<string>('');
+  const [manualBusy, setManualBusy] = useState<boolean>(false);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
+  const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
+
+  const pollTimerRef = useRef<number | null>(null);
+  const attemptIdRef = useRef<number>(0);
+  // 保存服务地址使用独立序号：扫码 attemptId 会被 startQr 递增，不能用来判断保存是否仍然有效
+  const bridgeSaveSeqRef = useRef<number>(0);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
+
+  const resetBridgeSaving = () => {
+    bridgeSaveSeqRef.current += 1;
+    setBridgeSaving(false);
+  };
+
+  const stopPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  const nextAttempt = () => {
+    stopPolling();
+    attemptIdRef.current += 1;
+    return attemptIdRef.current;
+  };
+
+  const pollQr = (activeSessionId: string, attemptId: number) => {
+    stopPolling();
+    pollTimerRef.current = window.setTimeout(async () => {
+      if (attemptIdRef.current !== attemptId) return;
+      try {
+        const res = await api.pollNeteaseQr(activeSessionId);
+        if (attemptIdRef.current !== attemptId) return;
+        if (res.status === 'confirmed') {
+          stopPolling();
+          setQrState('done');
+          setStatusMessage('网易云音乐已连接');
+          onToast('网易云音乐已连接');
+          await onConnected();
+          return;
+        }
+        if (res.status === 'scanned') {
+          setQrState('scanned');
+          setStatusMessage(res.message || '手机已识别二维码，请在网易云音乐 App 中确认登录');
+          pollQr(activeSessionId, attemptId);
+          return;
+        }
+        if (res.status === 'expired' || res.status === 'cancelled') {
+          stopPolling();
+          setQrState('expired');
+          setStatusMessage(res.message || '二维码已过期，请刷新后重试');
+          return;
+        }
+        if (res.status === 'failed') {
+          stopPolling();
+          setQrState('failed');
+          setStatusMessage(sanitizeErrorMessage(res.message, '扫码未能完成，请重新生成二维码再试'));
+          return;
+        }
+        setQrState(res.cooling ? 'cooldown' : 'waiting');
+        setStatusMessage('');
+        pollQr(activeSessionId, attemptId);
+      } catch {
+        if (attemptIdRef.current !== attemptId) return;
+        stopPolling();
+        setQrState('expired');
+        setStatusMessage('扫码状态暂未确认，请刷新二维码重试');
+      }
+    }, 3000);
+  };
+
+  const startQr = async (showToast = false, overrideBridgeUrl?: string) => {
+    const attemptId = nextAttempt();
+    setBusy(true);
+    setBridgeUnavailable(false);
+    setQrState('waiting');
+    setStatusMessage('正在获取网易云音乐登录二维码...');
+    const targetBridge = (overrideBridgeUrl ?? bridgeUrlInput).trim();
+    try {
+      const session = await api.startNeteaseQr(
+        targetBridge ? { bridgeBaseUrl: targetBridge } : {}
+      );
+      if (attemptIdRef.current !== attemptId) return;
+      setQrSession(session);
+      setStatusMessage('');
+      if (showToast) {
+        onToast('已生成新二维码');
+      }
+      pollQr(session.sessionId, attemptId);
+    } catch (err) {
+      if (attemptIdRef.current !== attemptId) return;
+      if (
+        err instanceof ApiError &&
+        (err.code === 'BRIDGE_UNAVAILABLE' || err.status === 502)
+      ) {
+        setBridgeUnavailable(true);
+        setAdvOpen(true);
+        setQrState('expired');
+        setStatusMessage('');
+      } else {
+        setQrState('expired');
+        setStatusMessage(
+          err instanceof ApiError
+            ? sanitizeErrorMessage(err.message, '未能获取二维码，请稍后重试')
+            : '未能获取二维码，请稍后重试'
+        );
+      }
+    } finally {
+      if (attemptIdRef.current === attemptId) {
+        setBusy(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      nextAttempt();
+      resetBridgeSaving();
+      return;
+    }
+    resetBridgeSaving();
+    setBridgeUrlInput(savedBridgeUrl ?? '');
+    setBridgeUnavailable(false);
+    setAdvOpen(false);
+    setManualCookie('');
+    setManualError('');
+    setManualBusy(false);
+    setDisconnectConfirmOpen(false);
+    setDisconnectBusy(false);
+    void startQr(false, savedBridgeUrl ?? '');
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      nextAttempt();
+      resetBridgeSaving();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSaveQrImage = () => {
+    if (!qrSession?.qrImageDataUrl) {
+      onToast('二维码加载中，请稍候再保存', 'error');
+      return;
+    }
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = qrSession.qrImageDataUrl;
+      anchor.download = 'netease-login-qr.png';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      onToast('二维码图片已保存到手机相册');
+    } catch {
+      onToast('请长按二维码图片手动保存到相册', 'error');
+    }
+  };
+
+  const handleSaveBridgeAndReconnect = async () => {
+    if (bridgeSaving) return;
+    bridgeSaveSeqRef.current += 1;
+    const saveSeq = bridgeSaveSeqRef.current;
+    setBridgeSaving(true);
+    setManualError('');
+    const trimmed = bridgeUrlInput.trim();
+    try {
+      await api.updateSettings({ neteaseBridgeUrl: trimmed || null });
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
+      onToast('已保存连接服务地址');
+      await onConnected();
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
+      await startQr(false, trimmed);
+    } catch (err) {
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
+      setManualError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '保存服务地址失败，请重试')
+          : '保存服务地址失败，请重试'
+      );
+    } finally {
+      if (bridgeSaveSeqRef.current === saveSeq) {
+        setBridgeSaving(false);
+      }
+    }
+  };
+
+  const handleSaveManualCookie = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (manualBusy) return;
+    if (!manualCookie.trim()) {
+      setManualError('请粘贴网易云音乐登录凭证。');
+      return;
+    }
+    setManualBusy(true);
+    setManualError('');
+    const trimmedBridge = bridgeUrlInput.trim();
+    try {
+      await api.connectNetease({
+        cookie: manualCookie.trim(),
+        bridgeBaseUrl: trimmedBridge || undefined
+      });
+      setManualCookie('');
+      onToast('网易云音乐凭证已验证并保存');
+      await onConnected();
+      onClose();
+    } catch (err) {
+      setManualError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '网易云音乐凭证无效或已过期，请检查后重试')
+          : '网易云音乐凭证无效或已过期，请检查后重试'
+      );
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (disconnectBusy) return;
+    nextAttempt();
+    setDisconnectBusy(true);
+    try {
+      await api.disconnectNetease();
+      setDisconnectConfirmOpen(false);
+      setManualCookie('');
+      setManualError('');
+      onToast('已断开网易云音乐连接');
+      await onConnected();
+      void startQr(false);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, '断开连接失败，请稍后重试')
+          : '断开连接失败，请稍后重试',
+        'error'
+      );
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
+
+  const stateMeta: Record<QrUiState, { pill: string; bg: string; fg: string; desc: string }> = {
+    waiting: {
+      pill: '等待扫码',
+      bg: 'rgba(232,74,39,0.11)',
+      fg: '#B83214',
+      desc: isMobile
+        ? '保存二维码到相册后，在网易云音乐 App 扫一扫选图即可'
+        : '打开手机「网易云音乐」App 扫一扫'
+    },
+    scanned: {
+      pill: '已扫码 · 请确认',
+      bg: 'rgba(245,158,11,0.15)',
+      fg: '#92400E',
+      desc: '手机已识别二维码，请在网易云音乐 App 中点击确认'
+    },
+    pending_recovery: {
+      pill: '待确认账号',
+      bg: 'rgba(245,158,11,0.15)',
+      fg: '#92400E',
+      desc: '请确认当前账号'
+    },
+    expired: {
+      pill: '二维码已过期',
+      bg: 'rgba(28,25,23,0.08)',
+      fg: '#44403C',
+      desc: '二维码已失效，请刷新后重试'
+    },
+    failed: {
+      pill: '扫码未完成',
+      bg: 'rgba(239,68,68,0.12)',
+      fg: '#B91C1C',
+      desc: '扫码未能完成，请重新生成二维码再试'
+    },
+    cooldown: {
+      pill: '操作稍快 · 请稍等',
+      bg: 'rgba(239,68,68,0.12)',
+      fg: '#B91C1C',
+      desc: '刷新过于频繁，请稍后再试'
+    },
+    done: {
+      pill: '已连接',
+      bg: 'rgba(16,185,129,0.13)',
+      fg: '#047857',
+      desc: '网易云音乐连接成功'
+    }
+  };
+  const meta = stateMeta[qrState];
+
+  return (
+    <div className="sheet-bg center" onClick={onClose}>
+      <div
+        className="sheet sheet-ext glass"
+        role="dialog"
+        aria-modal="true"
+        aria-label="网易云音乐登录与续期"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="sheet-handle" />
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginBottom: 12
+          }}
+        >
+          <strong style={{ fontSize: 16, letterSpacing: '-0.015em' }}>
+            网易云音乐登录与续期
+          </strong>
+          <button type="button" className="icon-close" onClick={onClose} aria-label="关闭">
+            <CloseIcon />
+          </button>
+        </div>
+
+        {bridgeUnavailable ? (
+          <div className="notice-box notice-warm" style={{ marginBottom: 10 }} role="alert">
+            <WarnIcon />
+            <div>
+              <strong>尚未连上网易云连接服务</strong>
+              <div style={{ marginTop: 3, lineHeight: 1.45 }}>
+                扫码登录依赖本地或自托管的网易云接口服务，请确认服务已启动，或在下方填写服务地址后重试。
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="qr-wrap">
+            <div className="qr-frame">
+              {qrSession?.qrImageDataUrl ? (
+                <img src={qrSession.qrImageDataUrl} alt="网易云音乐登录二维码" />
+              ) : (
+                <div className="sub-txt" style={{ textAlign: 'center', fontSize: 11.5 }}>
+                  {busy ? '生成中...' : '暂无二维码'}
+                </div>
+              )}
+
+              {qrState === 'expired' || qrState === 'failed' ? (
+                <div className="qr-mask">
+                  <span>{qrState === 'failed' ? '扫码未完成' : '二维码已过期'}</span>
+                  <button
+                    type="button"
+                    className="btn-pri btn-sm"
+                    disabled={busy}
+                    onClick={() => void startQr(true)}
+                  >
+                    点击刷新
+                  </button>
+                </div>
+              ) : null}
+
+              {qrState === 'scanned' ? (
+                <div className="qr-mask">
+                  <span style={{ color: '#047857' }}>
+                    <CheckIcon />
+                  </span>
+                  <span>请在手机确认</span>
+                </div>
+              ) : null}
+
+              {qrState === 'done' ? (
+                <div className="qr-mask">
+                  <span style={{ color: '#047857' }}>
+                    <CheckIcon />
+                  </span>
+                  <span>已连接</span>
+                </div>
+              ) : null}
+            </div>
+
+            <div style={{ flex: 1, minWidth: 190 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  justifyContent: isMobile ? 'center' : 'flex-start',
+                  marginBottom: 5
+                }}
+              >
+                <span className="q-pill" style={{ background: meta.bg, color: meta.fg }}>
+                  <span
+                    className={`dot ${qrState === 'waiting' || qrState === 'scanned' ? 'pulsing' : ''}`}
+                    style={{ background: meta.fg }}
+                  />
+                  {meta.pill}
+                </span>
+              </div>
+              <div className="sub-txt">{statusMessage || meta.desc}</div>
+
+              {isMobile ? (
+                <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {qrState === 'expired' || qrState === 'failed' ? (
+                    <button
+                      type="button"
+                      className="btn-pri"
+                      style={{ width: '100%' }}
+                      disabled={busy}
+                      onClick={() => void startQr(true)}
+                    >
+                      刷新二维码
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-pri"
+                      style={{ width: '100%' }}
+                      disabled={qrState === 'cooldown' || qrState === 'done' || busy}
+                      onClick={handleSaveQrImage}
+                    >
+                      <DownloadIcon />
+                      <span>保存二维码到相册</span>
+                    </button>
+                  )}
+                  <div className="mob-steps">
+                    <div className="mob-step">
+                      <span className="mob-step-num">1</span>
+                      <span>存码到相册</span>
+                    </div>
+                    <div className="mob-step">
+                      <span className="mob-step-num">2</span>
+                      <span>打开网易云音乐 App → 扫一扫</span>
+                    </div>
+                    <div className="mob-step">
+                      <span className="mob-step-num">3</span>
+                      <span>点相册选图完成确认</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn-sec btn-sm"
+                    disabled={qrState === 'cooldown' || busy}
+                    onClick={() => void startQr(true)}
+                  >
+                    刷新二维码
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ paddingLeft: 2 }}
+            aria-expanded={advOpen}
+            onClick={() => setAdvOpen((prev) => !prev)}
+          >
+            高级：服务地址与手动凭证 {advOpen ? '▴' : '▾'}
+          </button>
+
+          {advOpen ? (
+            <div
+              className="inline-panel"
+              style={{ marginTop: 6, paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label htmlFor="netease-bridge-url" style={{ fontSize: 13, fontWeight: 600 }}>
+                  连接服务地址
+                </label>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    id="netease-bridge-url"
+                    type="text"
+                    className="inp mono"
+                    style={{ flex: 1, minWidth: 160, fontSize: 12 }}
+                    placeholder="例如：http://127.0.0.1:3000"
+                    value={bridgeUrlInput}
+                    onChange={(event) => setBridgeUrlInput(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-sec"
+                    disabled={bridgeSaving}
+                    onClick={() => void handleSaveBridgeAndReconnect()}
+                  >
+                    {bridgeSaving ? '保存中...' : '保存并重连'}
+                  </button>
+                </div>
+              </div>
+
+              <form
+                style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                onSubmit={(event) => void handleSaveManualCookie(event)}
+              >
+                <label htmlFor="netease-manual-cookie" style={{ fontSize: 13, fontWeight: 600 }}>
+                  手动填入网易云登录凭证
+                </label>
+                <input
+                  id="netease-manual-cookie"
+                  type="password"
+                  autoComplete="off"
+                  className="inp mono"
+                  style={{ fontSize: 12 }}
+                  placeholder="粘贴网易云 Cookie 或 MUSIC_U..."
+                  value={manualCookie}
+                  onChange={(event) => {
+                    setManualCookie(event.target.value);
+                    setManualError('');
+                  }}
+                />
+                <div>
+                  <button type="submit" className="btn-pri" disabled={manualBusy}>
+                    {manualBusy ? '正在验证...' : '验证并保存'}
+                  </button>
+                </div>
+                {manualError ? (
+                  <div className="notice-box notice-err" role="alert">
+                    <WarnIcon />
+                    <div>{manualError}</div>
+                  </div>
+                ) : null}
+              </form>
+            </div>
+          ) : null}
+        </div>
+
+        {showDisconnect ? (
+          <DisconnectFooter
+            label="断开当前网易云音乐账号"
+            confirmText="断开后将暂停从网易云音乐收录新红心，已入库歌曲不会删除"
+            isMobile={isMobile}
+            busy={disconnectBusy}
+            open={disconnectConfirmOpen}
+            onOpen={() => setDisconnectConfirmOpen(true)}
+            onCancel={() => setDisconnectConfirmOpen(false)}
+            onConfirm={() => void handleDisconnect()}
+          />
         ) : null}
       </div>
     </div>

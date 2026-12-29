@@ -6,14 +6,14 @@ import {
   sanitizeErrorMessage
 } from '../lib/copy';
 import { formatEventMeta } from '../lib/format';
-import type { SyncEvent } from '../lib/types';
+import type { SyncEvent, TargetPlatformId } from '../lib/types';
 
 interface ActivityViewProps {
   events: SyncEvent[];
   loading: boolean;
   trackTitles: Record<string, string>;
-  onRetryTrack: (trackId: string) => void;
-  onOpenRebind: (trackId: string) => void;
+  onRetryTrack: (trackId: string, targetPlatform?: TargetPlatformId) => void;
+  onOpenRebind: (trackId: string, targetPlatform?: TargetPlatformId) => void;
 }
 
 export function ActivityView({
@@ -38,7 +38,7 @@ export function ActivityView({
         <div className="stack">
           {events.map((ev) => {
             const stageLabel = formatStageLabel(ev.resolutionStage, ev.reason);
-            const targetName = ev.targetPlatform ? formatPlatformName(ev.targetPlatform) : 'Apple Music';
+            const targetName = ev.targetPlatform ? formatPlatformName(ev.targetPlatform) : '目标曲库';
             const sourceName = formatPlatformName(ev.sourcePlatform);
             const title =
               (ev.canonicalTrackId ? trackTitles[ev.canonicalTrackId] : undefined) ??
@@ -111,14 +111,28 @@ export function ActivityView({
                       <button
                         type="button"
                         className="btn-pri btn-sm"
-                        onClick={() => onRetryTrack(ev.canonicalTrackId!)}
+                        onClick={() =>
+                          onRetryTrack(
+                            ev.canonicalTrackId!,
+                            ev.targetPlatform === 'spotify' || ev.targetPlatform === 'apple_music'
+                              ? ev.targetPlatform
+                              : undefined
+                          )
+                        }
                       >
                         让 AI 重试
                       </button>
                       <button
                         type="button"
                         className="btn-sec btn-sm"
-                        onClick={() => onOpenRebind(ev.canonicalTrackId!)}
+                        onClick={() =>
+                          onOpenRebind(
+                            ev.canonicalTrackId!,
+                            ev.targetPlatform === 'spotify' || ev.targetPlatform === 'apple_music'
+                              ? ev.targetPlatform
+                              : undefined
+                          )
+                        }
                       >
                         挑一首替代
                       </button>

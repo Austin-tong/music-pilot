@@ -6,18 +6,25 @@ import { TopNav } from './components/TopNav';
 import { TrackSheet } from './components/TrackSheet';
 import { UnlockModal } from './components/UnlockModal';
 import { ApiError, MusicPilotApi } from './lib/api';
-import { isAttentionStatus, sanitizeErrorMessage } from './lib/copy';
+import {
+  formatPlatformName,
+  formatRouteSummary,
+  isAttentionStatus,
+  sanitizeErrorMessage,
+  TARGET_PLATFORMS
+} from './lib/copy';
 import type {
   PublicConnectionView,
   SyncEvent,
   TabKey,
+  TargetPlatformId,
   TargetSearchCandidate,
   TrackDetail,
   TrackSummary,
   UserSettingsView
 } from './lib/types';
 import { ActivityView } from './views/ActivityView';
-import { ConnectionsView } from './views/ConnectionsView';
+import { type ConnectionsActiveSheet, ConnectionsView } from './views/ConnectionsView';
 import { VaultView, type VaultFilter } from './views/VaultView';
 
 const PAGE_SIZE = 30;
@@ -57,11 +64,17 @@ export function App({ apiOverride }: AppProps = {}) {
 
   const [syncing, setSyncing] = useState(false);
 
+  const [externalSheet, setExternalSheet] = useState<ConnectionsActiveSheet>('');
+  const [spotifyCallbackError, setSpotifyCallbackError] = useState<string | null>(null);
+
   const [sheetTrackId, setSheetTrackId] = useState<string | null>(null);
   const [sheetDetail, setSheetDetail] = useState<TrackDetail | null>(null);
   const [sheetLoading, setSheetLoading] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [sheetOpenRebind, setSheetOpenRebind] = useState(false);
+  const [sheetRebindTarget, setSheetRebindTarget] = useState<TargetPlatformId | undefined>(undefined);
+
+  const oauthHandledRef = useRef(false);
 
   const searchDebounceRef = useRef<number | null>(null);
   const listReqIdRef = useRef(0);
@@ -231,7 +244,52 @@ export function App({ apiOverride }: AppProps = {}) {
     ]);
   }, [loadTracks, committedQuery, filter, refreshAttentionCount, loadActivity, loadConnectionsAndSettings]);
 
-  // 初始检查鉴权状态并加载首屏数据
+  // 检测并处理 Spotify OAuth2 回跳参数
+  useEffect(() => {
+    if (oauthHandledRef.current || typeof window === 'undefined') {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    const error = params.get('error');
+    if ((!code || !state) && !error) {
+      return;
+    }
+    oauthHandledRef.current = true;
+    params.delete('code');
+    params.delete('state');
+    params.delete('error');
+    params.delete('error_description');
+    const nextSearch = params.toString();
+    const cleanedUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, document.title, cleanedUrl);
+
+    if (error) {
+      const msg =
+        error === 'access_denied'
+          ? '已取消 Spotify 授权，随时可重新连接'
+          : '授权未能完成，请检查回调地址是否与 Spotify 后台一致';
+      setActiveTab('connections');
+      setSpotifyCallbackError(msg);
+      setExternalSheet('sp');
+      return;
+    }
+
+    if (code && state) {
+      void (async () => {
+        try {
+          await api.completeSpotifyOAuth({ code, state });
+          showToast('Spotify 已连接，将自动同步正版曲目');
+          await loadConnectionsAndSettings();
+        } catch {
+          setActiveTab('connections');
+          setSpotifyCallbackError('授权未能完成，请检查回调地址是否与 Spotify 后台一致');
+          setExternalSheet('sp');
+        }
+      })();
+    }
+  }, [api, loadConnectionsAndSettings, showToast]);
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
@@ -318,7 +376,7 @@ export function App({ apiOverride }: AppProps = {}) {
   };
 
   const openTrackDetail = useCallback(
-    async (trackId: string, openRebind = false) => {
+    async (trackId: string, openRebind = false, rebindTarget?: TargetPlatformId) => {
       detailAbortRef.current?.abort();
       const reqId = ++detailReqIdRef.current;
       const controller = new AbortController();
@@ -327,6 +385,7 @@ export function App({ apiOverride }: AppProps = {}) {
 
       setSheetTrackId(trackId);
       setSheetOpenRebind(openRebind);
+      setSheetRebindTarget(rebindTarget);
       setSheetDetail(null);
       setSheetError(null);
       setSheetLoading(true);
@@ -366,14 +425,16 @@ export function App({ apiOverride }: AppProps = {}) {
     setSheetDetail(null);
     setSheetError(null);
     setSheetOpenRebind(false);
+    setSheetRebindTarget(undefined);
   };
 
-  const handleRetryTrack = async (trackId: string) => {
+  const handleRetryTrack = async (trackId: string, targetPlatform: TargetPlatformId = 'apple_music') => {
     const activeReqId = detailReqIdRef.current;
+    const targetName = formatPlatformName(targetPlatform);
     try {
-      const outcome = await api.retryTrack(trackId, 'apple_music');
+      const outcome = await api.retryTrack(trackId, targetPlatform);
       if (outcome.status === 'synced') {
-        showToast('已重新识别并同步至 Apple Music');
+        showToast(`已重新识别并同步至 ${targetName}`);
       } else {
         showToast(sanitizeErrorMessage(outcome.reason, '暂时未能匹配到正版，可试试手动挑选替代'), 'error');
       }
@@ -398,12 +459,13 @@ export function App({ apiOverride }: AppProps = {}) {
 
   const handleRebindTrack = async (
     trackId: string,
-    candidate: TargetSearchCandidate
+    candidate: TargetSearchCandidate,
+    targetPlatform: TargetPlatformId = 'apple_music'
   ): Promise<boolean> => {
     const activeReqId = detailReqIdRef.current;
     try {
       const outcome = await api.rebindTrack(trackId, {
-        targetPlatform: 'apple_music',
+        targetPlatform,
         targetCatalogId: candidate.platformTrackId,
         rawTitle: candidate.title,
         rawArtist: candidate.artist,
@@ -460,7 +522,7 @@ export function App({ apiOverride }: AppProps = {}) {
           'error'
         );
       } else if (res.status === 'no_connected_sources') {
-        showToast('请先连接汽水音乐后再触发同步', 'error');
+        showToast('请先连接来源平台后再触发同步', 'error');
       } else if (totalFailed > 0) {
         const extra = totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : '';
         showToast(`同步完成：成功 ${totalSynced} 首，失败 ${totalFailed} 首${extra}`, 'error');
@@ -521,6 +583,16 @@ export function App({ apiOverride }: AppProps = {}) {
     return map;
   }, [tracks, recentTracks]);
 
+  const connectedTargets = useMemo(
+    () =>
+      TARGET_PLATFORMS.filter((id) =>
+        connections.some((conn) => conn.platform === id && conn.status === 'connected')
+      ),
+    [connections]
+  );
+
+  const mobileRouteSummary = useMemo(() => formatRouteSummary(connections), [connections]);
+
   const effectiveAttentionCount = useMemo(() => {
     if (attentionCount > 0) return attentionCount;
     return tracks.filter((item) => isAttentionStatus(item.aggregateStatus)).length;
@@ -554,7 +626,17 @@ export function App({ apiOverride }: AppProps = {}) {
               </span>
               <strong style={{ fontSize: 14 }}>music-pilot</strong>
             </div>
-            <span style={{ fontSize: 11, color: 'var(--mp-fg-muted)' }}>汽水 → Apple Music</span>
+            <button
+              type="button"
+              className="mob-route-btn"
+              onClick={() => {
+                setActiveTab('connections');
+                closeTrackDetail();
+                void loadConnectionsAndSettings();
+              }}
+            >
+              {mobileRouteSummary}
+            </button>
           </div>
 
           {activeTab === 'vault' ? (
@@ -579,8 +661,8 @@ export function App({ apiOverride }: AppProps = {}) {
               events={events}
               loading={activityLoading}
               trackTitles={trackTitles}
-              onRetryTrack={(id) => void handleRetryTrack(id)}
-              onOpenRebind={(id) => void openTrackDetail(id, true)}
+              onRetryTrack={(id, targetPlatform) => void handleRetryTrack(id, targetPlatform)}
+              onOpenRebind={(id, targetPlatform) => void openTrackDetail(id, true, targetPlatform)}
             />
           ) : (
             <ConnectionsView
@@ -590,6 +672,10 @@ export function App({ apiOverride }: AppProps = {}) {
               onRefreshConnections={loadConnectionsAndSettings}
               onToggleSetting={handleToggleSetting}
               onToast={showToast}
+              externalOpenSheet={externalSheet}
+              onConsumeExternalSheet={() => setExternalSheet('')}
+              spotifyCallbackError={spotifyCallbackError}
+              onClearSpotifyCallbackError={() => setSpotifyCallbackError(null)}
             />
           )}
         </div>
@@ -616,7 +702,9 @@ export function App({ apiOverride }: AppProps = {}) {
         detail={sheetDetail}
         loading={sheetLoading}
         error={sheetError}
+        connectedTargets={connectedTargets}
         initialOpenRebind={sheetOpenRebind}
+        initialRebindTarget={sheetRebindTarget}
         onClose={closeTrackDetail}
         onRetry={handleRetryTrack}
         onRebind={handleRebindTrack}
