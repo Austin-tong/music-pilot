@@ -466,6 +466,7 @@ html, body, #root {
   display: flex;
   gap: 14px;
   overflow-x: auto;
+  overflow-anchor: none;
   padding-bottom: 16px;
   scroll-snap-type: x mandatory;
   scrollbar-width: none;

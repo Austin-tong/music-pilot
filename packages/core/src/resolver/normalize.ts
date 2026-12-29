@@ -2,8 +2,14 @@ import type { VariantKind } from '../domain/types.js';
 
 /**
  * 在括号/后缀等版本标签位置匹配的模式，避免将《Live and Let Die》《Cover Me》等正文词误判为变体。
+ * 明确的非官方剪辑/抖音变体特征置于 remix / cover / live 之前，确保复合标签稳定归类为 unofficial_clip。
  */
 const LABEL_VARIANT_PATTERNS: ReadonlyArray<{ kind: VariantKind; pattern: RegExp }> = [
+  {
+    kind: 'unofficial_clip',
+    pattern:
+      /(?:[-_/]\s*|\b(?:short|radio|tik\s*tok|douyin|kuaishou)\s+)(?:clip|cut|snippet|short\s+ver(?:sion)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:[^)）\]】]*(?:clip|cut|snippet|tik\s*tok|douyin|kuaishou|nightcore|sped\s*up|speed\s*up|slowed|片段|剪辑|剪輯|抖音|快手|慢摇|慢搖|加速|慢速|降速|(?:0\.\d+|1\.[1-9]\d*|2(?:\.\d+)?)x))[^)）\]】]*[)）\]】]|(?:^|[\s\-_/])(?:tik\s*tok|douyin|kuaishou|nightcore|sped\s*up|speed\s*up|slowed(?:\s*\+\s*reverb)?)(?:\s*(?:ver(?:sion)?|edit|mix|版))?$|(?:^|[\s\-_/])(?:0\.\d+|1\.[1-9]\d*|2(?:\.\d+)?)x(?=$|[\s\-_/])|抖音|快手|剪辑|剪輯|片段|dj\s*慢摇|dj\s*慢搖|慢摇|慢搖|加速版?|慢速版?|降速版?/i
+  },
   {
     kind: 'cover',
     pattern:
@@ -22,12 +28,7 @@ const LABEL_VARIANT_PATTERNS: ReadonlyArray<{ kind: VariantKind; pattern: RegExp
   {
     kind: 'remix',
     pattern:
-      /(?:^|[\s\-_/])(?:remix|remixed|radio\s+edit|club\s+edit|dj\s*(?:版|mix|edit)?|bootleg|mashup|extended\s+mix|speed\s*up|slowed(?:\s*\+\s*reverb)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:[^)）\]】]*\b)?(?:remix|remixed|mix|dj|edit|bootleg|mashup|extended|speed\s*up|slowed|reverb)\b[^)）\]】]*[)）\]】]|混音版?|电音版|電音版|加速版|降速版|dj版/i
-  },
-  {
-    kind: 'unofficial_clip',
-    pattern:
-      /(?:[-_/]\s*|\b(?:short|radio|tik\s*tok|douyin)\s+)(?:clip|cut|snippet|short\s+ver(?:sion)?)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:clip|cut|snippet|tik\s*tok|douyin|片段|剪辑|剪輯)[^)）\]】]*[)）\]】]|片段版?|剪辑版?|剪輯版?/i
+      /(?:^|[\s\-_/])(?:remix|remixed|radio\s+edit|club\s+edit|dj\s*(?:版|mix|edit)?|bootleg|mashup|extended\s+mix)(?:\s*(?:ver(?:sion)?|版))?$|[(（[【]\s*(?:[^)）\]】]*\b)?(?:remix|remixed|mix|dj|edit|bootleg|mashup|extended|reverb)\b[^)）\]】]*[)）\]】]|混音版?|电音版|電音版|dj版/i
   }
 ];
 

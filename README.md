@@ -36,7 +36,7 @@ docker compose up -d --build
 
 ## 可选：BYOK AI 兜底模型
 
-默认仅使用「复用历史归属记忆（`cache`）+ 精确直配（`deterministic`）」。如需对翻唱、改名或现场剪辑曲目启用 AI 兜底识别，可在启动环境或 `.env` 中配置自带密钥（BYOK）模型参数：
+默认仅使用「复用历史归属记忆（`cache`）+ 精确直配（`deterministic`）」，匹配策略为 **「同版优先，无同版再回退正式原版（Exact-Variant First, Canonical Fallback）」**——尊重官方 Live、正式翻唱与 Remix/伴奏等正式版本；仅对目标平台不存在的非官方剪辑、改名标题或缺失同款版本的条目，才启用自带密钥（BYOK）模型优雅回退匹配最佳正式原版：
 
 - `MUSICPILOT_LLM_PROVIDER`
 - `MUSICPILOT_LLM_MODEL`
