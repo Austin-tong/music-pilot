@@ -411,6 +411,60 @@ describe('P1-2 目标在来源拉取期间失效不得影响来源账号', () =>
   });
 });
 
+describe('P1-1 收口 拉取期间重连原 expired 目标仍须补投（调度器）', () => {
+  it('Apple 初始 expired + Spotify connected -> 挂起拉取 -> 重连 Apple：本轮冻结游标，下一轮补投后推进', async () => {
+    let fetchCalls = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const harness = createSchedulerHarness({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        await gate;
+        return { items: [sourceItem()], nextCursor: 'c1', hasMore: false };
+      }
+    });
+    // Apple 初始为 expired
+    harness.vault.saveAccount({
+      userId: USER_ID,
+      platform: 'apple_music',
+      status: 'expired',
+      plaintextCredentials: JSON.stringify({ token: 'am-tok' })
+    });
+
+    const pending = harness.scheduler.tickSource('qishui');
+    await vi.waitFor(() => {
+      expect(fetchCalls).toBe(1);
+    });
+
+    // 拉取挂起期间重连原 expired 目标（本轮已无法投递）
+    harness.vault.saveAccount({
+      userId: USER_ID,
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'am-fresh' })
+    });
+
+    release();
+    const first = await pending;
+    expect(first.status).toBe('failed');
+    expect(harness.vault.getAccount(USER_ID, 'qishui')?.cursor).toBe('c0');
+    expect(harness.spotify.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(harness.apple.addToLibrary).not.toHaveBeenCalled();
+
+    // 下一轮：Apple 补投 1 次后才推进游标，Spotify 幂等不重复
+    harness.advance(10_000);
+    const second = await harness.scheduler.tickSource('qishui');
+    expect(second.status).toBe('completed');
+    expect(harness.apple.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(harness.spotify.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(harness.vault.getAccount(USER_ID, 'qishui')?.cursor).toBe('c1');
+
+    harness.vault.close();
+  });
+});
+
 describe('TargetChangedError 语义', () => {
   it('继承 ConflictError，可被目标边界单独识别', () => {
     const error = new TargetChangedError();

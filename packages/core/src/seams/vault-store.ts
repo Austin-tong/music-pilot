@@ -150,6 +150,13 @@ export interface VaultStore {
   listSyncEvents(input: ListSyncEventsInput): PagedResult<SyncEvent>;
   saveAccount(input: SaveAccountInput): PlatformAccount;
   /**
+   * 目标平台换绑到不同账号身份时，在事务内轮换绑定行主键：
+   * 删除旧 platform_accounts 行并以全新主键写入（保留游标），绝不删除任何 canonical_tracks、
+   * 平台条目或目录映射。仅用于让 platform_items.target_account_id 投递完成态与新账号对齐，
+   * 避免旧 synced 状态让新账号假成功跳过。
+   */
+  rebindAccountWithNewId?(input: SaveAccountInput): PlatformAccount;
+  /**
    * 条件更新：仅当目标账号行仍存在且与给定快照（id / updatedAt / 凭据）完全一致时，
    * 才把该行标记为 expired。严禁重新插入已删除行，也严禁用旧凭据覆盖重连后的新凭据。
    * 返回 true 表示本次确实完成了过期标记。

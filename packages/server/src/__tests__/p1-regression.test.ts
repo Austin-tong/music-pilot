@@ -63,7 +63,12 @@ function sourceItem(overrides: Partial<SourceTrackCandidate> = {}): SourceTrackC
 interface TargetHooks {
   onSearch?: (callIndex: number) => Promise<void> | void;
   addImpl?: (callIndex: number, catalogTrackId: string) => Promise<unknown>;
-  checkAuthImpl?: (callIndex: number) => Promise<{ valid: boolean; accountLabel: string | null; expiresAt: number | null }>;
+  checkAuthImpl?: (callIndex: number) => Promise<{
+    valid: boolean;
+    accountLabel: string | null;
+    expiresAt: number | null;
+    platformUserId?: string | null;
+  }>;
 }
 
 function createTarget(
@@ -325,6 +330,85 @@ describe('P1-1 失效目标存在时严禁推进来源游标', () => {
     expect(second.statusCode).toBe(200);
     expect(vaultStore.getAccount(USER_ID, 'qishui')?.cursor).toBe('qishui-cursor-1');
     expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+
+    await app.close();
+    vaultStore.close();
+  });
+
+  it('Apple 初始 expired + Spotify connected -> 挂起 QQ 拉取 -> 重连 Apple 成功：本轮冻结游标，下一轮补投', async () => {
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher: createCipher() });
+    const gate = createDeferred();
+    let fetchCalls = 0;
+    const apple = createTarget('apple_music');
+    const spotify = createTarget('spotify');
+    const source = createSource('qq', async () => {
+      fetchCalls += 1;
+      await gate.promise;
+      return {
+        items: [sourceItem({ platform: 'qq', platformTrackId: 'qq-1' })],
+        nextCursor: 'qq-cursor-1',
+        hasMore: false
+      };
+    });
+    const syncPipeline = createPipeline(vaultStore, {
+      apple_music: apple.adapter,
+      spotify: spotify.adapter
+    });
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qq: source },
+      targetAdapters: { apple_music: apple.adapter, spotify: spotify.adapter },
+      logger: false
+    });
+
+    vaultStore.saveAccount({
+      userId: USER_ID,
+      platform: 'qq',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ uin: '1', qmKeyst: 'k' }),
+      cursor: 'q0'
+    });
+    vaultStore.saveAccount({
+      userId: USER_ID,
+      platform: 'apple_music',
+      status: 'expired',
+      plaintextCredentials: JSON.stringify({ token: 'am' })
+    });
+    vaultStore.saveAccount({
+      userId: USER_ID,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ token: 'sp' })
+    });
+
+    const pending = app.inject({ method: 'POST', url: '/v1/sync/run', payload: {} });
+    await vi.waitFor(() => {
+      expect(fetchCalls).toBe(1);
+    });
+
+    // 拉取挂起期间重连原 expired 的 Apple 目标（本轮已无法投递）
+    const reconnect = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/apple-music',
+      payload: { developerToken: 'dev-token', mediaUserToken: 'media-user-token', storefront: 'cn' }
+    });
+    expect(reconnect.statusCode).toBe(200);
+    expect(vaultStore.getAccount(USER_ID, 'apple_music')?.status).toBe('connected');
+
+    gate.resolve();
+    const first = await pending;
+    expect(first.statusCode).toBe(200);
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(apple.addToLibrary).not.toHaveBeenCalled();
+    expect(vaultStore.getAccount(USER_ID, 'qq')?.cursor).toBe('q0');
+
+    // 下一轮：Apple 补投 1 次后才推进游标，Spotify 幂等不重复
+    const second = await app.inject({ method: 'POST', url: '/v1/sync/run', payload: {} });
+    expect(second.statusCode).toBe(200);
+    expect(apple.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+    expect(vaultStore.getAccount(USER_ID, 'qq')?.cursor).toBe('qq-cursor-1');
 
     await app.close();
     vaultStore.close();
@@ -1290,6 +1374,207 @@ describe('P2 账号标签脱敏与上游错误不得误判过期', () => {
     });
     expect(ok.statusCode).toBe(200);
     expect(vaultStore.getUserSettings(USER_ID).neteaseBridgeUrl).toBe('http://127.0.0.1:3000');
+
+    await app.close();
+    vaultStore.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P1-3 收口：qr/start 必须复核连接代次（挂起 startQrLogin 期间 DELETE 不得登记会话）
+// ---------------------------------------------------------------------------
+
+describe('P1-3 qr/start 启动期间连接代次变化严禁登记会话', () => {
+  it('QQ startQrLogin 挂起期间空绑定 DELETE：返回 409、会话未登记、无法 poll 复活', async () => {
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher: createCipher() });
+    const qqAdapter = new QqMusicSourceAdapter();
+    const gate = createDeferred();
+    const qrClient = {
+      startQrLogin: vi.fn(async () => {
+        await gate.promise;
+        return {
+          sessionId: 'qq-qr-epoch',
+          qrsig: 'sig',
+          qrImageDataUrl: null,
+          qrUrl: null,
+          jar: new Map<string, string>(),
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          lastPolledAt: 0
+        };
+      }),
+      pollQrLogin: vi.fn(() => Promise.resolve({ status: 'pending' as const, message: 'pending' }))
+    };
+    const syncPipeline = createPipeline(vaultStore, {});
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qq: qqAdapter },
+      qqSourceAdapter: qqAdapter,
+      qqQrClient: qrClient as unknown as QqQrLoginClient,
+      logger: false
+    });
+
+    const pending = app.inject({ method: 'POST', url: '/v1/connections/qq/qr/start' });
+    await vi.waitFor(() => {
+      expect(qrClient.startQrLogin).toHaveBeenCalledTimes(1);
+    });
+
+    // 空绑定 DELETE 同样递增连接代次
+    const del = await app.inject({ method: 'DELETE', url: '/v1/connections/qq' });
+    expect(del.statusCode).toBe(200);
+
+    gate.resolve();
+    const res = await pending;
+    expect(res.statusCode).toBe(409);
+
+    // 会话未登记：poll 必须 404，绝不复活绑定
+    const poll = await app.inject({ method: 'GET', url: '/v1/connections/qq/qr/qq-qr-epoch' });
+    expect(poll.statusCode).toBe(404);
+    expect(qrClient.pollQrLogin).not.toHaveBeenCalled();
+    expect(vaultStore.getAccount(USER_ID, 'qq')).toBeNull();
+
+    await app.close();
+    vaultStore.close();
+  });
+
+  it('网易云 startQrLogin 挂起期间空绑定 DELETE：返回 409、会话未登记、无法 poll 复活', async () => {
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher: createCipher() });
+    const neteaseAdapter = new NeteaseSourceAdapter();
+    const gate = createDeferred();
+    const qrClient = {
+      startQrLogin: vi.fn(async () => {
+        await gate.promise;
+        return {
+          sessionId: 'ne-qr-epoch',
+          unikey: 'unikey',
+          bridgeBaseUrl: 'http://127.0.0.1:3000',
+          qrUrl: null,
+          qrImageDataUrl: null,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          cooldownUntil: 0
+        };
+      }),
+      pollQrLogin: vi.fn(() => Promise.resolve({ status: 'pending' as const, message: 'pending' }))
+    };
+    const syncPipeline = createPipeline(vaultStore, {});
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { netease: neteaseAdapter },
+      neteaseSourceAdapter: neteaseAdapter,
+      neteaseQrClient: qrClient as unknown as NeteaseQrLoginClient,
+      logger: false
+    });
+
+    const pending = app.inject({ method: 'POST', url: '/v1/connections/netease/qr/start' });
+    await vi.waitFor(() => {
+      expect(qrClient.startQrLogin).toHaveBeenCalledTimes(1);
+    });
+
+    const del = await app.inject({ method: 'DELETE', url: '/v1/connections/netease' });
+    expect(del.statusCode).toBe(200);
+
+    gate.resolve();
+    const res = await pending;
+    expect(res.statusCode).toBe(409);
+
+    const poll = await app.inject({
+      method: 'GET',
+      url: '/v1/connections/netease/qr/ne-qr-epoch'
+    });
+    expect(poll.statusCode).toBe(404);
+    expect(qrClient.pollQrLogin).not.toHaveBeenCalled();
+    expect(vaultStore.getAccount(USER_ID, 'netease')).toBeNull();
+
+    await app.close();
+    vaultStore.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P1-6 收口：不经 DELETE 直接 POST 换绑不同目标账号不得被旧 synced 状态假成功跳过
+// ---------------------------------------------------------------------------
+
+describe('P1-6 直接换绑不同目标账号必须轮换绑定实例', () => {
+  it('Spotify A 同步 -> 同账号刷新幂等 -> 直接 POST 换绑 B：B 实际投递 1 次，权威曲目不重复', async () => {
+    const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher: createCipher() });
+    let platformUserId = 'spotify-user-A';
+    const spotify = createTarget('spotify', {
+      checkAuthImpl: () =>
+        Promise.resolve({
+          valid: true,
+          accountLabel: platformUserId,
+          platformUserId,
+          expiresAt: null
+        })
+    });
+    const source = createSource('qishui');
+    const syncPipeline = createPipeline(vaultStore, { spotify: spotify.adapter });
+    const app = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: source },
+      targetAdapters: { spotify: spotify.adapter },
+      logger: false
+    });
+
+    vaultStore.saveAccount({
+      userId: USER_ID,
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ sessionId: 'qs' }),
+      cursor: null
+    });
+
+    const connect = async (userId: string, accessToken: string): Promise<string> => {
+      platformUserId = userId;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/connections/spotify',
+        payload: {
+          clientId: 'client-1',
+          accessToken,
+          refreshToken: `refresh-${accessToken}`,
+          expiresAt: Date.now() + 3_600_000
+        }
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json<{ connection: { id: string } }>().connection.id;
+    };
+
+    const runSync = async (): Promise<void> => {
+      const res = await app.inject({ method: 'POST', url: '/v1/sync/run', payload: {} });
+      expect(res.statusCode).toBe(200);
+    };
+
+    // 1) 绑定 A 并同步：A 实际投递 1 次
+    const idA = await connect('spotify-user-A', 'token-a1');
+    await runSync();
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+
+    // 2) 同账号 A 刷新 accessToken：不得轮换绑定行，再同步必须幂等跳过
+    const idA2 = await connect('spotify-user-A', 'token-a2');
+    expect(idA2).toBe(idA);
+    await runSync();
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(1);
+
+    // 3) 不经 DELETE 直接换绑不同账号 B：必须轮换绑定行主键
+    const idB = await connect('spotify-user-B', 'token-b1');
+    expect(idB).not.toBe(idA);
+    await runSync();
+    // B 首次必须真正调用 addToLibrary（A/B 合计 2 次）
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(2);
+
+    // 4) B 同账号刷新后再同步：幂等跳过
+    const idB2 = await connect('spotify-user-B', 'token-b2');
+    expect(idB2).toBe(idB);
+    await runSync();
+    expect(spotify.addToLibrary).toHaveBeenCalledTimes(2);
+
+    const tracks = vaultStore.queryTracks({ userId: USER_ID, limit: 50, offset: 0 });
+    expect(tracks.total).toBe(1);
 
     await app.close();
     vaultStore.close();

@@ -587,6 +587,90 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       // 目标状态标记失败不得影响来源绑定与本轮投递
     }
   };
+
+  // ---- 目标账号身份摘要：识别「同平台换绑到不同账号」，避免旧 synced 状态假成功跳过新账号 ----
+  const PLATFORM_ACCOUNT_IDENTITY_KEY = 'platformAccountIdentity';
+
+  const readCredentialsJson = (credentials: string): Record<string, unknown> | null => {
+    try {
+      const decoded: unknown = JSON.parse(credentials);
+      return typeof decoded === 'object' && decoded !== null && !Array.isArray(decoded)
+        ? (decoded as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const readPlatformAccountIdentity = (credentials: string): string | null => {
+    const value = readCredentialsJson(credentials)?.[PLATFORM_ACCOUNT_IDENTITY_KEY];
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  };
+
+  const withPlatformAccountIdentity = (credentials: string, identity: string): string => {
+    const parsed = readCredentialsJson(credentials);
+    if (!parsed) {
+      return credentials;
+    }
+    parsed[PLATFORM_ACCOUNT_IDENTITY_KEY] = identity;
+    return JSON.stringify(parsed);
+  };
+
+  /**
+   * 计算去敏后的目标账号身份摘要（仅落盘摘要，绝不落盘任何 Token 原文）。
+   * - 平台提供稳定用户 ID（如 Spotify `GET /v1/me` 的 `id`）时以其为准：
+   *   同账号刷新 accessToken / refreshToken 摘要不变，绝不轮换绑定行；
+   * - 平台无稳定用户 ID（如 Apple Music）时回退到「账号昵称 + 账号主体凭据」的摘要。
+   */
+  const computeTargetAccountIdentity = (
+    platform: PlatformId,
+    credentials: string,
+    checkResult: { accountLabel: string | null; platformUserId?: string | null }
+  ): string => {
+    const platformUserId = checkResult.platformUserId;
+    if (typeof platformUserId === 'string' && platformUserId.trim().length > 0) {
+      const digest = createHash('sha256')
+        .update(`${platform}\n${platformUserId.trim()}`)
+        .digest('hex')
+        .slice(0, 32);
+      return `uid:${digest}`;
+    }
+    const parsed = readCredentialsJson(credentials) ?? {};
+    const accountSubject =
+      platform === 'apple_music' && typeof parsed['mediaUserToken'] === 'string'
+        ? parsed['mediaUserToken']
+        : '';
+    const digest = createHash('sha256')
+      .update([platform, checkResult.accountLabel ?? '', accountSubject].join('\n'))
+      .digest('hex')
+      .slice(0, 32);
+    return `digest:${digest}`;
+  };
+
+  /**
+   * 是否需要在事务内轮换目标绑定行主键：仅当旧凭据与新凭据都带身份摘要且不相同时。
+   * 任一侧缺失（历史数据 / 平台未提供身份信号）时保持原主键以维持幂等。
+   */
+  const shouldRotateTargetBindingId = (
+    existing: DecryptedPlatformAccount | null,
+    nextIdentity: string
+  ): boolean => {
+    if (!existing) {
+      return false;
+    }
+    const previous = readPlatformAccountIdentity(existing.credentials);
+    return previous !== null && previous !== nextIdentity;
+  };
+
+  const saveTargetAccountBinding = (
+    input: Parameters<VaultStore['saveAccount']>[0],
+    rotateId: boolean
+  ): PlatformAccount => {
+    if (rotateId && typeof deps.vaultStore.rebindAccountWithNewId === 'function') {
+      return deps.vaultStore.rebindAccountWithNewId(input);
+    }
+    return deps.vaultStore.saveAccount(input);
+  };
   const neteaseQrClient = deps.neteaseQrClient ?? new NeteaseQrLoginClient();
   const registeredNetease = sourceAdapters.get('netease');
   const neteaseSourceAdapter =
@@ -638,7 +722,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           credentials: existing.credentials
         };
       },
-      onConfirmed: (userId, credentials, _checkResult, context) => {
+      onConfirmed: (userId, credentials, checkResult, context) => {
         if (!context.isStillActive()) {
           return false;
         }
@@ -659,16 +743,21 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           return false;
         }
         const now = Date.now();
-        deps.vaultStore.saveAccount({
-          id: latest?.id,
-          userId,
-          platform: 'apple_music',
-          status: 'connected',
-          plaintextCredentials: JSON.stringify(credentials),
-          cursor: latest?.cursor ?? null,
-          lastVerifiedAt: now,
-          now
-        });
+        const serialized = JSON.stringify(credentials);
+        const webIdentity = computeTargetAccountIdentity('apple_music', serialized, checkResult);
+        saveTargetAccountBinding(
+          {
+            id: latest?.id,
+            userId,
+            platform: 'apple_music',
+            status: 'connected',
+            plaintextCredentials: withPlatformAccountIdentity(serialized, webIdentity),
+            cursor: latest?.cursor ?? null,
+            lastVerifiedAt: now,
+            now
+          },
+          shouldRotateTargetBindingId(latest, webIdentity)
+        );
         bumpPlatformEpoch(userId, 'apple_music');
         return true;
       }
@@ -2657,7 +2746,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 启动 QQ 音乐 Web 扫码只读登录会话
   app.post('/v1/connections/qq/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'qq');
     const session = await qqQrClient.startQrLogin();
+    // 启动期间若发生 DELETE / 换绑，严禁登记会话（否则后续 poll 会复活绑定）
+    if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'QQ 音乐连接状态已变更（已断开或重新绑定），本次扫码未启动'
+      );
+    }
     qqQrSessions.set(session.sessionId, { userId, session });
 
     return reply.send({
@@ -2830,6 +2930,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const bridgeBaseUrl =
       body.bridgeBaseUrl ?? savedBridgeUrl ?? existingBridgeUrl ?? DEFAULT_NETEASE_BRIDGE_URL;
 
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'netease');
+
     let session: NeteaseQrLoginSession;
     try {
       session = await neteaseQrClient.startQrLogin(bridgeBaseUrl);
@@ -2843,6 +2946,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         );
       }
       throw error;
+    }
+    // 启动期间若发生 DELETE / 换绑，严禁登记会话（否则后续 poll 会复活绑定）
+    if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        '网易云音乐连接状态已变更（已断开或重新绑定），本次扫码未启动'
+      );
     }
     neteaseQrSessions.set(session.sessionId, { userId, session });
 
@@ -3518,16 +3630,24 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const verifiedAt = Date.now();
-    const saved = deps.vaultStore.saveAccount({
-      id: existing?.id,
-      userId,
-      platform: 'apple_music',
-      status: 'connected',
-      plaintextCredentials: serializedCredentials,
-      cursor: existing?.cursor ?? null,
-      lastVerifiedAt: verifiedAt,
-      now: verifiedAt
-    });
+    const appleIdentity = computeTargetAccountIdentity(
+      'apple_music',
+      serializedCredentials,
+      checkResult
+    );
+    const saved = saveTargetAccountBinding(
+      {
+        id: existing?.id,
+        userId,
+        platform: 'apple_music',
+        status: 'connected',
+        plaintextCredentials: withPlatformAccountIdentity(serializedCredentials, appleIdentity),
+        cursor: existing?.cursor ?? null,
+        lastVerifiedAt: verifiedAt,
+        now: verifiedAt
+      },
+      shouldRotateTargetBindingId(existing, appleIdentity)
+    );
     bumpPlatformEpoch(userId, 'apple_music');
 
     return reply.send({
@@ -3833,16 +3953,24 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       credentialsToSave = checkResult.updatedCredentials;
     }
     const verifiedAt = Date.now();
-    const saved = deps.vaultStore.saveAccount({
-      id: existing?.id,
-      userId,
-      platform: 'spotify',
-      status: 'connected',
-      plaintextCredentials: credentialsToSave,
-      cursor: existing?.cursor ?? null,
-      lastVerifiedAt: verifiedAt,
-      now: verifiedAt
-    });
+    const oauthIdentity = computeTargetAccountIdentity(
+      'spotify',
+      credentialsToSave,
+      checkResult
+    );
+    const saved = saveTargetAccountBinding(
+      {
+        id: existing?.id,
+        userId,
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: withPlatformAccountIdentity(credentialsToSave, oauthIdentity),
+        cursor: existing?.cursor ?? null,
+        lastVerifiedAt: verifiedAt,
+        now: verifiedAt
+      },
+      shouldRotateTargetBindingId(existing, oauthIdentity)
+    );
     bumpPlatformEpoch(userId, 'spotify');
     if (spotifyAdapter instanceof SpotifyTargetAdapter) {
       spotifyAdapter.invalidateAccountCache(userId, saved.id);
@@ -3937,16 +4065,25 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       credentialsToSave = checkResult.updatedCredentials;
     }
     const verifiedAt = Date.now();
-    const saved = deps.vaultStore.saveAccount({
-      id: existing?.id,
-      userId,
-      platform: 'spotify',
-      status: 'connected',
-      plaintextCredentials: credentialsToSave,
-      cursor: existing?.cursor ?? null,
-      lastVerifiedAt: verifiedAt,
-      now: verifiedAt
-    });
+    const saved = saveTargetAccountBinding(
+      {
+        id: existing?.id,
+        userId,
+        platform: 'spotify',
+        status: 'connected',
+        plaintextCredentials: withPlatformAccountIdentity(
+          credentialsToSave,
+          computeTargetAccountIdentity('spotify', credentialsToSave, checkResult)
+        ),
+        cursor: existing?.cursor ?? null,
+        lastVerifiedAt: verifiedAt,
+        now: verifiedAt
+      },
+      shouldRotateTargetBindingId(
+        existing,
+        computeTargetAccountIdentity('spotify', credentialsToSave, checkResult)
+      )
+    );
     bumpPlatformEpoch(userId, 'spotify');
     if (spotifyAdapter instanceof SpotifyTargetAdapter) {
       spotifyAdapter.invalidateAccountCache(userId, saved.id);
@@ -4115,6 +4252,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
       let cursor = account.cursor;
       for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES_PER_RUN; pageIndex += 1) {
+        // 拉取前记录本页起始已有的 expired 目标与计划投递集合：
+        // 拉取期间重连的目标本轮无法投递，必须冻结游标留待下一轮补投
+        const expiredTargetsBeforeFetch = resolveBoundExpiredTargetPlatforms(userId);
+        const hadExpiredTargetBeforeFetch = expiredTargetsBeforeFetch.length > 0;
+        const plannedTargetPlatforms = Array.from(
+          new Set<PlatformId>([...targetPlatforms, ...expiredTargetsBeforeFetch])
+        );
+
         const page = await sourceAdapter.fetchLikesSince(account, cursor);
         // 上游返回时可能已经换绑或推进进度，旧批次不能进入入库与投递流水线。
         const current = deps.vaultStore.getAccount(userId, sourceAdapter.id);
@@ -4125,6 +4270,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         }
         let anyTargetBlocked = false;
         let sourceChangedMidPage = false;
+        const deliveredTargetPlatforms = new Set<PlatformId>();
+        const deliveryAttempted = page.items.length > 0;
         for (const targetPlatform of targetPlatforms) {
           let batchResult;
           try {
@@ -4158,6 +4305,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           if (batchResult.abortedByAuthExpired || batchResult.abortedByTargetChanged) {
             // 单目标授权失效/绑定变更仅冻结源游标，仍继续向其余已连接目标投递
             anyTargetBlocked = true;
+          } else {
+            deliveredTargetPlatforms.add(targetPlatform);
           }
         }
 
@@ -4166,8 +4315,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           break;
         }
 
-        // 存在仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进游标并终止后续源拉取
-        if (anyTargetBlocked || resolveBoundExpiredTargetPlatforms(userId).length > 0) {
+        // 起始已有 expired 目标（拉取期间可能已重连但本轮未投递）、本页计划目标未全部投递、
+        // 仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进游标并终止后续源拉取
+        const undeliveredTargetPlatforms = deliveryAttempted
+          ? plannedTargetPlatforms.filter((platform) => !deliveredTargetPlatforms.has(platform))
+          : [];
+        if (
+          anyTargetBlocked ||
+          hadExpiredTargetBeforeFetch ||
+          undeliveredTargetPlatforms.length > 0 ||
+          resolveBoundExpiredTargetPlatforms(userId).length > 0
+        ) {
           anyHasMore = true;
           aborted = true;
           lastNextCursor = cursor;

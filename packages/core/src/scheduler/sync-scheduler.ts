@@ -427,6 +427,16 @@ export class SyncScheduler {
           break;
         }
 
+        // 拉取前记录本页起始已有的 expired 目标与计划投递集合：
+        // 拉取期间重连的目标本轮无法投递，必须冻结游标留待下一轮补投
+        const expiredTargetsBeforeFetch = this.resolveBoundExpiredTargetPlatforms();
+        const hadExpiredTargetBeforeFetch = expiredTargetsBeforeFetch.length > 0;
+        const targetsToDeliver =
+          connectedTargets.length > 0 ? connectedTargets : this.configuredTargetPlatforms ?? [];
+        const plannedTargetPlatforms = Array.from(
+          new Set<PlatformId>([...targetsToDeliver, ...expiredTargetsBeforeFetch])
+        );
+
         const page = await adapter.fetchLikesSince(account, cursor);
         // 等待上游期间可能发生换绑或同步，先丢弃过期批次，再考虑入库和投递。
         if (!sameSourceVersion(account, this.vaultStore.getAccount(this.userId, platform))) {
@@ -435,11 +445,9 @@ export class SyncScheduler {
         fetchedCount += page.items.length;
 
         let anyTargetBlocked = false;
+        const deliveredTargetPlatforms = new Set<PlatformId>();
+        const deliveryAttempted = page.items.length > 0;
         if (page.items.length > 0) {
-          const targetsToDeliver =
-            connectedTargets.length > 0
-              ? connectedTargets
-              : this.configuredTargetPlatforms ?? [];
           for (const targetPlatform of targetsToDeliver) {
             try {
               const batch = await this.syncPipeline.ingestAndSync(this.userId, page.items, {
@@ -452,6 +460,8 @@ export class SyncScheduler {
               if (batch.abortedByAuthExpired || batch.abortedByTargetChanged) {
                 // 单目标授权失效/绑定变更仅冻结源游标，仍继续向其他已连接目标投递
                 anyTargetBlocked = true;
+              } else {
+                deliveredTargetPlatforms.add(targetPlatform);
               }
             } catch (error) {
               if (error instanceof SourceChangedError) {
@@ -473,8 +483,17 @@ export class SyncScheduler {
           }
         }
 
-        // 存在仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进来源游标，避免漏歌
-        if (anyTargetBlocked || this.resolveBoundExpiredTargetPlatforms().length > 0) {
+        // 起始已有 expired 目标（拉取期间可能已重连但本轮未投递）、本页计划目标未全部投递、
+        // 仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进来源游标，避免漏歌
+        const undeliveredTargetPlatforms = deliveryAttempted
+          ? plannedTargetPlatforms.filter((targetPlatform) => !deliveredTargetPlatforms.has(targetPlatform))
+          : [];
+        if (
+          anyTargetBlocked ||
+          hadExpiredTargetBeforeFetch ||
+          undeliveredTargetPlatforms.length > 0 ||
+          this.resolveBoundExpiredTargetPlatforms().length > 0
+        ) {
           state.lastErrorCode = 'TARGET_AUTH_EXPIRED';
           state.nextRunAt = this.now() + this.intervalMs;
           return this.emitTick({

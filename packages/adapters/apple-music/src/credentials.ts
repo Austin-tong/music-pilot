@@ -32,7 +32,13 @@ export const appleMusicWebCredentialsSchema = z.object({
   mediaUserToken: z.string().trim().min(1, 'mediaUserToken 不能为空'),
   storefront: appleMusicStorefrontSchema,
   origin: httpUrlSchema.optional(),
-  apiBaseUrl: httpUrlSchema.optional()
+  apiBaseUrl: httpUrlSchema.optional(),
+  /**
+   * 去敏后的目标账号身份摘要（由服务端写入）。
+   * Apple Music 无稳定平台用户 ID，因此摘要基于账号主体凭据计算；
+   * 仅用于识别「同平台换绑到不同账号」，绝不回显任何 Token。
+   */
+  platformAccountIdentity: z.string().trim().min(1).optional()
 });
 
 export type AppleMusicWebCredentials = z.infer<typeof appleMusicWebCredentialsSchema>;

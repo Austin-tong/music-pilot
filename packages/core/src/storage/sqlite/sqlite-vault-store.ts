@@ -1119,6 +1119,75 @@ export class SqliteVaultStore implements VaultStore {
   }
 
   /**
+   * 换绑到不同账号身份时轮换绑定行主键：事务内删除旧 platform_accounts 行并以全新主键写入。
+   * 保留游标与最近校验时间，绝不删除任何 canonical_tracks / 平台条目 / 目录映射；
+   * 仅让 platform_items.target_account_id 的投递完成态与新账号对齐，避免旧 synced 假成功。
+   */
+  rebindAccountWithNewId(input: SaveAccountInput): PlatformAccount {
+    const parsed = parseOrThrow(saveAccountInputSchema.safeParse(input));
+    const now = parsed.now ?? Date.now();
+    const encryptedCredentials = this.cipher.encrypt(parsed.plaintextCredentials);
+
+    const tx = this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(platformAccounts)
+        .where(
+          and(
+            eq(platformAccounts.userId, parsed.userId),
+            eq(platformAccounts.platform, parsed.platform)
+          )
+        )
+        .get();
+
+      if (existing) {
+        this.db
+          .delete(platformAccounts)
+          .where(
+            and(
+              eq(platformAccounts.id, existing.id),
+              eq(platformAccounts.userId, parsed.userId)
+            )
+          )
+          .run();
+      }
+
+      const savedId = randomUUID();
+      this.db
+        .insert(platformAccounts)
+        .values({
+          id: savedId,
+          userId: parsed.userId,
+          platform: parsed.platform,
+          status: parsed.status,
+          encryptedCredentials,
+          cursor: parsed.cursor ?? existing?.cursor ?? null,
+          lastVerifiedAt: parsed.lastVerifiedAt ?? existing?.lastVerifiedAt ?? null,
+          createdAt: now,
+          updatedAt: now
+        })
+        .run();
+
+      const row = this.db
+        .select()
+        .from(platformAccounts)
+        .where(
+          and(
+            eq(platformAccounts.id, savedId),
+            eq(platformAccounts.userId, parsed.userId)
+          )
+        )
+        .get();
+      if (!row) {
+        throw new NotFoundError(`平台账户保存失败: ${savedId}`);
+      }
+      return toPlatformAccount(row);
+    });
+
+    return tx.immediate();
+  }
+
+  /**
    * 条件过期标记：仅当账号行仍存在且与快照（id / updatedAt / 凭据）完全一致时才置为 expired。
    * 严禁重新插入已删除行，也严禁用旧凭据覆盖重连后的新凭据。
    */
