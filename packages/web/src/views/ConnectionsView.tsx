@@ -221,7 +221,7 @@ export function ConnectionsView({
       <div className="page-head">
         <h1 className="page-title">平台连接与设置</h1>
         <div className="sub-txt" style={{ marginTop: 2 }}>
-          管理已连接的音乐账号、历史同步起点与 AI 翻唱识别
+          管理已连接的音乐账号、历史同步起点与 AI 智能匹配
         </div>
       </div>
 
@@ -447,7 +447,7 @@ export function ConnectionsView({
         )}
       </article>
 
-      {/* 3. AI 疑难翻唱识别（开关与模型服务摘要强联动） */}
+      {/* 3. AI 智能版本识别（开关与模型服务摘要强联动） */}
       <article className="glass card" style={{ marginBottom: 12 }}>
         <div
           style={{
@@ -458,9 +458,9 @@ export function ConnectionsView({
           }}
         >
           <div>
-            <div style={{ fontWeight: 600, fontSize: 13.5 }}>AI 疑难翻唱识别</div>
+            <div style={{ fontWeight: 600, fontSize: 13.5 }}>AI 智能版本识别</div>
             <div className="sub-txt">
-              遇到抖音翻唱、改名或现场剪辑时请 AI 帮找正版；关闭则仅走基础精确匹配
+              同版优先，遇到目标平台没有的非官方剪辑或改名时请 AI 帮找正版原曲；关闭则仅走基础精确匹配
             </div>
           </div>
           <button
@@ -468,7 +468,7 @@ export function ConnectionsView({
             className="switch-hit"
             role="switch"
             aria-checked={settings.aiFallbackEnabled}
-            aria-label="AI 疑难翻唱识别"
+            aria-label="AI 智能版本识别"
             onClick={() => void handleToggleAiFallback()}
           >
             <span className="ios-track" />

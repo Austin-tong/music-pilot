@@ -119,8 +119,8 @@ const AGENT_SYSTEM_PROMPT = [
   '你是 music-pilot 的曲目解析 Agent，负责将源平台曲目精确匹配到目标平台的正规曲目资产。',
   '你只能使用两个工具：search_target_catalog（只读检索）与 submit_resolution（提交最终裁决）。',
   '匹配规则：',
-  '1. 默认优先归一到目标平台的正规原版（original），同时保留 sourceVariantKind（例如 cover / live / remix）。',
-  '2. 仅当该曲目确认为官方独立发行的现场/混音版（且无对应录音室原版）时，才以对应变体身份独立建档。',
+  '1. 同版优先（Exact-Variant First）：Vault 尊重用户在源平台喜欢的任意正式版本（录音室原版、官方 Live 现场版、正式翻唱、官方 Remix/伴奏）。若目标平台曲库中存在对应的同款正式版本，必须优先匹配并同步该对应版本（保持对应 canonicalVariantKind），严禁强行替换成录音室原版。',
+  '2. 原版回退（Canonical Fallback）：仅当源条目属于目标平台不存在的非官方变体（如抖音 DJ 慢摇、加速剪辑、杂乱野标题 unofficial_clip）或目标曲库确无对应同款正式版本时，才识别其作品本体，优雅回退匹配目标平台的最佳正式原版（canonicalVariantKind: "original"），同时保留 sourceVariantKind。',
   '3. 可尝试原名、中英文译名、去括号噪声、ISRC 等多种 query 检索。',
   '4. 若目标平台确无正版版权或无可靠匹配，请调用 submit_resolution 提交 outcome="unavailable" 并说明原因。',
   '5. 严禁编造未经 search_target_catalog 返回的 catalogTrackId。'
@@ -168,52 +168,6 @@ function buildCanonicalFromTarget(
     artworkUrl: target.artworkUrl ?? source.artworkUrl ?? null,
     variantKind: canonicalVariantKind
   };
-}
-
-function stripVersionSuffix(title: string): string {
-  return title
-    .normalize('NFKC')
-    .replace(/[(（[【][^()（）[\]【】]*[)）\]】]/g, ' ')
-    .replace(/\s*[-–—]\s*(?:live|cover|remix|radio\s+edit|clip|cut|instrumental|karaoke|dj).*$/i, ' ')
-    .trim();
-}
-
-function isMatchingBaseOriginal(
-  source: SourceTrackCandidate,
-  sourceVariant: VariantKind,
-  hit: TargetCatalogTrack,
-  hitVariant: VariantKind,
-  candidate: TargetCatalogTrack
-): boolean {
-  const candidateVariant = detectVariantKind(
-    candidate.title,
-    candidate.album,
-    candidate.variantKind
-  );
-  if (candidateVariant !== 'original') {
-    return false;
-  }
-  const candArtist = normalizeText(candidate.artist);
-  const candTitle = normalizeText(stripVersionSuffix(candidate.title));
-  if (!candArtist || !candTitle) {
-    return false;
-  }
-
-  const refTitles = [
-    normalizeText(stripVersionSuffix(source.title)),
-    normalizeText(stripVersionSuffix(hit.title))
-  ].filter(Boolean);
-  if (!refTitles.includes(candTitle)) {
-    return false;
-  }
-
-  // 翻唱的原版通常是另一位艺人；live/remix/伴奏等变体则必须同艺人同基础曲名才视为干扰
-  if (sourceVariant === 'cover' || hitVariant === 'cover') {
-    return true;
-  }
-
-  const refArtists = [normalizeText(source.artist), normalizeText(hit.artist)].filter(Boolean);
-  return refArtists.includes(candArtist);
 }
 
 /**
@@ -408,46 +362,56 @@ export class DefaultTrackResolver implements TrackResolver {
       return null;
     }
 
-    // 1) ISRC 精准一致；若命中本身为变体，仅当同目录结果存在同艺人同基础曲名的原版时才交由 L3 执行原版归一
+    // 源曲目为非官方剪辑时，一律跳过 L2 直配交由 L3 Agent 裁决回退
+    if (sourceVariantKind === 'unofficial_clip') {
+      return null;
+    }
+
+    // 1) ISRC 精准一致：排除非官方剪辑候选，仅在同版候选唯一时 L2 直配（0 token）
     if (normalizedSourceIsrc) {
-      const isrcHit = candidates.find(
-        (candidate) => normalizeIsrc(candidate.isrc) === normalizedSourceIsrc
-      );
-      if (isrcHit) {
-        const hitVariant = detectVariantKind(isrcHit.title, isrcHit.album, isrcHit.variantKind);
-        const hasMatchingOriginal = candidates.some((candidate) =>
-          isMatchingBaseOriginal(sourceItem, sourceVariantKind, isrcHit, hitVariant, candidate)
+      const isrcHits = candidates.filter((candidate) => {
+        if (normalizeIsrc(candidate.isrc) !== normalizedSourceIsrc) {
+          return false;
+        }
+        return (
+          detectVariantKind(candidate.title, candidate.album, candidate.variantKind) !==
+          'unofficial_clip'
         );
-        const shouldDeferToAgent =
-          (sourceVariantKind !== 'original' || hitVariant !== 'original') && hasMatchingOriginal;
-        if (!shouldDeferToAgent) {
+      });
+      if (isrcHits.length > 0) {
+        const sameVariantIsrcHits = isrcHits.filter(
+          (candidate) =>
+            detectVariantKind(candidate.title, candidate.album, candidate.variantKind) ===
+            sourceVariantKind
+        );
+        if (sameVariantIsrcHits.length === 1 && sameVariantIsrcHits[0]) {
           return {
-            track: isrcHit,
-            reason: `ISRC 精准直配命中 (${normalizedSourceIsrc})`
+            track: sameVariantIsrcHits[0],
+            reason:
+              sourceVariantKind === 'original'
+                ? `ISRC 精准直配命中 (${normalizedSourceIsrc})`
+                : `ISRC 同版精准直配命中 (${normalizedSourceIsrc}, ${sourceVariantKind})`
           };
         }
+        // 同码只有不同版本（如原版排在前面）或存在多条同码同版歧义，交由 L3 Agent 裁决
         return null;
       }
     }
 
-    // 2) 标准化曲名 + 艺人完全一致，且双方均为明确原版（主动排除 cover/live/instrumental/remix 等）
-    if (sourceVariantKind !== 'original') {
-      return null;
-    }
-
+    // 2) 标准化曲名 + 艺人 + 同版型唯一精确直配（涵盖 original/live/cover/remix/instrumental 等正式版本）
     const sourceTitleNorm = normalizeText(sourceItem.title);
     const sourceArtistNorm = normalizeText(sourceItem.artist);
     if (!sourceTitleNorm || !sourceArtistNorm) {
       return null;
     }
 
-    const exactOriginals = candidates.filter((candidate) => {
+    const exactMatches = candidates.filter((candidate) => {
       const candidateVariant = detectVariantKind(
         candidate.title,
         candidate.album,
         candidate.variantKind
       );
-      if (candidateVariant !== 'original') {
+      if (candidateVariant === 'unofficial_clip' || candidateVariant !== sourceVariantKind) {
         return false;
       }
       return (
@@ -456,10 +420,13 @@ export class DefaultTrackResolver implements TrackResolver {
       );
     });
 
-    if (exactOriginals.length === 1 && exactOriginals[0]) {
+    if (exactMatches.length === 1 && exactMatches[0]) {
       return {
-        track: exactOriginals[0],
-        reason: '标准化曲名与艺人完全一致，且双方均为原版'
+        track: exactMatches[0],
+        reason:
+          sourceVariantKind === 'original'
+            ? '标准化曲名与艺人完全一致，且双方均为原版'
+            : `标准化曲名、艺人与正式版本类型 (${sourceVariantKind}) 完全一致，同版精准直配`
       };
     }
 
