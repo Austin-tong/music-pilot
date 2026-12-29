@@ -606,6 +606,11 @@ export class AppleMusicWebLoginManager {
         signal: abortController.signal
       });
     } catch (error) {
+      if (session.cleanupStarted || session.status !== 'waiting') {
+        // 启动途中已被取消（DELETE 断开）：严禁复活，直接返回取消态
+        await this.cleanupSessionResources(session);
+        return this.toPublicState(session);
+      }
       session.status = 'failed';
       session.message =
         error instanceof DomainError
@@ -674,6 +679,23 @@ export class AppleMusicWebLoginManager {
   async closeAll(): Promise<void> {
     const all = Array.from(this.sessions.values());
     await Promise.all(all.map((session) => this.cleanupSessionResources(session)));
+  }
+
+  /**
+   * 取消该用户全部网页登录会话（含仍在启动中的会话），用于 DELETE 断开连接。
+   * 启动中的会话会在启动完成后立即关闭浏览器句柄并保持取消态。
+   */
+  async cancelUserSessions(userId: string): Promise<void> {
+    const targets = Array.from(this.sessions.values()).filter(
+      (session) => session.userId === userId
+    );
+    for (const session of targets) {
+      if (session.status === 'waiting') {
+        session.status = 'expired';
+        session.message = '已断开连接，本次网页登录已取消';
+      }
+      await this.cleanupSessionResources(session);
+    }
   }
 
   private toPublicState(session: InternalWebLoginSession): AppleMusicWebLoginPublicState {

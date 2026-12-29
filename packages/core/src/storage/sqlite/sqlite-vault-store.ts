@@ -97,6 +97,7 @@ function toPlatformItem(row: typeof platformItems.$inferSelect): PlatformItem {
     variantKind: row.variantKind as VariantKind,
     syncStatus: row.syncStatus as SyncStatus,
     matchReason: row.matchReason,
+    targetAccountId: row.targetAccountId ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   };
@@ -464,6 +465,7 @@ export class SqliteVaultStore implements VaultStore {
             variantKind: parsed.variantKind,
             syncStatus: parsed.syncStatus,
             matchReason: parsed.matchReason ?? existing.matchReason,
+            targetAccountId: parsed.targetAccountId ?? existing.targetAccountId,
             updatedAt: now
           })
           .where(
@@ -518,6 +520,7 @@ export class SqliteVaultStore implements VaultStore {
           variantKind: parsed.variantKind,
           syncStatus: parsed.syncStatus,
           matchReason: parsed.matchReason,
+          targetAccountId: parsed.targetAccountId ?? null,
           createdAt: now,
           updatedAt: now
         })
@@ -877,8 +880,10 @@ export class SqliteVaultStore implements VaultStore {
             rawArtist: parsed.rawArtist,
             rawAlbum: parsed.rawAlbum,
             rawUrl: parsed.rawUrl,
+            variantKind: parsed.variantKind ?? existingTarget.variantKind,
             syncStatus: parsed.syncStatus,
             matchReason: parsed.matchReason ?? '手动换绑目标曲目',
+            targetAccountId: parsed.targetAccountId ?? existingTarget.targetAccountId,
             updatedAt: now
           })
           .where(
@@ -903,9 +908,10 @@ export class SqliteVaultStore implements VaultStore {
             rawArtist: parsed.rawArtist,
             rawAlbum: parsed.rawAlbum,
             rawUrl: parsed.rawUrl,
-            variantKind: 'original',
+            variantKind: parsed.variantKind ?? 'original',
             syncStatus: parsed.syncStatus,
             matchReason: parsed.matchReason ?? '手动换绑目标曲目',
+            targetAccountId: parsed.targetAccountId ?? null,
             createdAt: now,
             updatedAt: now
           })
@@ -1109,6 +1115,59 @@ export class SqliteVaultStore implements VaultStore {
       return toPlatformAccount(row);
     });
 
+    return tx.immediate();
+  }
+
+  /**
+   * 条件过期标记：仅当账号行仍存在且与快照（id / updatedAt / 凭据）完全一致时才置为 expired。
+   * 严禁重新插入已删除行，也严禁用旧凭据覆盖重连后的新凭据。
+   */
+  markAccountExpiredIfUnchanged(snapshot: DecryptedPlatformAccount): boolean {
+    const now = Date.now();
+    const tx = this.sqlite.transaction(() => {
+      const row = this.db
+        .select()
+        .from(platformAccounts)
+        .where(
+          and(
+            eq(platformAccounts.id, snapshot.id),
+            eq(platformAccounts.userId, snapshot.userId),
+            eq(platformAccounts.platform, snapshot.platform)
+          )
+        )
+        .get();
+      if (!row) {
+        return false;
+      }
+      if (row.updatedAt !== snapshot.updatedAt) {
+        return false;
+      }
+      let currentCredentials: string;
+      try {
+        currentCredentials = this.cipher.decrypt(row.encryptedCredentials);
+      } catch {
+        return false;
+      }
+      if (currentCredentials !== snapshot.credentials) {
+        return false;
+      }
+      if (row.status === 'expired') {
+        return true;
+      }
+      const updated = this.db
+        .update(platformAccounts)
+        .set({ status: 'expired', updatedAt: now })
+        .where(
+          and(
+            eq(platformAccounts.id, snapshot.id),
+            eq(platformAccounts.userId, snapshot.userId),
+            eq(platformAccounts.platform, snapshot.platform),
+            eq(platformAccounts.updatedAt, snapshot.updatedAt)
+          )
+        )
+        .run();
+      return updated.changes > 0;
+    });
     return tx.immediate();
   }
 

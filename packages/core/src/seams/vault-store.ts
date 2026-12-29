@@ -44,6 +44,8 @@ export interface LinkPlatformItemInput {
   variantKind?: VariantKind;
   syncStatus?: SyncStatus;
   matchReason?: string | null;
+  /** 目标条目（role === 'target'）投递时绑定的目标账号行主键；缺省为 null。 */
+  targetAccountId?: string | null;
   now?: number;
 }
 
@@ -57,6 +59,9 @@ export interface RebindTargetItemInput {
   rawAlbum?: string | null;
   rawUrl?: string | null;
   matchReason?: string | null;
+  variantKind?: VariantKind;
+  /** 换绑投递时绑定的目标账号行主键；缺省保留原值。 */
+  targetAccountId?: string | null;
   syncStatus?: SyncStatus;
   now?: number;
 }
@@ -144,6 +149,12 @@ export interface VaultStore {
   recordSyncEvent(input: RecordSyncEventInput): SyncEvent;
   listSyncEvents(input: ListSyncEventsInput): PagedResult<SyncEvent>;
   saveAccount(input: SaveAccountInput): PlatformAccount;
+  /**
+   * 条件更新：仅当目标账号行仍存在且与给定快照（id / updatedAt / 凭据）完全一致时，
+   * 才把该行标记为 expired。严禁重新插入已删除行，也严禁用旧凭据覆盖重连后的新凭据。
+   * 返回 true 表示本次确实完成了过期标记。
+   */
+  markAccountExpiredIfUnchanged?(snapshot: DecryptedPlatformAccount): boolean;
   getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
   listAccounts(userId: string): PlatformAccount[];
   deleteAccount?(userId: string, platform: PlatformId): boolean;

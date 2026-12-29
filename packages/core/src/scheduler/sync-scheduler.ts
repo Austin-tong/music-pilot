@@ -1,6 +1,12 @@
-import { AuthExpiredError, RateLimitedError } from '../domain/errors.js';
+import { AuthExpiredError, NotFoundError, RateLimitedError } from '../domain/errors.js';
 import type { PlatformId } from '../domain/types.js';
-import { sameSourceVersion, SourceChangedError, type BatchSyncResult, type SyncPipeline } from '../pipeline/sync-pipeline.js';
+import {
+  sameSourceVersion,
+  SourceChangedError,
+  TargetChangedError,
+  type BatchSyncResult,
+  type SyncPipeline
+} from '../pipeline/sync-pipeline.js';
 import type { SourceAdapter } from '../seams/source-adapter.js';
 import type { DecryptedPlatformAccount, VaultStore } from '../seams/vault-store.js';
 
@@ -339,6 +345,40 @@ export class SyncScheduler {
     });
   }
 
+  /**
+   * 仍绑定（未断开）但已 expired 的目标平台。
+   * 只要存在这样的目标，来源游标就严禁推进，直到用户重新授权并补投完成或主动 DELETE 断开。
+   */
+  private resolveBoundExpiredTargetPlatforms(): PlatformId[] {
+    const registered = this.syncPipeline.listTargetPlatforms();
+    const candidates =
+      this.configuredTargetPlatforms !== null
+        ? this.configuredTargetPlatforms.filter((platform) => registered.includes(platform))
+        : registered;
+
+    return candidates.filter((platform) => {
+      const targetAccount = this.vaultStore.getAccount(this.userId, platform);
+      return targetAccount !== null && targetAccount.status === 'expired';
+    });
+  }
+
+  /**
+   * 目标边界单独标记目标过期（条件更新），绝不触碰来源账号状态。
+   */
+  private markTargetExpiredConditionally(targetPlatform: PlatformId): void {
+    try {
+      const current = this.vaultStore.getAccount(this.userId, targetPlatform);
+      if (!current || current.status === 'expired') {
+        return;
+      }
+      if (typeof this.vaultStore.markAccountExpiredIfUnchanged === 'function') {
+        this.vaultStore.markAccountExpiredIfUnchanged(current);
+      }
+    } catch {
+      // 目标状态标记失败不得影响来源账号与本轮投递
+    }
+  }
+
   private async executeSourceTick(
     adapter: SourceAdapter,
     state: SourceSchedulerState,
@@ -394,39 +434,57 @@ export class SyncScheduler {
         }
         fetchedCount += page.items.length;
 
+        let anyTargetBlocked = false;
         if (page.items.length > 0) {
           const targetsToDeliver =
             connectedTargets.length > 0
               ? connectedTargets
               : this.configuredTargetPlatforms ?? [];
-          let anyAbortedByAuthExpired = false;
           for (const targetPlatform of targetsToDeliver) {
-            const batch = await this.syncPipeline.ingestAndSync(this.userId, page.items, {
-              sourceSnapshot: account,
-              targetPlatform,
-              allowAgentFallback: this.allowAgentFallback,
-              maxAgentTurns: this.maxAgentTurns
-            });
-            batches.push(batch);
-            if (batch.abortedByAuthExpired) {
-              // 单目标授权失效仅冻结源游标，仍继续向其他已连接目标投递
-              anyAbortedByAuthExpired = true;
+            try {
+              const batch = await this.syncPipeline.ingestAndSync(this.userId, page.items, {
+                sourceSnapshot: account,
+                targetPlatform,
+                allowAgentFallback: this.allowAgentFallback,
+                maxAgentTurns: this.maxAgentTurns
+              });
+              batches.push(batch);
+              if (batch.abortedByAuthExpired || batch.abortedByTargetChanged) {
+                // 单目标授权失效/绑定变更仅冻结源游标，仍继续向其他已连接目标投递
+                anyTargetBlocked = true;
+              }
+            } catch (error) {
+              if (error instanceof SourceChangedError) {
+                throw error;
+              }
+              if (error instanceof AuthExpiredError) {
+                // 目标边界单独处理：仅标记该目标 expired，绝不影响来源账号状态
+                this.markTargetExpiredConditionally(targetPlatform);
+                anyTargetBlocked = true;
+                continue;
+              }
+              if (error instanceof TargetChangedError || error instanceof NotFoundError) {
+                // 目标在投递期间被断开或换绑：零写入丢弃，冻结源游标
+                anyTargetBlocked = true;
+                continue;
+              }
+              throw error;
             }
           }
+        }
 
-          // 任意目标平台 AuthExpired 熔断时保留源游标，避免丢歌
-          if (anyAbortedByAuthExpired) {
-            state.lastErrorCode = 'TARGET_AUTH_EXPIRED';
-            state.nextRunAt = this.now() + this.intervalMs;
-            return this.emitTick({
-              platform,
-              status: 'failed',
-              fetchedCount,
-              batches,
-              cursorUpdated,
-              nextRunAt: state.nextRunAt
-            });
-          }
+        // 存在仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进来源游标，避免漏歌
+        if (anyTargetBlocked || this.resolveBoundExpiredTargetPlatforms().length > 0) {
+          state.lastErrorCode = 'TARGET_AUTH_EXPIRED';
+          state.nextRunAt = this.now() + this.intervalMs;
+          return this.emitTick({
+            platform,
+            status: 'failed',
+            fetchedCount,
+            batches,
+            cursorUpdated,
+            nextRunAt: state.nextRunAt
+          });
         }
 
         if (page.nextCursor !== null && (page.nextCursor !== cursor || page.credentialsForStorage)) {

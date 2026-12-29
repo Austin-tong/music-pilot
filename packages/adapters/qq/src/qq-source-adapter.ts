@@ -322,7 +322,8 @@ export class QqMusicSourceAdapter implements SourceAdapter {
       }
       return {
         valid: true,
-        accountLabel: page.nickname || credentials.nickname || page.userId,
+        // 绝不回传完整平台账号 ID：无昵称时返回 null
+        accountLabel: page.nickname || credentials.nickname || null,
         expiresAt: credentials.expiresAt ?? null
       };
     } catch (error) {

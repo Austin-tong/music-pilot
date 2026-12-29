@@ -130,6 +130,8 @@ interface WebLoginResponseBody {
 }
 
 interface ImportHistoryResponseBody {
+  status?: string;
+  aborted?: boolean;
   importedCount: number;
   hasMore: boolean;
   nextCursor: string | null;
@@ -586,10 +588,11 @@ describe('Phase 1b 后端多目标调度与三平台契约', () => {
       logger: false
     });
 
+    // 首页不带 importSessionId：服务端签发不透明会话 ID，绝不回显外部伪造 ID
     const neRes = await app.inject({
       method: 'POST',
       url: '/v1/connections/netease/import-history',
-      payload: { range: '3m', cursor: '1', importSessionId: 'ne-sess-1', pageSize: 1 }
+      payload: { range: '3m', cursor: '1', pageSize: 1 }
     });
     expect(neRes.statusCode).toBe(200);
     const neBody = neRes.json<ImportHistoryResponseBody>();
@@ -597,15 +600,44 @@ describe('Phase 1b 后端多目标调度与三平台契约', () => {
       importedCount: 1,
       hasMore: true,
       nextCursor: '2',
-      importSessionId: 'ne-sess-1',
       usedFallback: true
     });
     expect(neBody.batch?.targetPlatform).toBe('spotify');
+    expect(typeof neBody.importSessionId).toBe('string');
+    expect(neBody.importSessionId).not.toBe('ne-sess-1');
+
+    // 持服务端签发的会话 ID 续页：正常导入
+    const neNextRes = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/netease/import-history',
+      payload: { range: '3m', cursor: '2', importSessionId: neBody.importSessionId, pageSize: 1 }
+    });
+    expect(neNextRes.statusCode).toBe(200);
+    expect(neNextRes.json<ImportHistoryResponseBody>()).toMatchObject({
+      importedCount: 1,
+      hasMore: true
+    });
+
+    // 伪造的 importSessionId：零拉取零写入，直接中止
+    const neForgedRes = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/netease/import-history',
+      payload: { range: '3m', cursor: '1', importSessionId: 'ne-sess-1', pageSize: 1 }
+    });
+    expect(neForgedRes.statusCode).toBe(200);
+    expect(neForgedRes.json<ImportHistoryResponseBody>()).toMatchObject({
+      status: 'aborted',
+      aborted: true,
+      importedCount: 0,
+      hasMore: false,
+      nextCursor: null,
+      importSessionId: null
+    });
 
     const qqRes = await app.inject({
       method: 'POST',
       url: '/v1/connections/qq/import-history',
-      payload: { range: '3m', cursor: '0', importSessionId: 'qq-sess-1', pageSize: 1 }
+      payload: { range: '3m', cursor: '0', pageSize: 1 }
     });
     expect(qqRes.statusCode).toBe(200);
     const qqBody = qqRes.json<ImportHistoryResponseBody>();
@@ -613,10 +645,27 @@ describe('Phase 1b 后端多目标调度与三平台契约', () => {
       importedCount: 1,
       hasMore: true,
       nextCursor: '1',
-      importSessionId: 'qq-sess-1',
       usedFallback: true
     });
     expect(qqBody.batch?.targetPlatform).toBe('spotify');
+    expect(typeof qqBody.importSessionId).toBe('string');
+    expect(qqBody.importSessionId).not.toBe('qq-sess-1');
+
+    // QQ 伪造会话同样零拉取零写入
+    const qqForgedRes = await app.inject({
+      method: 'POST',
+      url: '/v1/connections/qq/import-history',
+      payload: { range: '3m', cursor: '0', importSessionId: 'qq-sess-1', pageSize: 1 }
+    });
+    expect(qqForgedRes.statusCode).toBe(200);
+    expect(qqForgedRes.json<ImportHistoryResponseBody>()).toMatchObject({
+      status: 'aborted',
+      aborted: true,
+      importedCount: 0,
+      hasMore: false,
+      nextCursor: null,
+      importSessionId: null
+    });
 
     await app.close();
     vaultStore.close();

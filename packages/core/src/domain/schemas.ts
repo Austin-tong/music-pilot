@@ -87,6 +87,8 @@ export const linkPlatformItemInputSchema = z.object({
   variantKind: variantKindSchema.default('original'),
   syncStatus: syncStatusSchema.default('pending'),
   matchReason: nullableText,
+  /** 目标条目投递时绑定的目标账号行主键；来源条目与历史数据为 null。 */
+  targetAccountId: nullableText,
   now: z.number().int().nonnegative().optional()
 });
 
@@ -100,6 +102,9 @@ export const rebindTargetItemInputSchema = z.object({
   rawAlbum: nullableText,
   rawUrl: nullableText,
   matchReason: nullableText,
+  variantKind: variantKindSchema.optional(),
+  /** 换绑投递时绑定的目标账号行主键；缺省表示保留原值。 */
+  targetAccountId: nullableText,
   syncStatus: syncStatusSchema.default('synced'),
   now: z.number().int().nonnegative().optional()
 });

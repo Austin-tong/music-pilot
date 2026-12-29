@@ -535,6 +535,11 @@ export class QqMusicWebLoginManager {
         signal: abortController.signal
       });
     } catch (error) {
+      if (session.cleanupStarted || session.status !== 'waiting') {
+        // 启动途中已被取消（DELETE 断开）：严禁复活，直接返回取消态
+        await this.cleanupSessionResources(session);
+        return this.toPublicState(session);
+      }
       session.status = 'failed';
       session.message =
         error instanceof DomainError

@@ -9,6 +9,7 @@ import {
   ConflictError,
   sameSourceVersion,
   SourceChangedError,
+  TargetChangedError,
   DomainError,
   EntitlementDeniedError,
   NotFoundError,
@@ -173,6 +174,8 @@ interface QishuiRecoveryEntry {
 
 interface QishuiImportSessionEntry {
   userId: string;
+  /** 会话绑定的来源平台（汽水 / QQ / 网易云）。 */
+  platform: PlatformId;
   accountId: string;
   epoch: number;
   expiresAt: number;
@@ -386,13 +389,28 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   const qrPollInFlight = new Map<string, Promise<{ statusCode: number; body: unknown }>>();
   const qishuiRecoveryTokens = new Map<string, QishuiRecoveryEntry>();
   const qishuiImportSessions = new Map<string, QishuiImportSessionEntry>();
-  const qishuiUserEpochs = new Map<string, number>();
-  const getQishuiEpoch = (userId: string): number => qishuiUserEpochs.get(userId) ?? 0;
-  const bumpQishuiEpoch = (userId: string): number => {
-    const next = getQishuiEpoch(userId) + 1;
-    qishuiUserEpochs.set(userId, next);
+  /**
+   * 按 (userId, platform) 维护的单调递增连接代次。
+   * 空绑定 DELETE 同样递增；任何在途连接请求必须在首次 await 前捕获代次，
+   * 并在每个 await 之后及落库/登记会话之前复核，失配即丢弃旧结果、拒绝写入。
+   */
+  const userPlatformEpochs = new Map<string, number>();
+  const platformEpochKey = (userId: string, platform: PlatformId): string =>
+    `${userId}:${platform}`;
+  const getPlatformEpoch = (userId: string, platform: PlatformId): number =>
+    userPlatformEpochs.get(platformEpochKey(userId, platform)) ?? 0;
+  const bumpPlatformEpoch = (userId: string, platform: PlatformId): number => {
+    const next = getPlatformEpoch(userId, platform) + 1;
+    userPlatformEpochs.set(platformEpochKey(userId, platform), next);
     return next;
   };
+  const isPlatformEpochUnchanged = (
+    userId: string,
+    platform: PlatformId,
+    expectedEpoch: number
+  ): boolean => getPlatformEpoch(userId, platform) === expectedEpoch;
+  const getQishuiEpoch = (userId: string): number => getPlatformEpoch(userId, 'qishui');
+  const bumpQishuiEpoch = (userId: string): number => bumpPlatformEpoch(userId, 'qishui');
   const qishuiRecoverySweepTimer = setInterval(() => {
     const now = Date.now();
     sweepExpiredQishuiRecoveryTokens(now);
@@ -426,6 +444,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (!context.isStillActive()) {
           return false;
         }
+        const startEpoch = getPlatformEpoch(userId, 'qq');
         const latest = deps.vaultStore.getAccount(userId, 'qq');
         const initial = context.initialSnapshot;
         const unchanged =
@@ -470,6 +489,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (!context.isStillActive()) {
           return false;
         }
+        if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+          return false;
+        }
         const recheck = deps.vaultStore.getAccount(userId, 'qq');
         const stillUnchanged =
           initial === null
@@ -491,6 +513,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           lastVerifiedAt: now,
           now
         });
+        bumpPlatformEpoch(userId, 'qq');
         deps.syncScheduler?.resumeSource('qq');
         return true;
       }
@@ -528,12 +551,41 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
     }
     await Promise.all(ids.map((id) => appleMusicWebLoginManager.cancelSession(userId, id)));
+    // 同时取消仍在启动中的会话（DELETE 可能发生在 startSession 的 await 期间）
+    if (typeof appleMusicWebLoginManager.cancelUserSessions === 'function') {
+      await appleMusicWebLoginManager.cancelUserSessions(userId);
+    }
   };
   const resolveConnectedTargetPlatforms = (userId: string): PlatformId[] => {
     return deps.syncPipeline.listTargetPlatforms().filter((platform) => {
       const account = deps.vaultStore.getAccount(userId, platform);
       return account !== null && account.status === 'connected';
     });
+  };
+  /**
+   * 仍绑定（未断开）但已 expired 的目标平台；存在时严禁推进来源游标。
+   */
+  const resolveBoundExpiredTargetPlatforms = (userId: string): PlatformId[] => {
+    return deps.syncPipeline.listTargetPlatforms().filter((platform) => {
+      const account = deps.vaultStore.getAccount(userId, platform);
+      return account !== null && account.status === 'expired';
+    });
+  };
+  /**
+   * 目标边界单独标记目标过期（条件更新），绝不触碰来源账号状态。
+   */
+  const markTargetExpiredConditionally = (userId: string, platform: PlatformId): void => {
+    try {
+      const current = deps.vaultStore.getAccount(userId, platform);
+      if (!current || current.status === 'expired') {
+        return;
+      }
+      if (typeof deps.vaultStore.markAccountExpiredIfUnchanged === 'function') {
+        deps.vaultStore.markAccountExpiredIfUnchanged(current);
+      }
+    } catch {
+      // 目标状态标记失败不得影响来源绑定与本轮投递
+    }
   };
   const neteaseQrClient = deps.neteaseQrClient ?? new NeteaseQrLoginClient();
   const registeredNetease = sourceAdapters.get('netease');
@@ -590,6 +642,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (!context.isStillActive()) {
           return false;
         }
+        const startEpoch = getPlatformEpoch(userId, 'apple_music');
         const latest = deps.vaultStore.getAccount(userId, 'apple_music');
         const initial = context.initialSnapshot;
         const unchanged =
@@ -600,6 +653,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
               latest.updatedAt === initial.updatedAt &&
               latest.credentials === initial.credentials;
         if (!unchanged) {
+          return false;
+        }
+        if (!isPlatformEpochUnchanged(userId, 'apple_music', startEpoch)) {
           return false;
         }
         const now = Date.now();
@@ -613,6 +669,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           lastVerifiedAt: now,
           now
         });
+        bumpPlatformEpoch(userId, 'apple_music');
         return true;
       }
     });
@@ -1275,6 +1332,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
   }
 
+  /** DELETE 断开时清除该用户（可选限定平台）的全部历史导入会话。 */
+  function clearUserImportSessions(userId: string, platform?: PlatformId) {
+    for (const [id, entry] of qishuiImportSessions.entries()) {
+      if (entry.userId === userId && (platform === undefined || entry.platform === platform)) {
+        qishuiImportSessions.delete(id);
+      }
+    }
+  }
+
   function clearQishuiUserMemorySessions(userId: string) {
     for (const [sessionId, entry] of qrSessions.entries()) {
       if (entry.userId === userId) {
@@ -1287,13 +1353,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
     }
     for (const [id, entry] of qishuiImportSessions.entries()) {
-      if (entry.userId === userId) {
+      if (entry.userId === userId && entry.platform === 'qishui') {
         qishuiImportSessions.delete(id);
       }
     }
   }
 
   function issueQishuiImportSession(userId: string, accountId: string, epoch: number): string {
+    return issueImportSession(userId, 'qishui', accountId, epoch);
+  }
+
+  /**
+   * 签发绑定 (userId, platform, accountId, epoch) 的服务端不透明历史导入会话。
+   * 容量有界（单用户与全局上限）且带 TTL；绝不回显调用方自带的伪造 ID。
+   */
+  function issueImportSession(
+    userId: string,
+    platform: PlatformId,
+    accountId: string,
+    epoch: number
+  ): string {
     const now = Date.now();
     sweepExpiredQishuiImportSessions(now);
 
@@ -1321,11 +1400,42 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const importSessionId = randomBytes(18).toString('base64url');
     qishuiImportSessions.set(importSessionId, {
       userId,
+      platform,
       accountId,
       epoch,
       expiresAt: now + QISHUI_IMPORT_SESSION_TTL_MS
     });
     return importSessionId;
+  }
+
+  /**
+   * 校验历史导入会话是否仍然绑定当前 (userId, platform, accountId, epoch)。
+   * 任何不匹配（伪造 ID / 换绑 / DELETE 重连 / 过期）均返回 false，调用方必须中止且零拉取零写入。
+   */
+  function validateImportSession(
+    importSessionId: string,
+    userId: string,
+    platform: PlatformId,
+    accountId: string,
+    epoch: number
+  ): boolean {
+    const now = Date.now();
+    sweepExpiredQishuiImportSessions(now);
+    const entry = qishuiImportSessions.get(importSessionId);
+    if (!entry) {
+      return false;
+    }
+    if (entry.expiresAt <= now) {
+      qishuiImportSessions.delete(importSessionId);
+      return false;
+    }
+    if (entry.userId !== userId || entry.platform !== platform) {
+      return false;
+    }
+    if (entry.accountId !== accountId || entry.epoch !== epoch) {
+      return false;
+    }
+    return true;
   }
 
   function issueQishuiRecoveryToken(
@@ -1924,6 +2034,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         !sourceSnapshot ||
         sourceSnapshot.status !== 'connected' ||
         sessionEntry.userId !== userId ||
+        sessionEntry.platform !== 'qishui' ||
         sessionEntry.accountId !== sourceSnapshot.id ||
         sessionEntry.epoch !== startEpoch
       ) {
@@ -2032,8 +2143,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const syncBatches = [];
     if (selectedItems.length > 0) {
-      try {
-        for (const targetPlatform of targetPlatforms) {
+      for (const targetPlatform of targetPlatforms) {
+        try {
           const result = await deps.syncPipeline.ingestAndSync(userId, selectedItems, {
             sourceSnapshot,
             targetPlatform,
@@ -2042,13 +2153,22 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             maxAgentTurns: body.maxAgentTurns
           });
           syncBatches.push(result);
+        } catch (error) {
+          if (error instanceof SourceChangedError) {
+            qishuiImportSessions.delete(activeImportSessionId);
+            return reply.send(buildAbortedImportResponse(filterMode));
+          }
+          if (error instanceof AuthExpiredError) {
+            // 目标边界单独处理：仅标记该目标过期，绝不影响来源绑定
+            markTargetExpiredConditionally(userId, targetPlatform);
+            continue;
+          }
+          if (error instanceof TargetChangedError || error instanceof NotFoundError) {
+            // 目标在投递期间被断开或换绑：零写入丢弃
+            continue;
+          }
+          throw error;
         }
-      } catch (error) {
-        if (error instanceof SourceChangedError) {
-          qishuiImportSessions.delete(activeImportSessionId);
-          return reply.send(buildAbortedImportResponse(filterMode));
-        }
-        throw error;
       }
     }
 
@@ -2073,6 +2193,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // QQ 音乐直连校验与加密落盘（换绑不同 uin 清空旧游标并立即重建新基线；防覆盖并发新凭据）
   app.post('/v1/connections/qq', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'qq');
     const body = parseOrThrow(qqConnectRequestSchema.safeParse(request.body));
     const extracted = body.cookie ? extractQqCookieFields(body.cookie) : { uin: null, qmKeyst: null };
     const rawUin = body.uin ?? extracted.uin;
@@ -2111,6 +2233,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     };
 
     const checkResult = await qqSourceAdapter.checkAuth(probeAccount);
+    if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'QQ 音乐连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
     if (!checkResult.valid) {
       return sendError(
         reply,
@@ -2138,6 +2268,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         '检测到并发更新的 QQ 音乐凭据，本次连接未覆盖最新凭据'
       );
     }
+    if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'QQ 音乐连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
 
     const prevCreds = latest ? parseQqCredentials(latest.credentials) : null;
     const prevUserId = prevCreds ? normalizeQqUin(prevCreds.platformUserId ?? prevCreds.uin) : null;
@@ -2155,6 +2293,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    bumpPlatformEpoch(userId, 'qq');
 
     let baselineEstablished = keepCursor !== null;
     if (!keepCursor) {
@@ -2164,6 +2303,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
           const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
           if (
+            isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
             afterBaseline &&
             afterBaseline.id === saved.id &&
             afterBaseline.updatedAt === saved.updatedAt &&
@@ -2208,6 +2348,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startEpoch = getPlatformEpoch(userId, 'qq');
 
     let valid = false;
     let accountLabel: string | null = null;
@@ -2220,6 +2361,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         throw error;
       }
       valid = false;
+    }
+
+    if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      const latestAfterEpoch = deps.vaultStore.getAccount(userId, 'qq');
+      return reply.send({
+        valid: latestAfterEpoch?.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        connection: latestAfterEpoch ? toPublicConnection(latestAfterEpoch) : null
+      });
     }
 
     const latest = deps.vaultStore.getAccount(userId, 'qq');
@@ -2277,6 +2428,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 断开当前 QQ 音乐连接（清空凭据与游标、作废扫码与网页登录会话；绝不删除 Vault 歌曲）
   app.delete('/v1/connections/qq', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 空绑定 DELETE 同样递增代次，阻断任何在途连接请求复活绑定
+    bumpPlatformEpoch(userId, 'qq');
+    clearUserImportSessions(userId, 'qq');
     const existing = deps.vaultStore.getAccount(userId, 'qq');
     if (!deps.vaultStore.deleteAccount) {
       if (existing) {
@@ -2304,7 +2458,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 启动 QQ 音乐桌面端一键网页登录（自动拉起持久化浏览器并监听 CDP 捕获凭证）
   app.post('/v1/connections/qq/web-login/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获代次；启动途中若发生 DELETE，启动完成后立即关闭句柄并返回取消态
+    const startEpoch = getPlatformEpoch(userId, 'qq');
     const state = await qqWebLoginManager.startSession(userId);
+    if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      const cancelled = await qqWebLoginManager.cancelSession(userId, state.sessionId);
+      return reply.send(cancelled ?? { ...state, status: 'expired' });
+    }
     return reply.send(state);
   });
 
@@ -2343,6 +2503,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 显式分批导入 QQ 音乐历史「我喜欢」
   app.post('/v1/connections/qq/import-history', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'qq');
     const body = parseOrThrow(qqImportHistorySchema.safeParse(request.body ?? {}));
 
     const account = deps.vaultStore.getAccount(userId, 'qq');
@@ -2355,6 +2517,41 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     if (account.status !== 'connected') {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', 'QQ 音乐账号当前未处于已连接状态');
     }
+
+    const sourceSnapshot = account;
+    const buildAbortedImportResponse = () => ({
+      status: 'aborted',
+      aborted: true,
+      offset: body.offset ?? null,
+      limit: body.limit ?? body.pageSize,
+      importedCount: 0,
+      filterMode: 'all' as const,
+      usedFallback: false,
+      nextCursor: null,
+      hasMore: false,
+      total: null,
+      importSessionId: null,
+      batch: null,
+      batches: [],
+      message: 'QQ 音乐绑定已变更或已断开，已中止本次历史导入'
+    });
+
+    // 续页会话必须绑定当前 (userId, platform, accountId, epoch)；伪造或失效一律零拉取零写入
+    if (body.importSessionId) {
+      if (
+        !validateImportSession(
+          body.importSessionId,
+          userId,
+          'qq',
+          sourceSnapshot.id,
+          startEpoch
+        )
+      ) {
+        return reply.send(buildAbortedImportResponse());
+      }
+    }
+    const activeImportSessionId =
+      body.importSessionId ?? issueImportSession(userId, 'qq', sourceSnapshot.id, startEpoch);
 
     const registeredTargets = deps.syncPipeline.listTargetPlatforms();
     let targetPlatforms: PlatformId[];
@@ -2388,6 +2585,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       body.cursor && /^\d+$/.test(body.cursor) ? Number(body.cursor) : undefined;
     const offset = body.offset ?? cursorOffset ?? (body.page - 1) * limit;
     const batch = await qqSourceAdapter.fetchAllLikes(account, { offset, limit });
+
+    // 取页期间若发生 DELETE / 换绑，立即中止且零写入
+    const afterFetch = deps.vaultStore.getAccount(userId, 'qq');
+    if (
+      !isPlatformEpochUnchanged(userId, 'qq', startEpoch) ||
+      !sameSourceVersion(sourceSnapshot, afterFetch)
+    ) {
+      qishuiImportSessions.delete(activeImportSessionId);
+      return reply.send(buildAbortedImportResponse());
+    }
+
     const filtered = filterHistoryItems(batch.items, {
       range: body.range,
       since: body.since,
@@ -2399,17 +2607,38 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const syncBatches = [];
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
-        const result = await deps.syncPipeline.ingestAndSync(userId, filtered.selectedItems, {
-          targetPlatform,
-          dryRun: body.dryRun,
-          allowAgentFallback: body.allowAgentFallback,
-          maxAgentTurns: body.maxAgentTurns
-        });
-        syncBatches.push(result);
+        try {
+          const result = await deps.syncPipeline.ingestAndSync(userId, filtered.selectedItems, {
+            sourceSnapshot,
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          });
+          syncBatches.push(result);
+        } catch (error) {
+          if (error instanceof SourceChangedError) {
+            qishuiImportSessions.delete(activeImportSessionId);
+            return reply.send(buildAbortedImportResponse());
+          }
+          if (error instanceof AuthExpiredError) {
+            // 目标边界单独处理：仅标记该目标过期，绝不影响来源绑定
+            markTargetExpiredConditionally(userId, targetPlatform);
+            continue;
+          }
+          if (error instanceof TargetChangedError || error instanceof NotFoundError) {
+            // 目标在投递期间被断开或换绑：零写入丢弃
+            continue;
+          }
+          throw error;
+        }
       }
     }
 
-    const activeImportSessionId = body.importSessionId ?? null;
+    if (!batch.hasMore) {
+      qishuiImportSessions.delete(activeImportSessionId);
+    }
+
     return reply.send({
       offset: batch.offset,
       limit: batch.limit,
@@ -2465,6 +2694,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           credentials: beforeAccount.credentials
         }
       : null;
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'qq');
 
     const work = (async () => {
       const poll = await qqQrClient.pollQrLogin(entry.session);
@@ -2491,6 +2722,18 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
 
       qqQrSessions.delete(params.sessionId);
+
+      // 扫码期间若发生 DELETE / 换绑，严禁复活绑定
+      if (!isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+        const latestAfterEpoch = deps.vaultStore.getAccount(userId, 'qq');
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: 'QQ 音乐连接状态已变更（已断开或重新绑定），本次扫码未保存',
+          baselineEstablished: false,
+          account: latestAfterEpoch ? toPublicConnection(latestAfterEpoch) : null
+        };
+      }
 
       // 慢确认落盘前重读，不得覆盖并发直连写入的新凭据
       const latest = deps.vaultStore.getAccount(userId, 'qq');
@@ -2524,6 +2767,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         lastVerifiedAt: now,
         now
       });
+      bumpPlatformEpoch(userId, 'qq');
 
       let baselineEstablished = false;
       try {
@@ -2532,6 +2776,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
           const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
           if (
+            isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
             afterBaseline &&
             afterBaseline.id === account.id &&
             afterBaseline.updatedAt === account.updatedAt &&
@@ -2627,6 +2872,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       });
     }
 
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'netease');
+
     const work = (async () => {
       const poll = await neteaseQrClient.pollQrLogin(entry.session);
       if (poll.status === 'waiting') {
@@ -2636,8 +2884,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           retryAfterMs: poll.retryAfterMs ?? null,
           cooling: poll.cooling ?? false
         };
-      }
-      if (poll.status === 'scanned') {
+      }      if (poll.status === 'scanned') {
         return {
           status: 'scanned',
           message: poll.message
@@ -2697,6 +2944,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
 
       const latest = deps.vaultStore.getAccount(userId, 'netease');
+      // 扫码期间若发生 DELETE / 换绑，严禁复活绑定
+      if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+        return {
+          status: 'confirmed',
+          stale: true,
+          message: '网易云连接状态已变更（已断开或重新绑定），本次扫码未保存',
+          baselineEstablished: false,
+          accountLabel: identity.nickname || null,
+          account: latest ? toPublicConnection(latest) : null
+        };
+      }
       if (
         (latest?.id ?? null) !== snapshotId ||
         (latest?.updatedAt ?? null) !== snapshotUpdatedAt ||
@@ -2707,7 +2965,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           stale: true,
           message: '账号已在其他请求中更新，已忽略过期扫码写回',
           baselineEstablished: false,
-          accountLabel: identity.nickname || identity.uid,
+          accountLabel: identity.nickname || null,
           account: latest ? toPublicConnection(latest) : null
         };
       }
@@ -2723,6 +2981,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         lastVerifiedAt: now,
         now
       });
+      bumpPlatformEpoch(userId, 'netease');
 
       deps.syncScheduler?.resumeSource('netease');
 
@@ -2730,7 +2989,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         status: 'confirmed',
         message: poll.message,
         baselineEstablished,
-        accountLabel: identity.nickname || identity.uid,
+        accountLabel: identity.nickname || null,
         account: toPublicConnection(account)
       };
     })();
@@ -2747,9 +3006,19 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 直接导入网易云 Cookie 与 bridgeBaseUrl 并校验落盘（响应绝不回显 cookie）
   app.post('/v1/connections/netease', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'netease');
     const body = parseOrThrow(neteaseConnectRequestSchema.safeParse(request.body));
     const bridgeBaseUrl = normalizeBridgeBaseUrl(body.bridgeBaseUrl ?? DEFAULT_NETEASE_BRIDGE_URL);
     const identity = await neteaseSourceAdapter.verifyCookie(body.cookie, bridgeBaseUrl);
+    if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        '网易云连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
     const now = Date.now();
     const existing = deps.vaultStore.getAccount(userId, 'netease');
     const existingUid = existing
@@ -2784,11 +3053,28 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       };
       try {
         const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+        if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+          return sendError(
+            reply,
+            409,
+            'CONFLICT',
+            '网易云连接状态已变更（已断开或重新绑定），本次连接未保存'
+          );
+        }
         cursorToSave = baseline.nextCursor;
         baselineEstablished = true;
       } catch {
         // 基线拉取失败不影响已建立的加密连接，且换绑新 UID 时绝不保留旧游标
       }
+    }
+
+    if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        '网易云连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
     }
 
     const account = deps.vaultStore.saveAccount({
@@ -2801,12 +3087,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       lastVerifiedAt: now,
       now
     });
+    bumpPlatformEpoch(userId, 'netease');
 
     deps.syncScheduler?.resumeSource('netease');
 
     return reply.send({
       connection: toPublicConnection(account),
-      accountLabel: identity.nickname || identity.uid,
+      accountLabel: identity.nickname || null,
       baselineEstablished
     });
   });
@@ -2822,6 +3109,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startEpoch = getPlatformEpoch(userId, 'netease');
 
     let valid = false;
     let accountLabel: string | null = null;
@@ -2834,6 +3122,19 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         throw error;
       }
       valid = false;
+    }
+
+    if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+      const latestAfterEpoch = deps.vaultStore.getAccount(userId, 'netease');
+      return reply.send({
+        platform: 'netease',
+        status: latestAfterEpoch?.status ?? 'disconnected',
+        valid: latestAfterEpoch?.status === 'connected',
+        stale: true,
+        lastVerifiedAt: latestAfterEpoch?.lastVerifiedAt ?? null,
+        accountLabel: null,
+        connection: latestAfterEpoch ? toPublicConnection(latestAfterEpoch) : null
+      });
     }
 
     const latest = deps.vaultStore.getAccount(userId, 'netease');
@@ -2903,6 +3204,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 断开当前网易云连接（清空凭据与游标、作废待确认扫码会话；绝不删除 Vault 歌曲）
   app.delete('/v1/connections/netease', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 空绑定 DELETE 同样递增代次，阻断任何在途连接请求复活绑定
+    bumpPlatformEpoch(userId, 'netease');
+    clearUserImportSessions(userId, 'netease');
     const existing = deps.vaultStore.getAccount(userId, 'netease');
     if (!deps.vaultStore.deleteAccount) {
       if (existing) {
@@ -2928,6 +3232,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 显式分批导入网易云历史「我喜欢」
   app.post('/v1/connections/netease/import-history', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'netease');
     const body = parseOrThrow(neteaseImportHistorySchema.safeParse(request.body ?? {}));
 
     const account = deps.vaultStore.getAccount(userId, 'netease');
@@ -2940,6 +3246,41 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     if (account.status !== 'connected') {
       throw new DomainError('ACCOUNT_NOT_CONNECTED', '网易云音乐账号当前未处于已连接状态');
     }
+
+    const sourceSnapshot = account;
+    const buildAbortedImportResponse = () => ({
+      status: 'aborted',
+      aborted: true,
+      page: body.page,
+      pageSize: body.pageSize,
+      importedCount: 0,
+      filterMode: 'all' as const,
+      usedFallback: false,
+      nextCursor: null,
+      hasMore: false,
+      total: null,
+      importSessionId: null,
+      batch: null,
+      batches: [],
+      message: '网易云绑定已变更或已断开，已中止本次历史导入'
+    });
+
+    // 续页会话必须绑定当前 (userId, platform, accountId, epoch)；伪造或失效一律零拉取零写入
+    if (body.importSessionId) {
+      if (
+        !validateImportSession(
+          body.importSessionId,
+          userId,
+          'netease',
+          sourceSnapshot.id,
+          startEpoch
+        )
+      ) {
+        return reply.send(buildAbortedImportResponse());
+      }
+    }
+    const activeImportSessionId =
+      body.importSessionId ?? issueImportSession(userId, 'netease', sourceSnapshot.id, startEpoch);
 
     const registeredTargets = deps.syncPipeline.listTargetPlatforms();
     let targetPlatforms: PlatformId[];
@@ -2975,6 +3316,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       effectivePage,
       body.pageSize
     );
+
+    // 取页期间若发生 DELETE / 换绑，立即中止且零写入
+    const afterFetch = deps.vaultStore.getAccount(userId, 'netease');
+    if (
+      !isPlatformEpochUnchanged(userId, 'netease', startEpoch) ||
+      !sameSourceVersion(sourceSnapshot, afterFetch)
+    ) {
+      qishuiImportSessions.delete(activeImportSessionId);
+      return reply.send(buildAbortedImportResponse());
+    }
+
     const filtered = filterHistoryItems(batch.items, {
       range: body.range,
       since: body.since,
@@ -2986,17 +3338,38 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const syncBatches = [];
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
-        const result = await deps.syncPipeline.ingestAndSync(userId, filtered.selectedItems, {
-          targetPlatform,
-          dryRun: body.dryRun,
-          allowAgentFallback: body.allowAgentFallback,
-          maxAgentTurns: body.maxAgentTurns
-        });
-        syncBatches.push(result);
+        try {
+          const result = await deps.syncPipeline.ingestAndSync(userId, filtered.selectedItems, {
+            sourceSnapshot,
+            targetPlatform,
+            dryRun: body.dryRun,
+            allowAgentFallback: body.allowAgentFallback,
+            maxAgentTurns: body.maxAgentTurns
+          });
+          syncBatches.push(result);
+        } catch (error) {
+          if (error instanceof SourceChangedError) {
+            qishuiImportSessions.delete(activeImportSessionId);
+            return reply.send(buildAbortedImportResponse());
+          }
+          if (error instanceof AuthExpiredError) {
+            // 目标边界单独处理：仅标记该目标过期，绝不影响来源绑定
+            markTargetExpiredConditionally(userId, targetPlatform);
+            continue;
+          }
+          if (error instanceof TargetChangedError || error instanceof NotFoundError) {
+            // 目标在投递期间被断开或换绑：零写入丢弃
+            continue;
+          }
+          throw error;
+        }
       }
     }
 
-    const activeImportSessionId = body.importSessionId ?? null;
+    if (!batch.hasMore) {
+      qishuiImportSessions.delete(activeImportSessionId);
+    }
+
     return reply.send({
       page: effectivePage,
       pageSize: body.pageSize,
@@ -3015,6 +3388,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 断开当前 Apple Music 连接（清空凭据与游标、取消挂起网页登录会话；绝不删除 Vault 歌曲）
   app.delete('/v1/connections/apple-music', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 空绑定 DELETE 同样递增代次，阻断任何在途连接请求复活绑定
+    bumpPlatformEpoch(userId, 'apple_music');
     const existing = deps.vaultStore.getAccount(userId, 'apple_music');
     if (!deps.vaultStore.deleteAccount) {
       if (existing) {
@@ -3040,7 +3415,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 启动 Apple Music 一键网页登录（自动拉起本机浏览器并监听 CDP 捕获凭证）
   app.post('/v1/connections/apple-music/web-login/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获代次；启动途中若发生 DELETE，启动完成后立即关闭句柄并返回取消态
+    const startEpoch = getPlatformEpoch(userId, 'apple_music');
     const state = await appleMusicWebLoginManager.startSession(userId);
+    if (!isPlatformEpochUnchanged(userId, 'apple_music', startEpoch)) {
+      const cancelled = await appleMusicWebLoginManager.cancelSession(userId, state.sessionId);
+      return reply.send(cancelled ?? { ...state, status: 'expired' });
+    }
     appleMusicWebLoginSessions.set(state.sessionId, userId);
     return reply.send(state);
   });
@@ -3080,6 +3461,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // Apple Music 凭据校验联通并加密落盘（响应绝不回显任何 Token）
   app.post('/v1/connections/apple-music', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'apple_music');
     const body = parseOrThrow(appleMusicConnectRequestSchema.safeParse(request.body));
     const appleMusicAdapter = targetAdapters.get('apple_music');
     if (!appleMusicAdapter) {
@@ -3117,6 +3500,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     };
 
     const checkResult = await appleMusicAdapter.checkAuth(probeAccount);
+    if (!isPlatformEpochUnchanged(userId, 'apple_music', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'Apple Music 连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
     if (!checkResult.valid) {
       return sendError(
         reply,
@@ -3137,6 +3528,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    bumpPlatformEpoch(userId, 'apple_music');
 
     return reply.send({
       connection: toPublicConnection(saved),
@@ -3165,6 +3557,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startEpoch = getPlatformEpoch(userId, 'apple_music');
     const startedAt = performance.now();
 
     let valid = false;
@@ -3180,6 +3573,17 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       valid = false;
     }
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+    if (!isPlatformEpochUnchanged(userId, 'apple_music', startEpoch)) {
+      const latestAfterEpoch = deps.vaultStore.getAccount(userId, 'apple_music');
+      return reply.send({
+        valid: latestAfterEpoch?.status === 'connected',
+        stale: true,
+        accountLabel: null,
+        latencyMs,
+        connection: latestAfterEpoch ? toPublicConnection(latestAfterEpoch) : null
+      });
+    }
 
     const latest = deps.vaultStore.getAccount(userId, 'apple_music');
     if (
@@ -3240,6 +3644,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 断开当前 Spotify 连接（清空凭据与游标、作废待完成 OAuth state；绝不删除 Vault 歌曲）
   app.delete('/v1/connections/spotify', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 空绑定 DELETE 同样递增代次，阻断任何在途连接请求复活绑定
+    bumpPlatformEpoch(userId, 'spotify');
     const existing = deps.vaultStore.getAccount(userId, 'spotify');
     if (!deps.vaultStore.deleteAccount) {
       if (existing) {
@@ -3333,6 +3739,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 处理 Spotify OAuth2 回调：校验一次性 state 与 userId、换取 Token、探活并加密落盘
   app.post('/v1/connections/spotify/oauth/callback', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'spotify');
     const body = parseOrThrow(spotifyOauthCallbackRequestSchema.safeParse(request.body));
     const spotifyAdapter = targetAdapters.get('spotify');
     if (!spotifyAdapter) {
@@ -3361,6 +3769,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     if (!tokenResult.refreshToken) {
       throw new DomainError('UPSTREAM_ERROR', 'Spotify 授权响应未返回 refresh_token');
+    }
+
+    if (!isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'Spotify 连接状态已变更（已断开或重新绑定），本次授权未保存'
+      );
     }
 
     const serializedCredentials = serializeSpotifyCredentials({
@@ -3401,6 +3818,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         'Spotify 授权验证未通过，请重新发起授权'
       );
     }
+    if (!isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'Spotify 连接状态已变更（已断开或重新绑定），本次授权未保存'
+      );
+    }
     if (
       'updatedCredentials' in checkResult &&
       typeof checkResult.updatedCredentials === 'string'
@@ -3418,6 +3843,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    bumpPlatformEpoch(userId, 'spotify');
     if (spotifyAdapter instanceof SpotifyTargetAdapter) {
       spotifyAdapter.invalidateAccountCache(userId, saved.id);
     }
@@ -3432,6 +3858,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   // 直接导入已获取的 Spotify OAuth 凭据并校验加密落盘（响应绝不回显任何 Token/Secret）
   app.post('/v1/connections/spotify', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获连接代次
+    const startEpoch = getPlatformEpoch(userId, 'spotify');
     const body = parseOrThrow(spotifyConnectRequestSchema.safeParse(request.body));
     const spotifyAdapter = targetAdapters.get('spotify');
     if (!spotifyAdapter) {
@@ -3494,6 +3922,14 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         'Spotify 授权验证未通过，请检查凭据是否有效'
       );
     }
+    if (!isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'Spotify 连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
     if (
       'updatedCredentials' in checkResult &&
       typeof checkResult.updatedCredentials === 'string'
@@ -3511,6 +3947,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
+    bumpPlatformEpoch(userId, 'spotify');
     if (spotifyAdapter instanceof SpotifyTargetAdapter) {
       spotifyAdapter.invalidateAccountCache(userId, saved.id);
     }
@@ -3538,6 +3975,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotId = account.id;
     const snapshotUpdatedAt = account.updatedAt;
     const snapshotCredentials = account.credentials;
+    const startEpoch = getPlatformEpoch(userId, 'spotify');
 
     let valid = false;
     let accountLabel: string | null = null;
@@ -3563,13 +4001,13 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const latest = deps.vaultStore.getAccount(userId, 'spotify');
-    if (!latest) {
+    if (!latest || !isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
       return reply.send({
-        valid: false,
+        valid: latest?.status === 'connected',
         stale: true,
         accountLabel: null,
         reason: '账号状态已变更，已忽略过期的校验结果',
-        connection: null
+        connection: latest ? toPublicConnection(latest) : null
       });
     }
 
@@ -3685,7 +4123,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           lastNextCursor = current?.cursor ?? null;
           break;
         }
-        let anyAbortedByAuthExpired = false;
+        let anyTargetBlocked = false;
         let sourceChangedMidPage = false;
         for (const targetPlatform of targetPlatforms) {
           let batchResult;
@@ -3698,15 +4136,28 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
               maxAgentTurns: body.maxAgentTurns
             });
           } catch (error) {
-            if (!(error instanceof SourceChangedError)) throw error;
-            sourceChangedMidPage = true;
-            lastNextCursor = deps.vaultStore.getAccount(userId, sourceAdapter.id)?.cursor ?? null;
-            break;
+            if (error instanceof SourceChangedError) {
+              sourceChangedMidPage = true;
+              lastNextCursor = deps.vaultStore.getAccount(userId, sourceAdapter.id)?.cursor ?? null;
+              break;
+            }
+            if (error instanceof AuthExpiredError) {
+              // 目标边界单独处理：仅标记该目标 expired 并冻结源游标，继续向其余健康目标投递
+              markTargetExpiredConditionally(userId, targetPlatform);
+              anyTargetBlocked = true;
+              continue;
+            }
+            if (error instanceof TargetChangedError || error instanceof NotFoundError) {
+              // 目标在投递期间被断开或换绑：零写入丢弃，冻结源游标
+              anyTargetBlocked = true;
+              continue;
+            }
+            throw error;
           }
           batches.push(batchResult);
-          if (batchResult.abortedByAuthExpired) {
-            // 单目标授权失效仅标记该目标 expired 并冻结源游标，仍继续向其余已连接目标投递
-            anyAbortedByAuthExpired = true;
+          if (batchResult.abortedByAuthExpired || batchResult.abortedByTargetChanged) {
+            // 单目标授权失效/绑定变更仅冻结源游标，仍继续向其余已连接目标投递
+            anyTargetBlocked = true;
           }
         }
 
@@ -3715,8 +4166,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           break;
         }
 
-        // 发生 AuthExpiredError 熔断时严禁推进游标，并立即终止所有后续源拉取
-        if (anyAbortedByAuthExpired) {
+        // 存在仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进游标并终止后续源拉取
+        if (anyTargetBlocked || resolveBoundExpiredTargetPlatforms(userId).length > 0) {
           anyHasMore = true;
           aborted = true;
           lastNextCursor = cursor;
