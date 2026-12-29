@@ -619,6 +619,8 @@ export function QishuiAuthSheet({
   const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
   const pollTimerRef = useRef<number | null>(null);
   const attemptIdRef = useRef<number>(0);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -1353,10 +1355,13 @@ export function SpotifyAuthSheet({
   const [copiedRedirect, setCopiedRedirect] = useState<boolean>(false);
   const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState<boolean>(false);
   const [disconnectBusy, setDisconnectBusy] = useState<boolean>(false);
+  const prevOpenRef = useRef<boolean>(false);
   const redirectUri = getDefaultSpotifyRedirectUri();
 
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open || wasOpen) return;
     setClientIdInput(savedClientId ?? '');
     setConfigOpen(false);
     setFormError('');
@@ -1365,6 +1370,10 @@ export function SpotifyAuthSheet({
     setCopiedRedirect(false);
     setDisconnectConfirmOpen(false);
     setDisconnectBusy(false);
+  }, [open, savedClientId]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
@@ -1372,7 +1381,7 @@ export function SpotifyAuthSheet({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, savedClientId, onClose]);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -1671,7 +1680,6 @@ export function QqAuthSheet({
   const showDisconnect = hasBinding ?? connected;
   const [desktopMode, setDesktopMode] = useState<QqDesktopMode>('web');
   const [webStep, setWebStep] = useState<QqWebStep>('idle');
-  const [webSessionId, setWebSessionId] = useState<string | null>(null);
   const [webError, setWebError] = useState<string>('');
   const [webBusy, setWebBusy] = useState<boolean>(false);
 
@@ -1691,6 +1699,9 @@ export function QqAuthSheet({
   const webPollRef = useRef<number | null>(null);
   const qrPollRef = useRef<number | null>(null);
   const attemptRef = useRef<number>(0);
+  const webSessionIdRef = useRef<string | null>(null);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
 
   const stopWebPoll = () => {
     if (webPollRef.current !== null) {
@@ -1711,6 +1722,16 @@ export function QqAuthSheet({
     stopQrPoll();
     attemptRef.current += 1;
     return attemptRef.current;
+  };
+
+  const cancelActiveWebSession = () => {
+    const activeId = webSessionIdRef.current;
+    webSessionIdRef.current = null;
+    if (activeId) {
+      void api.cancelQqWebLogin(activeId).catch(() => {
+        // 会话可能已结束
+      });
+    }
   };
 
   const pollQr = (activeSessionId: string, attemptId: number) => {
@@ -1790,11 +1811,13 @@ export function QqAuthSheet({
   useEffect(() => {
     if (!open) {
       stopAllPolls();
+      cancelActiveWebSession();
+      setWebBusy(false);
       return;
     }
     setDesktopMode('web');
     setWebStep('idle');
-    setWebSessionId(null);
+    webSessionIdRef.current = null;
     setWebError('');
     setWebBusy(false);
     setManualOpen(false);
@@ -1814,6 +1837,8 @@ export function QqAuthSheet({
     window.addEventListener('keydown', onKeyDown);
     return () => {
       stopAllPolls();
+      cancelActiveWebSession();
+      setWebBusy(false);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [open, isMobile]);
@@ -1830,14 +1855,14 @@ export function QqAuthSheet({
         if (res.status === 'confirmed') {
           stopWebPoll();
           setWebStep('done');
-          setWebSessionId(null);
+          webSessionIdRef.current = null;
           onToast('QQ 音乐已连接');
           await onConnected();
           return;
         }
         if (res.status === 'expired' || res.status === 'failed') {
           stopWebPoll();
-          setWebSessionId(null);
+          webSessionIdRef.current = null;
           setWebStep('idle');
           setWebError(sanitizeErrorMessage(res.message, '登录窗口已关闭，请重新尝试'));
           return;
@@ -1847,7 +1872,7 @@ export function QqAuthSheet({
       } catch {
         if (attemptRef.current !== attemptId) return;
         stopWebPoll();
-        setWebSessionId(null);
+        webSessionIdRef.current = null;
         setWebStep('idle');
         setWebError('网页登录状态查询中断，请稍后重试');
       }
@@ -1857,18 +1882,26 @@ export function QqAuthSheet({
   const handleStartWebLogin = async () => {
     if (webBusy) return;
     const attemptId = stopAllPolls();
+    cancelActiveWebSession();
     setWebBusy(true);
     setWebError('');
     setWebStep('launching');
     try {
       const res = await api.startQqWebLogin();
-      if (attemptRef.current !== attemptId) return;
-      setWebSessionId(res.sessionId);
+      if (attemptRef.current !== attemptId || !isOpenRef.current) {
+        if (res.sessionId) {
+          void api.cancelQqWebLogin(res.sessionId).catch(() => {
+            // 会话可能已结束
+          });
+        }
+        return;
+      }
+      webSessionIdRef.current = res.sessionId;
       setWebStep('waiting');
       pollWebLogin(res.sessionId, attemptId);
     } catch (err) {
-      if (attemptRef.current !== attemptId) return;
-      setWebSessionId(null);
+      if (attemptRef.current !== attemptId || !isOpenRef.current) return;
+      webSessionIdRef.current = null;
       if (
         err instanceof ApiError &&
         (err.code === 'BROWSER_UNAVAILABLE' || err.message.includes('无法弹出'))
@@ -1890,24 +1923,19 @@ export function QqAuthSheet({
     }
   };
 
-  const handleCancelWebLogin = async () => {
-    const activeId = webSessionId;
+  const handleCancelWebLogin = () => {
     stopAllPolls();
-    setWebSessionId(null);
+    cancelActiveWebSession();
+    setWebBusy(false);
     setWebStep('idle');
     onToast('已取消本次网页登录');
-    if (activeId) {
-      try {
-        await api.cancelQqWebLogin(activeId);
-      } catch {
-        // 会话可能已结束
-      }
-    }
   };
 
   const handleSwitchDesktopMode = (next: QqDesktopMode) => {
     if (next === desktopMode) return;
     stopAllPolls();
+    cancelActiveWebSession();
+    setWebBusy(false);
     setDesktopMode(next);
     if (next === 'qr') {
       void startQr(false);
@@ -2451,6 +2479,8 @@ export function NeteaseAuthSheet({
 
   const pollTimerRef = useRef<number | null>(null);
   const attemptIdRef = useRef<number>(0);
+  const isOpenRef = useRef<boolean>(open);
+  isOpenRef.current = open;
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -2601,22 +2631,28 @@ export function NeteaseAuthSheet({
 
   const handleSaveBridgeAndReconnect = async () => {
     if (bridgeSaving) return;
+    const saveAttemptId = attemptIdRef.current;
     setBridgeSaving(true);
     setManualError('');
     const trimmed = bridgeUrlInput.trim();
     try {
       await api.updateSettings({ neteaseBridgeUrl: trimmed || null });
+      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
       onToast('已保存连接服务地址');
       await onConnected();
+      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
       await startQr(false, trimmed);
     } catch (err) {
+      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
       setManualError(
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '保存服务地址失败，请重试')
           : '保存服务地址失败，请重试'
       );
     } finally {
-      setBridgeSaving(false);
+      if (isOpenRef.current && attemptIdRef.current === saveAttemptId) {
+        setBridgeSaving(false);
+      }
     }
   };
 

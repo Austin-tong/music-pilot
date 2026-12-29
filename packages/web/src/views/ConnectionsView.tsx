@@ -194,8 +194,15 @@ export function ConnectionsView({
           importSessionId = res.importSessionId;
         }
         totalImported += res.importedCount;
-        totalFailed += res.batch?.failed ?? 0;
-        totalUnavailable += res.batch?.unavailable ?? 0;
+        const batches = res.batches ?? (res.batch ? [res.batch] : []);
+        let pageAbortedByAuth = false;
+        for (const batch of batches) {
+          totalFailed += batch.failed ?? 0;
+          totalUnavailable += batch.unavailable ?? 0;
+          if (batch.abortedByAuthExpired) {
+            pageAbortedByAuth = true;
+          }
+        }
         if (res.filterMode === 'recent_fallback') {
           usedFallback = true;
         }
@@ -208,7 +215,7 @@ export function ConnectionsView({
           onToast(msg, 'error');
           return;
         }
-        if (res.batch?.abortedByAuthExpired) {
+        if (pageAbortedByAuth) {
           const msg = `导入中途授权过期：已拉取 ${totalImported} 首，失败 ${totalFailed} 首，请重新连接后继续`;
           setImportHint(msg);
           onToast(msg, 'error');

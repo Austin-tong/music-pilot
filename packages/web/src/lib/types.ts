@@ -230,6 +230,7 @@ export interface ImportHistoryResponse {
   hasMore: boolean;
   total: number | null;
   batch?: SyncBatchSummary | null;
+  batches?: SyncBatchSummary[] | null;
 }
 
 export interface AuthStatusResponse {

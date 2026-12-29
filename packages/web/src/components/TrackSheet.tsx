@@ -313,7 +313,13 @@ export function TrackSheet({
               <div className="target-status-list" aria-label="目标曲库状态">
                 {orderedMultiTargets.map((targetPlatform) => {
                   const targetItem = detail.targetItems.find((item) => item.platform === targetPlatform);
-                  const rowStatus: SyncStatus = targetItem?.syncStatus ?? 'pending';
+                  const latestTargetEvent = !targetItem
+                    ? detail.recentEvents
+                        .filter((ev) => ev.targetPlatform === targetPlatform)
+                        .sort((a, b) => b.createdAt - a.createdAt)[0]
+                    : undefined;
+                  const rowStatus: SyncStatus =
+                    targetItem?.syncStatus ?? latestTargetEvent?.status ?? 'pending';
                   const rowUrl =
                     targetItem?.rawUrl ??
                     buildTargetSearchUrl(targetPlatform, detail.canonical.title, detail.canonical.artist);

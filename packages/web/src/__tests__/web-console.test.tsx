@@ -2955,4 +2955,383 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
 
     expect(deleteCalls).toEqual(['/v1/connections/apple-music', '/v1/connections/spotify']);
   });
+
+  it('回归 P1-1 & P1-2：ActivityView 透传 targetPlatform=spotify 重试与换绑；TrackSheet 无 target item 时回落最新事件状态', async () => {
+    const now = Date.now();
+    const retryCalls: Array<Record<string, unknown>> = [];
+    const searchCalls: string[] = [];
+    const rebindCalls: Array<Record<string, unknown>> = [];
+    const connections = [
+      { id: 'c-am', platform: 'apple_music' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now },
+      { id: 'c-sp', platform: 'spotify' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now }
+    ];
+    const spEvent = {
+      id: 'ev-sp-1',
+      userId: 'local-user',
+      canonicalTrackId: 't-sp',
+      sourcePlatform: 'qishui' as const,
+      targetPlatform: 'spotify' as const,
+      resolutionStage: 'deterministic' as const,
+      status: 'unavailable' as const,
+      reason: 'Spotify 暂未收录此版本',
+      modelProvider: null,
+      modelId: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      latencyMs: 120,
+      createdAt: now
+    };
+    const trackDetailNoSpItem: TrackDetail = {
+      ...makeTrackDetail('t-sp', '夜曲', 'synced'),
+      recentEvents: [spEvent]
+    };
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url === '/v1/vault/tracks/t-sp/retry') {
+        retryCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'spotify', platformTrackId: 'sp-retry', canonicalTrackId: 't-sp',
+              resolutionStage: 'agent', status: 'unavailable', targetCatalogTrackId: null,
+              reason: '暂无正版', skippedWrite: true
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/vault/tracks/t-sp/rebind') {
+        rebindCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'spotify', platformTrackId: 'sp-alt-2', canonicalTrackId: 't-sp',
+              resolutionStage: 'cache', status: 'synced', targetCatalogTrackId: 'sp-alt-2',
+              reason: '手动替代', skippedWrite: false
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/vault/tracks/t-sp') {
+        return Promise.resolve(new Response(JSON.stringify(trackDetailNoSpItem), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [makeTrackSummary('t-sp', '夜曲', 'synced')], total: 1, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/targets/')) {
+        searchCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'spotify', query: '夜曲 周杰伦',
+              items: [{ platformTrackId: 'sp-alt-2', title: '夜曲', artist: '周杰伦', album: '十一月的萧邦', releaseYear: 2005, isrc: null, artworkUrl: null, rawUrl: null, variantKind: 'original' }]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [spEvent], total: 1, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: connections }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 切到同步动态页，点击 Spotify 失败事件的「让 AI 重试」应传 targetPlatform: 'spotify'
+    const activityTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('同步动态')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      activityTab.click();
+    });
+    await flushPromises();
+    const retryBtn = Array.from(container.querySelectorAll('article.card button')).find((b) =>
+      b.textContent?.trim() === '让 AI 重试'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      retryBtn.click();
+    });
+    await flushPromises();
+    expect(retryCalls[0]).toEqual({ targetPlatform: 'spotify' });
+
+    // 点击「挑一首替代」打开 TrackSheet：即使没有 Spotify targetItem，也回落显示「暂无正版」+ 修复按钮，且搜索/换绑均走 spotify
+    const rebindOpenBtn = Array.from(container.querySelectorAll('article.card button')).find((b) =>
+      b.textContent?.trim() === '挑一首替代'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      rebindOpenBtn.click();
+    });
+    await flushPromises();
+
+    const targetRows = Array.from(container.querySelectorAll('.target-status-row'));
+    const spRow = targetRows.find((r) => r.textContent?.includes('Spotify')) as HTMLElement;
+    expect(spRow.textContent).toContain('暂无正版');
+    expect(spRow.textContent).toContain('重试');
+    expect(spRow.textContent).toContain('挑替代');
+    expect(container.querySelector('.target-rebind-banner')?.textContent).toContain('正在为 Spotify 挑选替代曲目');
+    expect(searchCalls[0]).toContain('/v1/targets/spotify/search');
+
+    const pickBtn = Array.from(container.querySelectorAll('.cand-row button')).find((b) =>
+      b.textContent?.trim() === '选这首'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pickBtn.click();
+    });
+    await flushPromises();
+    expect(rebindCalls[0]).toMatchObject({ targetPlatform: 'spotify', targetCatalogId: 'sp-alt-2' });
+  });
+
+  it('回归 P1-3：QQ 一键网页登录启动中切扫码/按 Esc 取消、迟到 start 补发 DELETE 且回切按钮不锁死', async () => {
+    const deleteCalls: string[] = [];
+    let resolveStart: ((res: Response) => void) | null = null;
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/qq/web-login/start') {
+        return new Promise<Response>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      if (url === '/v1/connections/qq/qr/start') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ sessionId: 'qq-qr-late', qrUrl: 'https://y.qq.com/qr', qrImageDataUrl: 'data:image/png;base64,AA==', expiresAt: Date.now() + 60_000 }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // 打开 QQ 音乐 Sheet，点击一键网页登录（挂起）
+    const qqCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'QQ 音乐'
+    ) as HTMLElement;
+    await act(async () => {
+      (qqCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const startBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+
+    // 启动中切到「扫码登录」
+    const qrRadio = Array.from(container.querySelectorAll('[role="dialog"] button[role="radio"]')).find((b) =>
+      b.textContent?.includes('扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      qrRadio.click();
+    });
+    await flushPromises();
+
+    // 迟到的 startQqWebLogin 返回 sessionId -> 必须补发 DELETE 取消
+    expect(resolveStart).not.toBeNull();
+    await act(async () => {
+      resolveStart!(
+        new Response(
+          JSON.stringify({ sessionId: 'qq-late-1', status: 'waiting', message: 'waiting', expiresAt: Date.now() + 60_000 }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/qq/web-login/qq-late-1');
+
+    // 回切「一键网页登录（推荐）」：按钮绝不能被锁死
+    const webRadio = Array.from(container.querySelectorAll('[role="dialog"] button[role="radio"]')).find((b) =>
+      b.textContent?.includes('一键网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      webRadio.click();
+    });
+    await flushPromises();
+    const restartedBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    expect(restartedBtn.disabled).toBe(false);
+
+    // 再启动一次并在按 Esc 关闭后迟到返回 -> 同样补发 DELETE
+    await act(async () => {
+      restartedBtn.click();
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    await act(async () => {
+      resolveStart!(
+        new Response(
+          JSON.stringify({ sessionId: 'qq-late-2', status: 'waiting', message: 'waiting', expiresAt: Date.now() + 60_000 }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/qq/web-login/qq-late-2');
+  });
+
+  it('回归 P2：复制 Spotify 回调地址保留未保存 Client ID；关闭网易云弹窗后慢 PATCH 不重启轮询', async () => {
+    const neteaseQrCalls: string[] = [];
+    let resolvePatchSettings: ((res: Response) => void) | null = null;
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings' && init?.method === 'PATCH') {
+        return new Promise<Response>((resolve) => {
+          resolvePatchSettings = resolve;
+        });
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId: null }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/netease/qr/start') {
+        neteaseQrCalls.push(url);
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 'BRIDGE_UNAVAILABLE', message: 'BRIDGE_UNAVAILABLE' } }), { status: 502 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // 1) Spotify 填写未保存 Client ID -> 点「复制回调地址」触发 Toast 重渲染 -> Client ID 必须保留
+    const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+    ) as HTMLElement;
+    await act(async () => {
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const cidInput = container.querySelector('#spotify-client-id') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(cidInput, 'unsaved-client-id-123');
+      cidInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const copyBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('复制回调地址')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      copyBtn.click();
+    });
+    await flushPromises();
+    expect((container.querySelector('#spotify-client-id') as HTMLInputElement).value).toBe(
+      'unsaved-client-id-123'
+    );
+
+    // 关闭 Spotify 弹窗
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+
+    // 2) 打开网易云弹窗 -> 保存服务地址（PATCH 挂起）-> 关闭弹窗 -> PATCH 返回后不得重启扫码轮询
+    const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
+    ) as HTMLElement;
+    await act(async () => {
+      (neCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const qrCallsBeforeSave = neteaseQrCalls.length;
+    const bridgeInput = container.querySelector('#netease-bridge-url') as HTMLInputElement;
+    await act(async () => {
+      setter?.call(bridgeInput, 'http://127.0.0.1:4000');
+      bridgeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveBridgeBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('保存并重连')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBridgeBtn.click();
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    expect(resolvePatchSettings).not.toBeNull();
+    await act(async () => {
+      resolvePatchSettings!(
+        new Response(
+          JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, neteaseBridgeUrl: 'http://127.0.0.1:4000' }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+    expect(neteaseQrCalls.length).toBe(qrCallsBeforeSave);
+  });
 });

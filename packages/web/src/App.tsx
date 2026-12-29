@@ -72,6 +72,7 @@ export function App({ apiOverride }: AppProps = {}) {
   const [sheetLoading, setSheetLoading] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [sheetOpenRebind, setSheetOpenRebind] = useState(false);
+  const [sheetRebindTarget, setSheetRebindTarget] = useState<TargetPlatformId | undefined>(undefined);
 
   const oauthHandledRef = useRef(false);
 
@@ -375,7 +376,7 @@ export function App({ apiOverride }: AppProps = {}) {
   };
 
   const openTrackDetail = useCallback(
-    async (trackId: string, openRebind = false) => {
+    async (trackId: string, openRebind = false, rebindTarget?: TargetPlatformId) => {
       detailAbortRef.current?.abort();
       const reqId = ++detailReqIdRef.current;
       const controller = new AbortController();
@@ -384,6 +385,7 @@ export function App({ apiOverride }: AppProps = {}) {
 
       setSheetTrackId(trackId);
       setSheetOpenRebind(openRebind);
+      setSheetRebindTarget(rebindTarget);
       setSheetDetail(null);
       setSheetError(null);
       setSheetLoading(true);
@@ -423,6 +425,7 @@ export function App({ apiOverride }: AppProps = {}) {
     setSheetDetail(null);
     setSheetError(null);
     setSheetOpenRebind(false);
+    setSheetRebindTarget(undefined);
   };
 
   const handleRetryTrack = async (trackId: string, targetPlatform: TargetPlatformId = 'apple_music') => {
@@ -658,8 +661,8 @@ export function App({ apiOverride }: AppProps = {}) {
               events={events}
               loading={activityLoading}
               trackTitles={trackTitles}
-              onRetryTrack={(id) => void handleRetryTrack(id)}
-              onOpenRebind={(id) => void openTrackDetail(id, true)}
+              onRetryTrack={(id, targetPlatform) => void handleRetryTrack(id, targetPlatform)}
+              onOpenRebind={(id, targetPlatform) => void openTrackDetail(id, true, targetPlatform)}
             />
           ) : (
             <ConnectionsView
@@ -701,6 +704,7 @@ export function App({ apiOverride }: AppProps = {}) {
         error={sheetError}
         connectedTargets={connectedTargets}
         initialOpenRebind={sheetOpenRebind}
+        initialRebindTarget={sheetRebindTarget}
         onClose={closeTrackDetail}
         onRetry={handleRetryTrack}
         onRebind={handleRebindTrack}
