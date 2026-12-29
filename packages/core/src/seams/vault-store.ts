@@ -1,0 +1,150 @@
+import type {
+  AccountStatus,
+  CanonicalTrack,
+  DecryptedLlmSettings,
+  PagedResult,
+  PlatformAccount,
+  PlatformId,
+  PlatformItem,
+  PlatformItemRole,
+  ResolutionStage,
+  SyncEvent,
+  SyncStatus,
+  TrackDetail,
+  TrackQuery,
+  TrackSummary,
+  UserSettings,
+  VariantKind
+} from '../domain/types.js';
+
+export interface UpsertCanonicalTrackInput {
+  id?: string;
+  userId: string;
+  isrc?: string | null;
+  title: string;
+  artist: string;
+  album?: string | null;
+  releaseYear?: number | null;
+  artworkUrl?: string | null;
+  variantKind?: VariantKind;
+  now?: number;
+}
+
+export interface LinkPlatformItemInput {
+  id?: string;
+  userId: string;
+  canonicalTrackId: string;
+  platform: PlatformId;
+  role: PlatformItemRole;
+  platformTrackId: string;
+  rawTitle: string;
+  rawArtist: string;
+  rawAlbum?: string | null;
+  rawUrl?: string | null;
+  variantKind?: VariantKind;
+  syncStatus?: SyncStatus;
+  matchReason?: string | null;
+  now?: number;
+}
+
+export interface RebindTargetItemInput {
+  userId: string;
+  canonicalTrackId: string;
+  platform: PlatformId;
+  newPlatformTrackId: string;
+  rawTitle: string;
+  rawArtist: string;
+  rawAlbum?: string | null;
+  rawUrl?: string | null;
+  matchReason?: string | null;
+  syncStatus?: SyncStatus;
+  now?: number;
+}
+
+export interface RecordSyncEventInput {
+  id?: string;
+  userId: string;
+  canonicalTrackId?: string | null;
+  sourcePlatform: PlatformId;
+  targetPlatform?: PlatformId | null;
+  resolutionStage: ResolutionStage;
+  status: SyncStatus;
+  reason?: string | null;
+  modelProvider?: string | null;
+  modelId?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  latencyMs?: number;
+  createdAt?: number;
+}
+
+export interface SaveAccountInput {
+  id?: string;
+  userId: string;
+  platform: PlatformId;
+  status: AccountStatus;
+  /** 明文凭据，由 VaultStore 内部调用 SecretCipher 加密后落盘。 */
+  plaintextCredentials: string;
+  cursor?: string | null;
+  lastVerifiedAt?: number | null;
+  now?: number;
+}
+
+export interface DecryptedPlatformAccount extends Omit<PlatformAccount, 'encryptedCredentials'> {
+  credentials: string;
+}
+
+export interface ListSyncEventsInput {
+  userId: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface UpdateUserSettingsInput {
+  userId: string;
+  autoSyncEnabled?: boolean;
+  aiFallbackEnabled?: boolean;
+  llmProvider?: string | null;
+  llmBaseUrl?: string | null;
+  llmModelId?: string | null;
+  /** 明文 API Key（落盘前由 VaultStore 通过 SecretCipher 加密）；undefined 表示保留原密钥，null 或 clearLlmApiKey 表示清空。 */
+  llmApiKey?: string | null;
+  clearLlmApiKey?: boolean;
+  now?: number;
+}
+
+/**
+ * Seam 1：统一音乐资产库与凭据/同步事件存储契约。
+ * 不变量：
+ * 1. 所有读写按 userId 严格隔离；
+ * 2. (userId, isrc) 非空唯一，(userId, platform, role, platformTrackId) 幂等唯一；
+ * 3. 平台凭据入库前必须通过 SecretCipher 加密。
+ */
+export interface VaultStore {
+  upsertCanonicalTrack(input: UpsertCanonicalTrackInput): CanonicalTrack;
+  linkPlatformItem(input: LinkPlatformItemInput): PlatformItem;
+  findBySourceId(
+    userId: string,
+    platform: PlatformId,
+    platformTrackId: string
+  ): { canonical: CanonicalTrack; item: PlatformItem } | null;
+  findByTargetId?(
+    userId: string,
+    platform: PlatformId,
+    platformTrackId: string
+  ): { canonical: CanonicalTrack; item: PlatformItem } | null;
+  findByIsrc(userId: string, isrc: string): CanonicalTrack | null;
+  queryTracks(query: TrackQuery): PagedResult<TrackSummary>;
+  getTrackDetail(userId: string, canonicalTrackId: string): TrackDetail | null;
+  rebindTargetItem(input: RebindTargetItemInput): PlatformItem;
+  recordSyncEvent(input: RecordSyncEventInput): SyncEvent;
+  listSyncEvents(input: ListSyncEventsInput): PagedResult<SyncEvent>;
+  saveAccount(input: SaveAccountInput): PlatformAccount;
+  getAccount(userId: string, platform: PlatformId): DecryptedPlatformAccount | null;
+  listAccounts(userId: string): PlatformAccount[];
+  deleteAccount?(userId: string, platform: PlatformId): boolean;
+  getUserSettings(userId: string): UserSettings;
+  getDecryptedLlmSettings?(userId: string): DecryptedLlmSettings;
+  updateUserSettings(input: UpdateUserSettingsInput): UserSettings;
+  close(): void;
+}

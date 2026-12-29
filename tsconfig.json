@@ -1,14 +1,39 @@
 {
   "compilerOptions": {
-    "strict": true,
-    "rootDir": "src",
-    "outDir": "dist",
-    "noEmitOnError": true,
     "target": "ES2023",
     "module": "NodeNext",
-    "rewriteRelativeImportExtensions": true,
-    "erasableSyntaxOnly": true,
-    "types": ["node"]
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "outDir": "./dist",
+    "rootDir": ".",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "declaration": true,
+    "sourceMap": true
   },
-  "include": ["src/**/*.ts"]
+  "include": [
+    "packages/core/src/**/*.ts",
+    "packages/server/src/**/*.ts",
+    "packages/adapters/qishui/src/**/*.ts",
+    "packages/adapters/qq/src/**/*.ts",
+    "packages/adapters/netease/src/**/*.ts",
+    "packages/adapters/apple-music/src/**/*.ts",
+    "packages/adapters/spotify/src/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "packages/core/src/__tests__/**/*.ts",
+    "packages/server/src/__tests__/**/*.ts",
+    "packages/adapters/qishui/src/__tests__/**/*.ts",
+    "packages/adapters/qq/src/__tests__/**/*.ts",
+    "packages/adapters/netease/src/__tests__/**/*.ts",
+    "packages/adapters/apple-music/src/__tests__/**/*.ts",
+    "packages/adapters/spotify/src/__tests__/**/*.ts"
+  ]
 }

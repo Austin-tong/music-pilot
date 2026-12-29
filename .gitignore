@@ -1,9 +1,11 @@
 node_modules/
 /dist/
+packages/web/dist/
 state/
 selftest-report.json
 .env
 .env.*
+!.env.example
 *.log
 *.jar
 formal/states/
