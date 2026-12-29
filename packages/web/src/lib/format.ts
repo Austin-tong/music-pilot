@@ -1,4 +1,4 @@
-import type { SyncEvent } from './types';
+import type { SyncEvent, TargetPlatformId } from './types';
 
 export function formatRelativeTime(timestampMs: number, nowMs: number = Date.now()): string {
   const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
@@ -31,4 +31,15 @@ export function formatEventMeta(ev: SyncEvent): string {
 export function buildAppleMusicSearchUrl(title: string, artist: string): string {
   const term = `${title} ${artist}`.trim();
   return `https://music.apple.com/search?term=${encodeURIComponent(term)}`;
+}
+
+export function buildSpotifySearchUrl(title: string, artist: string): string {
+  const term = `${title} ${artist}`.trim();
+  return `https://open.spotify.com/search/${encodeURIComponent(term)}`;
+}
+
+export function buildTargetSearchUrl(platform: TargetPlatformId, title: string, artist: string): string {
+  return platform === 'spotify'
+    ? buildSpotifySearchUrl(title, artist)
+    : buildAppleMusicSearchUrl(title, artist);
 }

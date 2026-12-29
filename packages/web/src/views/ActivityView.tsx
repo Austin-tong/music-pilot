@@ -38,7 +38,7 @@ export function ActivityView({
         <div className="stack">
           {events.map((ev) => {
             const stageLabel = formatStageLabel(ev.resolutionStage, ev.reason);
-            const targetName = ev.targetPlatform ? formatPlatformName(ev.targetPlatform) : 'Apple Music';
+            const targetName = ev.targetPlatform ? formatPlatformName(ev.targetPlatform) : '目标曲库';
             const sourceName = formatPlatformName(ev.sourcePlatform);
             const title =
               (ev.canonicalTrackId ? trackTitles[ev.canonicalTrackId] : undefined) ??

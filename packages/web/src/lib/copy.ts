@@ -2,10 +2,54 @@ import type {
   AccountStatus,
   ImportRange,
   PlatformId,
+  PublicConnectionView,
   ResolutionStage,
+  SourcePlatformId,
   SyncStatus,
+  TargetPlatformAlias,
+  TargetPlatformId,
   VariantKind
 } from './types';
+
+export const SOURCE_PLATFORMS: SourcePlatformId[] = ['qishui', 'netease', 'qq'];
+export const TARGET_PLATFORMS: TargetPlatformId[] = ['apple_music', 'spotify'];
+
+export function toTargetPlatformAlias(platform: TargetPlatformId): TargetPlatformAlias {
+  return platform === 'spotify' ? 'spotify' : 'apple-music';
+}
+
+export function formatPlatformShortName(platform: PlatformId | null | undefined): string {
+  switch (platform) {
+    case 'qishui':
+      return '汽水';
+    case 'netease':
+      return '网易云';
+    case 'qq':
+      return 'QQ';
+    case 'apple_music':
+      return 'Apple Music';
+    case 'spotify':
+      return 'Spotify';
+    default:
+      return '音乐平台';
+  }
+}
+
+export function formatRouteSummary(connections: PublicConnectionView[]): string {
+  const connectedSources = SOURCE_PLATFORMS.filter((id) =>
+    connections.some((c) => c.platform === id && c.status === 'connected')
+  );
+  const connectedTargets = TARGET_PLATFORMS.filter((id) =>
+    connections.some((c) => c.platform === id && c.status === 'connected')
+  );
+  if (connectedSources.length === 0 || connectedTargets.length === 0) {
+    return '待连接平台';
+  }
+  if (connectedSources.length === 1 && connectedTargets.length === 1) {
+    return `${formatPlatformShortName(connectedSources[0])} → ${formatPlatformShortName(connectedTargets[0])}`;
+  }
+  return `${connectedSources.length} 个来源 → ${connectedTargets.length} 个目标`;
+}
 
 export function formatPlatformName(platform: PlatformId | null | undefined): string {
   switch (platform) {
@@ -137,6 +181,9 @@ export function sanitizeErrorMessage(raw: string | null | undefined, fallback = 
     .replaceAll('qishui', '汽水音乐')
     .replaceAll('netease', '网易云音乐')
     .replaceAll('spotify', 'Spotify')
+    .replace(/\bqq\b/gi, 'QQ 音乐')
+    .replaceAll('BRIDGE_UNAVAILABLE', '网易云连接服务暂未就绪')
+    .replaceAll('BROWSER_UNAVAILABLE', '当前环境无法弹出登录窗口')
     .replaceAll('TARGET_ADAPTER_UNAVAILABLE', '目标平台暂未接入')
     .replaceAll('ACCOUNT_NOT_CONNECTED', '目标平台尚未连接')
     .replaceAll('AUTH_EXPIRED', '登录状态已过期')

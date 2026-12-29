@@ -5,11 +5,14 @@ import {
   formatStageLabel,
   formatVariantLabel,
   isAttentionStatus,
-  sanitizeErrorMessage
+  sanitizeErrorMessage,
+  TARGET_PLATFORMS,
+  toTargetPlatformAlias
 } from '../lib/copy';
-import { buildAppleMusicSearchUrl, formatRelativeTime } from '../lib/format';
+import { buildTargetSearchUrl, formatRelativeTime } from '../lib/format';
 import type {
   SyncStatus,
+  TargetPlatformId,
   TargetSearchCandidate,
   TrackDetail
 } from '../lib/types';
@@ -23,10 +26,16 @@ interface TrackSheetProps {
   detail: TrackDetail | null;
   loading: boolean;
   error: string | null;
+  connectedTargets?: TargetPlatformId[];
   initialOpenRebind?: boolean;
+  initialRebindTarget?: TargetPlatformId;
   onClose: () => void;
-  onRetry: (trackId: string) => Promise<void>;
-  onRebind: (trackId: string, candidate: TargetSearchCandidate) => Promise<boolean>;
+  onRetry: (trackId: string, targetPlatform: TargetPlatformId) => Promise<void>;
+  onRebind: (
+    trackId: string,
+    candidate: TargetSearchCandidate,
+    targetPlatform: TargetPlatformId
+  ) => Promise<boolean>;
 }
 
 function getAggregateStatus(detail: TrackDetail): SyncStatus {
@@ -45,13 +54,21 @@ export function TrackSheet({
   detail,
   loading,
   error,
+  connectedTargets = ['apple_music'],
   initialOpenRebind = false,
+  initialRebindTarget,
   onClose,
   onRetry,
   onRebind
 }: TrackSheetProps) {
+  const effectiveTargets: TargetPlatformId[] =
+    connectedTargets.length > 0 ? connectedTargets : ['apple_music'];
+  const isMultiTarget = effectiveTargets.length >= 2;
+  const defaultSingleTarget: TargetPlatformId = initialRebindTarget ?? effectiveTargets[0] ?? 'apple_music';
+
   const [accOpen, setAccOpen] = useState(false);
   const [rebindOpen, setRebindOpen] = useState(false);
+  const [rebindTarget, setRebindTarget] = useState<TargetPlatformId>(defaultSingleTarget);
   const [rebindQuery, setRebindQuery] = useState('');
   const [candidates, setCandidates] = useState<TargetSearchCandidate[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -64,7 +81,7 @@ export function TrackSheet({
   const prevTrackIdRef = useRef<string | null>(null);
 
   const runCandidateSearch = useCallback(
-    async (query: string) => {
+    async (query: string, targetPlatform: TargetPlatformId) => {
       const trimmed = query.trim();
       searchAbortRef.current?.abort();
       if (!trimmed) {
@@ -79,9 +96,15 @@ export function TrackSheet({
       searchAbortRef.current = controller;
       setSearchLoading(true);
       setSearchError(null);
+      const targetName = formatPlatformName(targetPlatform);
 
       try {
-        const res = await api.searchTargetCatalog('apple-music', trimmed, 10, controller.signal);
+        const res = await api.searchTargetCatalog(
+          toTargetPlatformAlias(targetPlatform),
+          trimmed,
+          10,
+          controller.signal
+        );
         if (reqId !== searchReqIdRef.current) {
           return;
         }
@@ -96,8 +119,8 @@ export function TrackSheet({
         setCandidates([]);
         setSearchError(
           err instanceof ApiError
-            ? sanitizeErrorMessage(err.message, '搜索 Apple Music 曲库失败')
-            : '搜索 Apple Music 曲库失败，请稍后重试'
+            ? sanitizeErrorMessage(err.message, `搜索 ${targetName} 曲库失败`)
+            : `搜索 ${targetName} 曲库失败，请稍后重试`
         );
       } finally {
         if (reqId === searchReqIdRef.current) {
@@ -119,12 +142,13 @@ export function TrackSheet({
       prevTrackIdRef.current = trackId;
       setAccOpen(initialOpenRebind);
       setRebindOpen(initialOpenRebind);
+      setRebindTarget(defaultSingleTarget);
       setRebindQuery('');
       setCandidates([]);
       setSearchError(null);
       setActionBusy(false);
     }
-  }, [trackId, initialOpenRebind]);
+  }, [trackId, initialOpenRebind, defaultSingleTarget]);
 
   // 详情 Sheet 打开时监听 Escape 键自动关闭
   useEffect(() => {
@@ -150,13 +174,15 @@ export function TrackSheet({
     if (initialOpenRebind) {
       setAccOpen(true);
       setRebindOpen(true);
+      const nextTarget = initialRebindTarget ?? effectiveTargets[0] ?? 'apple_music';
+      setRebindTarget(nextTarget);
       const defaultQ = `${detail.canonical.title} ${detail.canonical.artist}`.trim();
       setRebindQuery(defaultQ);
-      void runCandidateSearch(defaultQ);
+      void runCandidateSearch(defaultQ, nextTarget);
     } else if (isAttentionStatus(status)) {
       setAccOpen(true);
     }
-  }, [detail, initialOpenRebind, runCandidateSearch]);
+  }, [detail, initialOpenRebind, initialRebindTarget, runCandidateSearch]);
 
   useEffect(() => {
     return () => {
@@ -168,21 +194,34 @@ export function TrackSheet({
     return null;
   }
 
+  const openRebindForTarget = (targetPlatform: TargetPlatformId) => {
+    setAccOpen(true);
+    setRebindOpen(true);
+    setRebindTarget(targetPlatform);
+    if (detail) {
+      const q = rebindQuery.trim() || `${detail.canonical.title} ${detail.canonical.artist}`.trim();
+      setRebindQuery(q);
+      void runCandidateSearch(q, targetPlatform);
+    }
+  };
+
   const handleToggleRebind = () => {
     const next = !rebindOpen;
     setRebindOpen(next);
     if (next && detail) {
+      const nextTarget = effectiveTargets[0] ?? 'apple_music';
+      setRebindTarget(nextTarget);
       const q = rebindQuery.trim() || `${detail.canonical.title} ${detail.canonical.artist}`.trim();
       setRebindQuery(q);
-      void runCandidateSearch(q);
+      void runCandidateSearch(q, nextTarget);
     }
   };
 
-  const handleRetryClick = async () => {
+  const handleRetryClick = async (targetPlatform: TargetPlatformId = defaultSingleTarget) => {
     if (!detail || actionBusy) return;
     setActionBusy(true);
     try {
-      await onRetry(detail.canonical.id);
+      await onRetry(detail.canonical.id, targetPlatform);
     } finally {
       setActionBusy(false);
     }
@@ -192,7 +231,7 @@ export function TrackSheet({
     if (!detail || actionBusy) return;
     setActionBusy(true);
     try {
-      const ok = await onRebind(detail.canonical.id, candidate);
+      const ok = await onRebind(detail.canonical.id, candidate, rebindTarget);
       if (ok) {
         setRebindOpen(false);
       }
@@ -207,11 +246,15 @@ export function TrackSheet({
     ? formatStageLabel(latestEvent.resolutionStage, latestEvent.reason)
     : '精确直配';
   const variantLabel = detail ? formatVariantLabel(detail.canonical.variantKind) : null;
-  const appleMusicTarget = detail?.targetItems.find((item) => item.platform === 'apple_music');
+  const singleTargetPlatform: TargetPlatformId = effectiveTargets[0] ?? 'apple_music';
+  const singleTargetItem = detail?.targetItems.find((item) => item.platform === singleTargetPlatform);
+  const singleTargetName = formatPlatformName(singleTargetPlatform);
   const openUrl = detail
-    ? appleMusicTarget?.rawUrl ??
-      buildAppleMusicSearchUrl(detail.canonical.title, detail.canonical.artist)
+    ? singleTargetItem?.rawUrl ??
+      buildTargetSearchUrl(singleTargetPlatform, detail.canonical.title, detail.canonical.artist)
     : '#';
+  const rebindTargetName = formatPlatformName(rebindTarget);
+  const orderedMultiTargets = TARGET_PLATFORMS.filter((t) => effectiveTargets.includes(t));
 
   return (
     <div
@@ -266,26 +309,78 @@ export function TrackSheet({
               </button>
             </div>
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap'
-              }}
-            >
-              <StatusBadge status={status} />
-              <a
-                className="btn-pri btn-pri-main"
-                href={openUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+            {isMultiTarget ? (
+              <div className="target-status-list" aria-label="目标曲库状态">
+                {orderedMultiTargets.map((targetPlatform) => {
+                  const targetItem = detail.targetItems.find((item) => item.platform === targetPlatform);
+                  const rowStatus: SyncStatus = targetItem?.syncStatus ?? 'pending';
+                  const rowUrl =
+                    targetItem?.rawUrl ??
+                    buildTargetSearchUrl(targetPlatform, detail.canonical.title, detail.canonical.artist);
+                  const rowNeedsAttention = isAttentionStatus(rowStatus);
+                  return (
+                    <div key={targetPlatform} className="target-status-row">
+                      <div className="target-status-left">
+                        <span className="target-status-name">{formatPlatformName(targetPlatform)}</span>
+                        <StatusBadge status={rowStatus} />
+                      </div>
+                      <div className="target-status-right">
+                        {rowNeedsAttention ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-pri btn-sm"
+                              disabled={actionBusy}
+                              onClick={() => void handleRetryClick(targetPlatform)}
+                            >
+                              重试
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-sec btn-sm"
+                              disabled={actionBusy}
+                              onClick={() => openRebindForTarget(targetPlatform)}
+                            >
+                              挑替代
+                            </button>
+                          </>
+                        ) : (
+                          <a
+                            className="btn-sec btn-sm"
+                            href={rowUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <span>打开 ↗</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap'
+                }}
               >
-                <ExternalIcon />
-                <span>在 Apple Music 打开</span>
-              </a>
-            </div>
+                <StatusBadge status={status} />
+                <a
+                  className="btn-pri btn-pri-main"
+                  href={openUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalIcon />
+                  <span>在 {singleTargetName} 打开</span>
+                </a>
+              </div>
+            )}
 
             <div className="acc-box">
               <button
@@ -365,24 +460,26 @@ export function TrackSheet({
                     )}
                   </div>
 
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 10 }}>
-                    <button
-                      type="button"
-                      className={status === 'failed' ? 'btn-pri btn-sm' : 'btn-sec btn-sm'}
-                      disabled={actionBusy}
-                      onClick={() => void handleRetryClick()}
-                    >
-                      {actionBusy ? '处理中...' : '让 AI 重试'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-sec btn-sm"
-                      disabled={actionBusy}
-                      onClick={handleToggleRebind}
-                    >
-                      不对？挑一首替代
-                    </button>
-                  </div>
+                  {!isMultiTarget ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 10 }}>
+                      <button
+                        type="button"
+                        className={status === 'failed' ? 'btn-pri btn-sm' : 'btn-sec btn-sm'}
+                        disabled={actionBusy}
+                        onClick={() => void handleRetryClick(singleTargetPlatform)}
+                      >
+                        {actionBusy ? '处理中...' : '让 AI 重试'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sec btn-sm"
+                        disabled={actionBusy}
+                        onClick={handleToggleRebind}
+                      >
+                        不对？挑一首替代
+                      </button>
+                    </div>
+                  ) : null}
 
                   {rebindOpen ? (
                     <div
@@ -392,6 +489,11 @@ export function TrackSheet({
                         borderTop: '1px dashed rgba(28,25,23,0.16)'
                       }}
                     >
+                      {isMultiTarget ? (
+                        <div className="target-rebind-banner" role="status">
+                          <span>正在为 {rebindTargetName} 挑选替代曲目</span>
+                        </div>
+                      ) : null}
                       <div
                         style={{
                           fontSize: 11.5,
@@ -399,19 +501,19 @@ export function TrackSheet({
                           marginBottom: 6
                         }}
                       >
-                        以下是从 Apple Music 曲库搜出的相似备选，也可输入关键词重搜：
+                        以下是从 {rebindTargetName} 曲库搜出的相似备选，也可输入关键词重搜：
                       </div>
                       <form
                         onSubmit={(event) => {
                           event.preventDefault();
-                          void runCandidateSearch(rebindQuery);
+                          void runCandidateSearch(rebindQuery, rebindTarget);
                         }}
                         style={{ display: 'flex', gap: 6 }}
                       >
                         <input
                           type="text"
                           className="input-pill"
-                          placeholder="搜索 Apple Music 曲名或歌手..."
+                          placeholder={`搜索 ${rebindTargetName} 曲名或歌手...`}
                           value={rebindQuery}
                           onCompositionStart={() => {
                             isComposingRef.current = true;
@@ -420,13 +522,13 @@ export function TrackSheet({
                             isComposingRef.current = false;
                             const value = event.currentTarget.value;
                             setRebindQuery(value);
-                            void runCandidateSearch(value);
+                            void runCandidateSearch(value, rebindTarget);
                           }}
                           onChange={(event) => {
                             const value = event.target.value;
                             setRebindQuery(value);
                             if (!isComposingRef.current) {
-                              void runCandidateSearch(value);
+                              void runCandidateSearch(value, rebindTarget);
                             }
                           }}
                         />
@@ -443,7 +545,7 @@ export function TrackSheet({
                             padding: '10px 2px'
                           }}
                         >
-                          正在检索 Apple Music 正版曲库...
+                          正在检索 {rebindTargetName} 正版曲库...
                         </div>
                       ) : searchError ? (
                         <div className="inline-error">{searchError}</div>

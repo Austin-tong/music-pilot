@@ -761,9 +761,11 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 1) 无占位平台卡（彻底移除 Spotify / 网易云 / QQ 即将支持）
+    // 1) Phase 1b 五平台分组已落地，无「即将支持」占位卡
     expect(container.textContent).not.toContain('即将支持');
-    expect(container.textContent).not.toContain('Spotify');
+    expect(container.textContent).toContain('我常听的平台');
+    expect(container.textContent).toContain('同步到的目标库');
+    expect(container.textContent).toContain('Spotify');
 
     // 2) 对称平台卡：汽水音乐 + Apple Music 均提供「测试连通」并各自调用 verify
     const verifyBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
@@ -966,9 +968,10 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       await flushPromises();
 
       // Apple Music 手机端 Sheet 显示「复制本页链接到电脑」
-      const amBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('查看登录方式')
-      ) as HTMLButtonElement;
+      const amCard = Array.from(container.querySelectorAll('article')).find((a) =>
+        a.textContent?.includes('Apple Music')
+      ) as HTMLElement;
+      const amBtn = amCard.querySelector('button') as HTMLButtonElement;
       await act(async () => {
         amBtn.click();
       });
@@ -979,10 +982,11 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
       await flushPromises();
 
-      // 汽水手机端 Sheet（未连接状态文案为「相册存码连接」）显示「保存二维码到相册」与 3 步指引
-      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('相册存码连接')
-      ) as HTMLButtonElement;
+      // 汽水手机端 Sheet（未连接状态文案为「连接」）显示「保存二维码到相册」与 3 步指引
+      const qsCard = Array.from(container.querySelectorAll('article')).find((a) =>
+        a.textContent?.includes('汽水音乐')
+      ) as HTMLElement;
+      const qsBtn = qsCard.querySelector('button') as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
       });
@@ -1074,7 +1078,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
 
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
+        b.textContent?.trim() === '连接' || b.textContent?.includes('扫码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
@@ -1215,7 +1219,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
 
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
+        b.textContent?.trim() === '连接' || b.textContent?.includes('扫码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
@@ -1369,7 +1373,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       await flushPromises();
 
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
+        b.textContent?.trim() === '连接' || b.textContent?.includes('扫码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
@@ -1536,9 +1540,10 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
       await flushPromises();
 
-      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
-      ) as HTMLButtonElement;
+      const qsCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === '汽水音乐'
+      ) as HTMLElement;
+      const qsBtn = qsCard.querySelector('button') as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
       });
@@ -1879,7 +1884,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
 
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
+        b.textContent?.trim() === '连接' || b.textContent?.includes('扫码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
@@ -2059,9 +2064,10 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       // P2：主卡片不得有断开按钮，expired 态打开弹窗底部应有断开入口
       expect(container.textContent).not.toContain('断开当前汽水账号');
 
-      const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('扫码连接')
-      ) as HTMLButtonElement;
+      const qsCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === '汽水音乐'
+      ) as HTMLElement;
+      const qsBtn = qsCard.querySelector('button') as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
         await Promise.resolve();
@@ -2256,7 +2262,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       });
 
       const qsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('相册存码连接')
+        b.textContent?.trim() === '连接' || b.textContent?.includes('相册存码连接')
       ) as HTMLButtonElement;
       await act(async () => {
         qsBtn.click();
@@ -2385,5 +2391,568 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     expect(scrollToSpy).not.toHaveBeenCalled();
     expect(strip.scrollLeft).toBe(180);
+  });
+
+  it('Phase 1b 错误脱敏：映射 qq、BRIDGE_UNAVAILABLE、BROWSER_UNAVAILABLE', () => {
+    expect(sanitizeErrorMessage('qq login failed: BRIDGE_UNAVAILABLE')).toBe(
+      'QQ 音乐 login failed: 网易云连接服务暂未就绪'
+    );
+    expect(sanitizeErrorMessage('BROWSER_UNAVAILABLE')).toBe('当前环境无法弹出登录窗口');
+  });
+
+  it('Phase 1b 平台连接分组、按钮权重克制与主卡片无断开按钮', async () => {
+    const now = Date.now();
+    const connections = [
+      {
+        id: 'c-qs',
+        platform: 'qishui' as const,
+        status: 'connected' as const,
+        cursor: null,
+        lastVerifiedAt: now,
+        hasCredentials: true,
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: 'c-ne',
+        platform: 'netease' as const,
+        status: 'expired' as const,
+        cursor: null,
+        lastVerifiedAt: now,
+        hasCredentials: true,
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: 'c-am',
+        platform: 'apple_music' as const,
+        status: 'connected' as const,
+        cursor: null,
+        lastVerifiedAt: now,
+        hasCredentials: true,
+        createdAt: now,
+        updatedAt: now
+      }
+    ];
+    const fetchImpl = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: connections }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 移动端顶栏副标题：1 对 1 -> 汽水 → Apple Music
+    expect(container.querySelector('.mob-route-btn')?.textContent).toBe('汽水 → Apple Music');
+
+    // 点击顶栏副标题直达平台连接页
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    expect(container.textContent).toContain('我常听的平台');
+    expect(container.textContent).toContain('同步到的目标库');
+    expect(container.textContent).not.toContain('断开');
+
+    const getCard = (name: string) =>
+      Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === name
+      ) as HTMLElement;
+
+    // 已连接汽水：双 .btn-sec
+    const qsBtns = Array.from(getCard('汽水音乐').querySelectorAll('button'));
+    expect(qsBtns).toHaveLength(2);
+    expect(qsBtns[0]?.className).toContain('btn-sec');
+    expect(qsBtns[1]?.className).toContain('btn-sec');
+
+    // 已过期网易云：主按钮 .btn-pri + 测试连通 .btn-sec
+    const neBtns = Array.from(getCard('网易云音乐').querySelectorAll('button'));
+    expect(neBtns).toHaveLength(2);
+    expect(neBtns[0]?.className).toContain('btn-pri');
+    expect(neBtns[0]?.textContent).toContain('去续期');
+    expect(neBtns[1]?.className).toContain('btn-sec');
+
+    // 未连接 QQ（同组已有汽水已连）：单枚 .btn-sec「连接」
+    const qqBtns = Array.from(getCard('QQ 音乐').querySelectorAll('button'));
+    expect(qqBtns).toHaveLength(1);
+    expect(qqBtns[0]?.className).toContain('btn-sec');
+    expect(qqBtns[0]?.textContent?.trim()).toBe('连接');
+
+    // 未连接 Spotify（同组已有 Apple Music 已连）：单枚 .btn-sec「连接」
+    const spBtns = Array.from(getCard('Spotify').querySelectorAll('button'));
+    expect(spBtns).toHaveLength(1);
+    expect(spBtns[0]?.className).toContain('btn-sec');
+    expect(spBtns[0]?.textContent?.trim()).toBe('连接');
+  });
+
+  it('Phase 1b Spotify OAuth2：未配 Client ID 引导保存、授权发起与回跳成功/取消处理', async () => {
+    let spotifyClientId: string | null = null;
+    const patchCalls: Array<Record<string, unknown>> = [];
+    const callbackCalls: Array<Record<string, unknown>> = [];
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patchCalls.push(body);
+        spotifyClientId = String(body.spotifyClientId ?? '');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/spotify/oauth/callback') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        callbackCalls.push(body);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              connection: {
+                id: 'c-sp',
+                platform: 'spotify',
+                status: 'connected',
+                cursor: null,
+                lastVerifiedAt: Date.now(),
+                hasCredentials: true,
+                createdAt: Date.now(),
+                updatedAt: Date.now()
+              }
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    // 1) 未配置 Client ID -> 打开 SpotifyAuthSheet -> 保存 Client ID
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+    ) as HTMLElement;
+    await act(async () => {
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('需要先填写 Spotify 应用编号');
+    const cidInput = container.querySelector('#spotify-client-id') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(cidInput, 'my-spotify-client-id');
+      cidInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      (container.querySelector('[role="dialog"] button[type="submit"]') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    expect(patchCalls[0]).toEqual({ spotifyClientId: 'my-spotify-client-id' });
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('前往 Spotify 官方授权');
+
+    // 2) 回跳成功：携带 ?code=abc&state=xyz -> 清理 URL + 调 callback + Toast
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    window.history.replaceState({}, '', '/?code=abc&state=xyz');
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    expect(callbackCalls[0]).toEqual({ code: 'abc', state: 'xyz' });
+    expect(window.location.search).toBe('');
+    expect(container.textContent).toContain('Spotify 已连接，将自动同步正版曲目');
+
+    // 3) 回跳取消：携带 ?error=access_denied -> 清理 URL + 自动打开 Sheet + 错误条
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    window.history.replaceState({}, '', '/?error=access_denied');
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    expect(window.location.search).toBe('');
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('已取消 Spotify 授权，随时可重新连接');
+  });
+
+  it('Phase 1b QQ 音乐桌面切换与手机存码 + 网易云 BRIDGE_UNAVAILABLE 自动展开 + 多来源导入与多目标 TrackSheet', async () => {
+    const now = Date.now();
+    const deleteCalls: string[] = [];
+    const importCalls: string[] = [];
+    const searchCalls: string[] = [];
+    const rebindCalls: Array<Record<string, unknown>> = [];
+    const connections = [
+      { id: 'c-qs', platform: 'qishui' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now },
+      { id: 'c-ne', platform: 'netease' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now },
+      { id: 'c-am', platform: 'apple_music' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now },
+      { id: 'c-sp', platform: 'spotify' as const, status: 'connected' as const, cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now }
+    ];
+
+    const multiTrack = makeTrackSummary('mt1', '稻香', 'synced');
+    const multiDetail: TrackDetail = {
+      ...makeTrackDetail('mt1', '稻香', 'synced'),
+      targetItems: [
+        {
+          id: 'tgt-am', userId: 'local-user', canonicalTrackId: 'mt1', platform: 'apple_music', role: 'target',
+          platformTrackId: 'am-1', rawTitle: '稻香', rawArtist: '周杰伦', rawAlbum: '魔杰座',
+          rawUrl: 'https://music.apple.com/cn/song/1', variantKind: 'original', syncStatus: 'synced',
+          matchReason: '已入库', createdAt: now, updatedAt: now
+        },
+        {
+          id: 'tgt-sp', userId: 'local-user', canonicalTrackId: 'mt1', platform: 'spotify', role: 'target',
+          platformTrackId: 'sp-1', rawTitle: '稻香', rawArtist: '周杰伦', rawAlbum: '魔杰座',
+          rawUrl: null, variantKind: 'original', syncStatus: 'unavailable',
+          matchReason: '暂无正版', createdAt: now, updatedAt: now
+        }
+      ]
+    };
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, disconnected: true }), { status: 200 }));
+      }
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks/mt1/rebind')) {
+        rebindCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'spotify', platformTrackId: 'sp-alt', canonicalTrackId: 'mt1',
+              resolutionStage: 'cache', status: 'synced', targetCatalogTrackId: 'sp-alt',
+              reason: '手动替代', skippedWrite: false
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks/mt1')) {
+        return Promise.resolve(new Response(JSON.stringify(multiDetail), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [multiTrack], total: 1, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/targets/')) {
+        searchCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              platform: 'spotify', query: '稻香 周杰伦',
+              items: [{ platformTrackId: 'sp-alt', title: '稻香 (Official)', artist: '周杰伦', album: '魔杰座', releaseYear: 2008, isrc: null, artworkUrl: null, rawUrl: null, variantKind: 'original' }]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: connections }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+        );
+      }
+      if (url.includes('/import-history')) {
+        importCalls.push(url);
+        return Promise.resolve(
+          new Response(JSON.stringify({ page: 1, pageSize: 50, importedCount: 3, filterMode: 'all', nextCursor: null, hasMore: false, total: 3 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/qq/web-login/start') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 'BROWSER_UNAVAILABLE', message: 'BROWSER_UNAVAILABLE' } }), { status: 400 })
+        );
+      }
+      if (url === '/v1/connections/qq/qr/start') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ sessionId: 'qq-qr-1', qrUrl: 'https://y.qq.com/qr', qrImageDataUrl: 'data:image/png;base64,AA==', expiresAt: now + 60_000 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/netease/qr/start') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 'BRIDGE_UNAVAILABLE', message: 'BRIDGE_UNAVAILABLE' } }), { status: 502 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 移动端顶栏副标题：2 个来源 → 2 个目标
+    expect(container.querySelector('.mob-route-btn')?.textContent).toBe('2 个来源 → 2 个目标');
+
+    // 打开多目标 TrackSheet：显示 2 行目标曲库状态条，Spotify 点击「挑替代」显式标注并搜索 spotify
+    const songRow = container.querySelector('.song-row') as HTMLButtonElement;
+    await act(async () => {
+      songRow.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('.target-status-list')?.textContent).toContain('Apple Music');
+    expect(container.querySelector('.target-status-list')?.textContent).toContain('Spotify');
+    const pickAltBtn = Array.from(container.querySelectorAll('.target-status-row button')).find((b) =>
+      b.textContent?.trim() === '挑替代'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pickAltBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('.target-rebind-banner')?.textContent).toContain('正在为 Spotify 挑选替代曲目');
+    expect(searchCalls[0]).toContain('/v1/targets/spotify/search');
+    const chooseBtn = Array.from(container.querySelectorAll('.cand-row button')).find((b) =>
+      b.textContent?.trim() === '选这首'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      chooseBtn.click();
+    });
+    await flushPromises();
+    expect(rebindCalls[0]).toMatchObject({ targetPlatform: 'spotify', targetCatalogId: 'sp-alt' });
+
+    // 切到平台连接页
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // 多来源历史导入：显示来源切换胶囊，切换到网易云后按钮文案联动并调 netease/import-history
+    const allHistoryRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.trim() === '全部历史'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allHistoryRadio.click();
+    });
+    await flushPromises();
+    const neteasePill = Array.from(container.querySelectorAll('.source-pill')).find((b) =>
+      b.textContent?.includes('网易云音乐')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neteasePill.click();
+    });
+    await flushPromises();
+    const importBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('开始导入网易云音乐全部历史')
+    ) as HTMLButtonElement;
+    expect(importBtn).toBeDefined();
+    await act(async () => {
+      importBtn.click();
+    });
+    await flushPromises();
+    expect(importCalls[0]).toBe('/v1/connections/netease/import-history');
+
+    // 网易云 Sheet：BRIDGE_UNAVAILABLE 自动展开服务地址与手动凭证
+    const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
+    ) as HTMLElement;
+    await act(async () => {
+      (neCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('尚未连上网易云连接服务');
+    expect(container.querySelector('#netease-bridge-url')).not.toBeNull();
+    // 底部断开按钮 + 原位确认条
+    const neDisconnectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('断开当前网易云音乐账号')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neDisconnectBtn.click();
+    });
+    await flushPromises();
+    const confirmDisconnectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.trim() === '确认断开'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      confirmDisconnectBtn.click();
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/netease');
+
+    // 关闭网易云 Sheet，打开 QQ 音乐 Sheet -> 测试 BROWSER_UNAVAILABLE 提示 & 切扫码
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    const qqCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'QQ 音乐'
+    ) as HTMLElement;
+    await act(async () => {
+      (qqCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const qqWebBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      qqWebBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('当前服务器无法弹出浏览器');
+    const qqQrRadio = Array.from(container.querySelectorAll('[role="dialog"] button[role="radio"]')).find((b) =>
+      b.textContent?.includes('扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      qqQrRadio.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"] img[alt="QQ 音乐登录二维码"]')).not.toBeNull();
+  });
+
+  it('Phase 1b Apple Music 与 Spotify Sheet 底部低调断开账号', async () => {
+    const now = Date.now();
+    const deleteCalls: string[] = [];
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, disconnected: true }), { status: 200 }));
+      }
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                { id: 'c-am', platform: 'apple_music', status: 'connected', cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now },
+                { id: 'c-sp', platform: 'spotify', status: 'connected', cursor: null, lastVerifiedAt: now, hasCredentials: true, createdAt: now, updatedAt: now }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId: 'cid-1' }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // Apple Music 断开
+    const amCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'Apple Music'
+    ) as HTMLElement;
+    await act(async () => {
+      (amCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    await act(async () => {
+      (Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('断开当前 Apple Music 账号')
+      ) as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    await act(async () => {
+      (Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.trim() === '确认断开'
+      ) as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    // 关闭 Apple Music，打开 Spotify 断开
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+    ) as HTMLElement;
+    await act(async () => {
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    await act(async () => {
+      (Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('断开当前 Spotify 账号')
+      ) as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    await act(async () => {
+      (Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.trim() === '确认断开'
+      ) as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    expect(deleteCalls).toEqual(['/v1/connections/apple-music', '/v1/connections/spotify']);
   });
 });

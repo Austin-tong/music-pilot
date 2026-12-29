@@ -2,21 +2,28 @@ import { sanitizeErrorMessage } from './copy';
 import type {
   AppleMusicWebLoginResponse,
   AuthStatusResponse,
+  ConnectionVerifyResponse,
+  DisconnectResponse,
+  ImportHistoryRequest,
   ImportHistoryResponse,
-  ImportRange,
   LlmTestResponse,
   PagedResult,
   PlatformId,
   PublicConnectionView,
   QrPollResponse,
   QrStartResponse,
+  SourcePlatformId,
+  SpotifyOAuthCallbackResponse,
+  SpotifyOAuthStartResponse,
   SyncEvent,
   SyncStatus,
+  TargetPlatformAlias,
   TargetSearchResponse,
   TrackDetail,
   TrackSummary,
   TrackSyncOutcome,
-  UserSettingsView
+  UserSettingsView,
+  WebLoginResponse
 } from './types';
 
 export class ApiError extends Error {
@@ -161,7 +168,7 @@ export class MusicPilotApi {
   }
 
   searchTargetCatalog(
-    platform: 'apple-music' | 'spotify',
+    platform: TargetPlatformAlias,
     query: string,
     limit = 10,
     signal?: AbortSignal
@@ -192,6 +199,8 @@ export class MusicPilotApi {
   updateSettings(patch: {
     autoSyncEnabled?: boolean;
     aiFallbackEnabled?: boolean;
+    spotifyClientId?: string | null;
+    neteaseBridgeUrl?: string | null;
   }): Promise<UserSettingsView> {
     return this.request<UserSettingsView>('/v1/settings', {
       method: 'PATCH',
@@ -256,15 +265,8 @@ export class MusicPilotApi {
     );
   }
 
-  importQishuiHistory(payload: {
-    range: ImportRange;
-    since?: string;
-    page?: number;
-    pageSize?: number;
-    cursor?: string | null;
-    importSessionId?: string | null;
-  }): Promise<ImportHistoryResponse> {
-    return this.request<ImportHistoryResponse>('/v1/connections/qishui/import-history', {
+  importHistory(platform: SourcePlatformId, payload: ImportHistoryRequest): Promise<ImportHistoryResponse> {
+    return this.request<ImportHistoryResponse>(`/v1/connections/${platform}/import-history`, {
       method: 'POST',
       body: JSON.stringify({
         range: payload.range,
@@ -277,14 +279,20 @@ export class MusicPilotApi {
     });
   }
 
-  verifyQishui(): Promise<{
-    valid: boolean;
-    accountLabel: string | null;
-    latencyMs?: number;
-    reason?: string;
-    connection: PublicConnectionView | null;
-  }> {
-    return this.request('/v1/connections/qishui/verify', {
+  importQishuiHistory(payload: ImportHistoryRequest): Promise<ImportHistoryResponse> {
+    return this.importHistory('qishui', payload);
+  }
+
+  importNeteaseHistory(payload: ImportHistoryRequest): Promise<ImportHistoryResponse> {
+    return this.importHistory('netease', payload);
+  }
+
+  importQqHistory(payload: ImportHistoryRequest): Promise<ImportHistoryResponse> {
+    return this.importHistory('qq', payload);
+  }
+
+  verifyQishui(): Promise<ConnectionVerifyResponse> {
+    return this.request<ConnectionVerifyResponse>('/v1/connections/qishui/verify', {
       method: 'POST',
       body: JSON.stringify({})
     });
@@ -307,13 +315,145 @@ export class MusicPilotApi {
     });
   }
 
-  disconnectQishui(): Promise<{
-    ok: boolean;
-    disconnected: boolean;
-    platform: 'qishui';
-  }> {
-    return this.request('/v1/connections/qishui', {
+  disconnectQishui(): Promise<DisconnectResponse> {
+    return this.request<DisconnectResponse>('/v1/connections/qishui', {
       method: 'DELETE'
+    });
+  }
+
+  disconnectAppleMusic(): Promise<DisconnectResponse> {
+    return this.request<DisconnectResponse>('/v1/connections/apple-music', {
+      method: 'DELETE'
+    });
+  }
+
+  disconnectSpotify(): Promise<DisconnectResponse> {
+    return this.request<DisconnectResponse>('/v1/connections/spotify', {
+      method: 'DELETE'
+    });
+  }
+
+  disconnectNetease(): Promise<DisconnectResponse> {
+    return this.request<DisconnectResponse>('/v1/connections/netease', {
+      method: 'DELETE'
+    });
+  }
+
+  disconnectQq(): Promise<DisconnectResponse> {
+    return this.request<DisconnectResponse>('/v1/connections/qq', {
+      method: 'DELETE'
+    });
+  }
+
+  startSpotifyOAuth(payload: {
+    clientId?: string;
+    redirectUri?: string;
+  } = {}): Promise<SpotifyOAuthStartResponse> {
+    return this.request<SpotifyOAuthStartResponse>('/v1/connections/spotify/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  completeSpotifyOAuth(payload: {
+    code: string;
+    state: string;
+  }): Promise<SpotifyOAuthCallbackResponse> {
+    return this.request<SpotifyOAuthCallbackResponse>('/v1/connections/spotify/oauth/callback', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  verifySpotify(): Promise<ConnectionVerifyResponse> {
+    return this.request<ConnectionVerifyResponse>('/v1/connections/spotify/verify', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  startQqWebLogin(): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>('/v1/connections/qq/web-login/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollQqWebLogin(sessionId: string): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>(
+      `/v1/connections/qq/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelQqWebLogin(sessionId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/v1/connections/qq/web-login/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE'
+      }
+    );
+  }
+
+  startQqQr(): Promise<QrStartResponse> {
+    return this.request<QrStartResponse>('/v1/connections/qq/qr/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollQqQr(sessionId: string): Promise<QrPollResponse> {
+    return this.request<QrPollResponse>(
+      `/v1/connections/qq/qr/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  connectQq(payload: { cookie: string }): Promise<{
+    connection: PublicConnectionView;
+    accountLabel?: string | null;
+  }> {
+    return this.request('/v1/connections/qq', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  verifyQq(): Promise<ConnectionVerifyResponse> {
+    return this.request<ConnectionVerifyResponse>('/v1/connections/qq/verify', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  startNeteaseQr(payload: { bridgeBaseUrl?: string } = {}): Promise<QrStartResponse> {
+    return this.request<QrStartResponse>('/v1/connections/netease/qr/start', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  pollNeteaseQr(sessionId: string): Promise<QrPollResponse> {
+    return this.request<QrPollResponse>(
+      `/v1/connections/netease/qr/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  connectNetease(payload: {
+    cookie: string;
+    bridgeBaseUrl?: string;
+  }): Promise<{
+    connection: PublicConnectionView;
+    accountLabel?: string | null;
+  }> {
+    return this.request('/v1/connections/netease', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  verifyNetease(): Promise<ConnectionVerifyResponse> {
+    return this.request<ConnectionVerifyResponse>('/v1/connections/netease/verify', {
+      method: 'POST',
+      body: JSON.stringify({})
     });
   }
 
@@ -354,14 +494,8 @@ export class MusicPilotApi {
     );
   }
 
-  verifyAppleMusic(): Promise<{
-    valid: boolean;
-    accountLabel: string | null;
-    latencyMs?: number;
-    reason?: string;
-    connection: PublicConnectionView | null;
-  }> {
-    return this.request('/v1/connections/apple-music/verify', {
+  verifyAppleMusic(): Promise<ConnectionVerifyResponse> {
+    return this.request<ConnectionVerifyResponse>('/v1/connections/apple-music/verify', {
       method: 'POST',
       body: JSON.stringify({})
     });
