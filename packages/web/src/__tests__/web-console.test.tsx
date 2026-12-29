@@ -3334,4 +3334,222 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     await flushPromises();
     expect(neteaseQrCalls.length).toBe(qrCallsBeforeSave);
   });
+
+  it('回归 P2：慢 PATCH 期间 Esc 关闭后重开，网易云「保存并重连」不锁死', async () => {
+    let resolvePatchSettings: ((res: Response) => void) | null = null;
+    const neteaseQrCalls: string[] = [];
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings' && init?.method === 'PATCH') {
+        return new Promise<Response>((resolve) => {
+          resolvePatchSettings = resolve;
+        });
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, neteaseBridgeUrl: null }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/netease/qr/start') {
+        neteaseQrCalls.push(url);
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 'BRIDGE_UNAVAILABLE', message: 'BRIDGE_UNAVAILABLE' } }), { status: 502 })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const openNeteaseSheet = async () => {
+      const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
+      ) as HTMLElement;
+      await act(async () => {
+        (neCard.querySelector('button') as HTMLButtonElement).click();
+      });
+      await flushPromises();
+      if (!container.querySelector('#netease-bridge-url')) {
+        const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+          b.textContent?.includes('高级：服务地址与手动凭证')
+        ) as HTMLButtonElement;
+        await act(async () => {
+          advBtn.click();
+        });
+        await flushPromises();
+      }
+    };
+    const findSaveBridgeBtn = () =>
+      Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('保存并重连') || b.textContent?.includes('保存中')
+      ) as HTMLButtonElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
+    await openNeteaseSheet();
+    const bridgeInput = container.querySelector('#netease-bridge-url') as HTMLInputElement;
+    await act(async () => {
+      setter?.call(bridgeInput, 'http://127.0.0.1:4000');
+      bridgeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      findSaveBridgeBtn().click();
+    });
+    await flushPromises();
+    // 保存进行中：按钮进入保存中且禁用
+    expect(findSaveBridgeBtn().textContent).toContain('保存中');
+    expect(findSaveBridgeBtn().disabled).toBe(true);
+
+    // 慢 PATCH 挂起期间按 Esc 关闭
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    // 重新打开：按钮不得停留在「保存中」禁用态
+    await openNeteaseSheet();
+    expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
+    expect(findSaveBridgeBtn().disabled).toBe(false);
+
+    // 迟到的 PATCH 返回后也不得把按钮重新锁死，也不得重启扫码轮询
+    const qrCallsAfterReopen = neteaseQrCalls.length;
+    expect(resolvePatchSettings).not.toBeNull();
+    await act(async () => {
+      resolvePatchSettings!(
+        new Response(
+          JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, neteaseBridgeUrl: 'http://127.0.0.1:4000' }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+    expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
+    expect(findSaveBridgeBtn().disabled).toBe(false);
+    expect(neteaseQrCalls.length).toBe(qrCallsAfterReopen);
+  });
+
+  it('回归 P2：网易云正常保存并重连完成后「保存并重连」按钮复位可点', async () => {
+    const patchCalls: string[] = [];
+    const neteaseQrCalls: string[] = [];
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings' && init?.method === 'PATCH') {
+        patchCalls.push(url);
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, neteaseBridgeUrl: 'http://127.0.0.1:4000' }), { status: 200 })
+        );
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, neteaseBridgeUrl: null }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections/netease/qr/start') {
+        neteaseQrCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'ne-session-1',
+              qrUrl: 'https://example.invalid/qr',
+              qrImageDataUrl: null,
+              expiresAt: Date.now() + 60_000
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+      a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
+    ) as HTMLElement;
+    await act(async () => {
+      (neCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    if (!container.querySelector('#netease-bridge-url')) {
+      const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级：服务地址与手动凭证')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        advBtn.click();
+      });
+      await flushPromises();
+    }
+
+    const findSaveBridgeBtn = () =>
+      Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('保存并重连') || b.textContent?.includes('保存中')
+      ) as HTMLButtonElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
+    const qrCallsBeforeSave = neteaseQrCalls.length;
+    const bridgeInput = container.querySelector('#netease-bridge-url') as HTMLInputElement;
+    await act(async () => {
+      setter?.call(bridgeInput, 'http://127.0.0.1:4000');
+      bridgeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      findSaveBridgeBtn().click();
+    });
+    await flushPromises();
+
+    // 保存 + 重连走完：startQr 已重新取码，且按钮复位可点
+    expect(patchCalls.length).toBe(1);
+    expect(neteaseQrCalls.length).toBe(qrCallsBeforeSave + 1);
+    expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
+    expect(findSaveBridgeBtn().disabled).toBe(false);
+
+    // 再次点击仍然可用（不再被残留的 saving 状态拦截）
+    await act(async () => {
+      findSaveBridgeBtn().click();
+    });
+    await flushPromises();
+    expect(patchCalls.length).toBe(2);
+    expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
+    expect(findSaveBridgeBtn().disabled).toBe(false);
+  });
 });

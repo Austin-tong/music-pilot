@@ -2479,8 +2479,15 @@ export function NeteaseAuthSheet({
 
   const pollTimerRef = useRef<number | null>(null);
   const attemptIdRef = useRef<number>(0);
+  // 保存服务地址使用独立序号：扫码 attemptId 会被 startQr 递增，不能用来判断保存是否仍然有效
+  const bridgeSaveSeqRef = useRef<number>(0);
   const isOpenRef = useRef<boolean>(open);
   isOpenRef.current = open;
+
+  const resetBridgeSaving = () => {
+    bridgeSaveSeqRef.current += 1;
+    setBridgeSaving(false);
+  };
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -2586,8 +2593,10 @@ export function NeteaseAuthSheet({
   useEffect(() => {
     if (!open) {
       nextAttempt();
+      resetBridgeSaving();
       return;
     }
+    resetBridgeSaving();
     setBridgeUrlInput(savedBridgeUrl ?? '');
     setBridgeUnavailable(false);
     setAdvOpen(false);
@@ -2605,6 +2614,7 @@ export function NeteaseAuthSheet({
     window.addEventListener('keydown', onKeyDown);
     return () => {
       nextAttempt();
+      resetBridgeSaving();
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
@@ -2631,26 +2641,27 @@ export function NeteaseAuthSheet({
 
   const handleSaveBridgeAndReconnect = async () => {
     if (bridgeSaving) return;
-    const saveAttemptId = attemptIdRef.current;
+    bridgeSaveSeqRef.current += 1;
+    const saveSeq = bridgeSaveSeqRef.current;
     setBridgeSaving(true);
     setManualError('');
     const trimmed = bridgeUrlInput.trim();
     try {
       await api.updateSettings({ neteaseBridgeUrl: trimmed || null });
-      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
       onToast('已保存连接服务地址');
       await onConnected();
-      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
       await startQr(false, trimmed);
     } catch (err) {
-      if (!isOpenRef.current || attemptIdRef.current !== saveAttemptId) return;
+      if (!isOpenRef.current || bridgeSaveSeqRef.current !== saveSeq) return;
       setManualError(
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '保存服务地址失败，请重试')
           : '保存服务地址失败，请重试'
       );
     } finally {
-      if (isOpenRef.current && attemptIdRef.current === saveAttemptId) {
+      if (bridgeSaveSeqRef.current === saveSeq) {
         setBridgeSaving(false);
       }
     }
