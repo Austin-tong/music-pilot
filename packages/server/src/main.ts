@@ -1,6 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { AppleMusicWebAdapter } from '../../adapters/apple-music/src/index.js';
-import { SpotifyTargetAdapter } from '../../adapters/spotify/src/index.js';
+import { SpotifyTargetAdapter, createSpotifyWebSessionRefresher } from '../../adapters/spotify/src/index.js';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
@@ -61,6 +61,9 @@ function start(): void {
   const entitlementGate = new OpenSourceEntitlementGate();
   const appleMusicAdapter = new AppleMusicWebAdapter();
   const spotifyAdapter = new SpotifyTargetAdapter({
+    // 网页登录会话（web_session）续期：无头持久化浏览器复用 dataDir 下的
+    // browser-profile-spotify（与 Apple Music / QQ 完全隔离），天然免疫 TOTP 密钥轮换。
+    webSessionRefresher: createSpotifyWebSessionRefresher({ dataDir }),
     onCredentialsRefreshed: (account, updatedCredentials) => {
       const latest = vaultStore.getAccount(account.userId, 'spotify');
       if (

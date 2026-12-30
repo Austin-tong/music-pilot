@@ -132,6 +132,23 @@ export interface WebLoginResponse {
 
 export type AppleMusicWebLoginResponse = WebLoginResponse;
 
+/**
+ * Spotify 一键网页登录会话状态（服务端绝不回传任何 Token / Cookie 原文）。
+ */
+export interface SpotifyWebLoginResponse {
+  sessionId: string;
+  status: 'waiting' | 'confirmed' | 'expired' | 'failed';
+  message: string;
+  /** 来自 GET /v1/me 的市场代码（大写两位），未确认时为 null。 */
+  market?: string | null;
+  accountLabel?: string | null;
+  /** 会话绝对截止时间（毫秒）。 */
+  expiresAt: number;
+  /** 已确认会话的 accessToken 到期时间（毫秒），未确认时为 null。 */
+  tokenExpiresAt?: number | null;
+  account?: PublicConnectionView | null;
+}
+
 export interface SpotifyOAuthStartResponse {
   state: string;
   authUrl: string;
