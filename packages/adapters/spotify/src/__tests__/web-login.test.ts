@@ -839,7 +839,8 @@ describe('2026 Web Player Pathfinder 兜底与 HTTP 429 回归', () => {
     expect(finalState?.status).toBe('confirmed');
     expect(finalState?.accountLabel).toBe('RealUser');
     expect(finalState?.market).toBe('IN');
-    expect(meCalls).toBeGreaterThanOrEqual(1);
+    // 默认 apiBaseUrl + 有 clientToken/pathfinderProfile 时彻底绕过必然 429 的 /v1/me
+    expect(meCalls).toBe(0);
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 

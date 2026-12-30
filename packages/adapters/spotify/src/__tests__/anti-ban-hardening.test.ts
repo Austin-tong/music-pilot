@@ -780,4 +780,156 @@ describe('Spotify 隔夜 expired 根因修复', () => {
       })
     );
   });
+
+  it('启动时序回归: 半成品候选(无 clientToken/pathfinderProfile)静默等待，完整候选到达后直连 Pathfinder 且 /v1/me 调用为 0', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-startup-order-'));
+    tempDirs.push(dir);
+    const { handle } = makeBrowserHandle();
+    const socket = new FakeCdpSocket();
+    let meCalls = 0;
+    let pfCalls = 0;
+    const fetchImpl: typeof globalThis.fetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/me')) {
+        meCalls += 1;
+        return Promise.resolve(new Response('rate limited', { status: 429 }));
+      }
+      if (url.includes('/pathfinder/v2/query')) {
+        pfCalls += 1;
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+          operationName?: string;
+        };
+        if (body.operationName === 'profileAttributes') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: {
+                  me: {
+                    profile: { accountId: 'acc-real-1', name: 'RealOwner', uri: 'spotify:user:acc-real-1' }
+                  }
+                }
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ data: { me: { account: { country: 'US' } } } }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    });
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      fetchImpl,
+      timeoutMs: 5_000,
+      nudgeDelayMs: 0
+    });
+
+    const promise = refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    await new Promise((r) => setTimeout(r, 15));
+    socket.emit('open');
+
+    // 先到达半成品候选：有 accessToken 与 sp_dc，但无 clientToken 与 pathfinderProfile
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-half',
+        request: {
+          url: 'https://open.spotify.com/api/token',
+          headers: { Authorization: 'Bearer tok-startup', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(meCalls).toBe(0);
+    expect(pfCalls).toBe(0);
+
+    // 几百毫秒后同一 accessToken 补充 client-token 到达 -> collector 重新上报并直连 Pathfinder 成功
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-full',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: {
+            Authorization: 'Bearer tok-startup',
+            'client-token': 'ct-ready-1',
+            Cookie: 'sp_dc=sp-dc-1'
+          }
+        }
+      }
+    });
+
+    const refreshed = await promise;
+    expect(refreshed.accessToken).toBe('tok-startup');
+    expect(refreshed.clientToken).toBe('ct-ready-1');
+    expect(refreshed.platformUserId).toBe('acc-real-1');
+    expect(refreshed.market).toBe('US');
+    expect(meCalls).toBe(0);
+    expect(pfCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it('默认 apiBaseUrl 且有 clientToken 时 verifySpotifyWebSession 直连 Pathfinder，/v1/me 调用为 0', async () => {
+    let meCalls = 0;
+    let pfCalls = 0;
+    const fetchImpl: typeof globalThis.fetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/me')) {
+        meCalls += 1;
+        return Promise.resolve(new Response('rate limited', { status: 429 }));
+      }
+      if (url.includes('/pathfinder/v2/query')) {
+        pfCalls += 1;
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+          operationName?: string;
+        };
+        if (body.operationName === 'profileAttributes') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: {
+                  me: {
+                    profile: { accountId: 'acc-direct-pf', name: 'DirectPf', uri: 'spotify:user:acc-direct-pf' }
+                  }
+                }
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ data: { me: { account: { country: 'JP' } } } }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    });
+
+    const result = await verifySpotifyWebSession(
+      {
+        accessToken: 'tok-live',
+        clientToken: 'ct-live',
+        apiBaseUrl: 'https://api.spotify.com'
+      },
+      { fetchImpl }
+    );
+    expect(result).toEqual({
+      valid: true,
+      accountLabel: 'DirectPf',
+      platformUserId: 'acc-direct-pf',
+      market: 'JP'
+    });
+    expect(meCalls).toBe(0);
+    expect(pfCalls).toBeGreaterThanOrEqual(1);
+  });
 });

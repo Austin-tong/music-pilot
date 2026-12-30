@@ -832,6 +832,7 @@ function createSpotifyCdpCollector(
   let capturedPathfinderMarket: string | null = null;
 
   const reportedFingerprints = new Set<string>();
+  const reportedEnrichment = new Map<string, string>();
   const failedFingerprints = new Set<string>();
   const transientFailedFingerprints = new Map<string, number>();
   const attachedPageSessionIds = new Set<string>();
@@ -870,7 +871,14 @@ function createSpotifyCdpCollector(
       return;
     }
     const fingerprint = fingerprintOf(capturedAccessToken, capturedSpDc);
-    if (reportedFingerprints.has(fingerprint) || failedFingerprints.has(fingerprint)) {
+    if (failedFingerprints.has(fingerprint)) {
+      return;
+    }
+    const enrichmentKey = `${capturedClientToken ? '1' : '0'}:${capturedPathfinderProfile ? '1' : '0'}`;
+    if (
+      reportedFingerprints.has(fingerprint) &&
+      reportedEnrichment.get(fingerprint) === enrichmentKey
+    ) {
       return;
     }
     const cooldownUntil = transientFailedFingerprints.get(fingerprint);
@@ -881,6 +889,7 @@ function createSpotifyCdpCollector(
       transientFailedFingerprints.delete(fingerprint);
     }
     reportedFingerprints.add(fingerprint);
+    reportedEnrichment.set(fingerprint, enrichmentKey);
     const candidate: SpotifyCapturedCandidate = {
       accessToken: capturedAccessToken,
       expiresAt: capturedExpiresAt,
@@ -1370,6 +1379,7 @@ function createSpotifyCdpCollector(
       checkedWithProfile = false
     ): void {
       reportedFingerprints.delete(fingerprint);
+      reportedEnrichment.delete(fingerprint);
       if (capturedPathfinderProfile && !checkedWithProfile) {
         // 校验进行期间刚捕获到 Pathfinder profileAttributes：立即重校，不再白等 Retry-After 冷却
         transientFailedFingerprints.delete(fingerprint);
@@ -1382,6 +1392,7 @@ function createSpotifyCdpCollector(
       disposed = true;
       clearTimers();
       reportedFingerprints.clear();
+      reportedEnrichment.clear();
       failedFingerprints.clear();
       transientFailedFingerprints.clear();
       trackedRequestIds.clear();
@@ -1465,6 +1476,53 @@ export async function verifySpotifyWebSession(
 
   try {
     const normalizedApiBaseUrl = input.apiBaseUrl.replace(/\/+$/, '');
+
+    // 默认真实 Spotify API 下只要已有 clientToken，直接优先走 Pathfinder 彻底绕过必然 429 的 /v1/me
+    if (
+      input.clientToken &&
+      normalizedApiBaseUrl === DEFAULT_SPOTIFY_API_BASE_URL &&
+      options.pathfinderUrl === undefined
+    ) {
+      const pf = await querySpotifyPathfinderProfile({
+        accessToken: input.accessToken,
+        clientToken: input.clientToken,
+        appPlatform: input.appPlatform,
+        spotifyAppVersion: input.spotifyAppVersion,
+        profileQuery: input.profileQuery,
+        accountQuery: input.accountQuery,
+        fetchImpl,
+        timeoutMs,
+        signal: controller.signal
+      });
+      if (pf.status === 'ok') {
+        return {
+          valid: true,
+          accountLabel: pf.profile.accountLabel,
+          platformUserId: pf.profile.platformUserId,
+          market: input.pathfinderMarket ?? pf.profile.market ?? null
+        };
+      }
+      if (pf.status === 'unauthorized') {
+        return invalid;
+      }
+      if (pf.status === 'rate_limited') {
+        throw new RateLimitedError(
+          pf.retryAfterMs,
+          'Spotify 账号校验触发限流，请稍后重试'
+        );
+      }
+      if (pf.status === 'hash_mismatch') {
+        throw new DomainError(
+          'UPSTREAM_ERROR',
+          SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE
+        );
+      }
+      throw new DomainError(
+        'UPSTREAM_UNAVAILABLE',
+        'Spotify 账号校验暂时不可用，请稍后重试'
+      );
+    }
+
     const headers: Record<string, string> = {
       Authorization: `Bearer ${input.accessToken}`,
       Accept: 'application/json',
@@ -1521,6 +1579,12 @@ export async function verifySpotifyWebSession(
         }
         if (pf.status === 'unauthorized') {
           return invalid;
+        }
+        if (pf.status === 'rate_limited') {
+          throw new RateLimitedError(
+            pf.retryAfterMs,
+            'Spotify 账号校验触发限流，请稍后重试'
+          );
         }
         if (pf.status === 'hash_mismatch') {
           throw new DomainError(
@@ -2206,6 +2270,7 @@ export function createSpotifyWebSessionRefresher(
   const detectBrowser = options.detectBrowser ?? (() => detectChromiumExecutable());
   const launchBrowser = options.launchBrowser ?? defaultLaunchHeadlessBrowser;
   const createWebSocket = options.createWebSocket ?? defaultCreateWebSocket;
+  const hasCustomCheckAuth = options.checkAuth !== undefined;
   const checkAuthFn: SpotifyWebLoginAuthChecker =
     options.checkAuth ??
     ((input) => verifySpotifyWebSession(input, { fetchImpl }));
@@ -2376,6 +2441,16 @@ export function createSpotifyWebSessionRefresher(
             }
             if (candidate.expiresAt !== null && candidate.expiresAt <= now()) {
               collector?.markFailed(candidate.fingerprint);
+              return;
+            }
+            // 默认真实 Spotify 无头启动阶段：若 /api/token 先到但 client-token 与 pathfinderProfile 均未就绪，
+            // 先静默等待它们到达再校验，避免提前拿半成品白撞 /v1/me 触发 429 中止续期。
+            if (
+              apiBaseUrl === DEFAULT_SPOTIFY_API_BASE_URL &&
+              !hasCustomCheckAuth &&
+              !candidate.clientToken &&
+              !candidate.pathfinderProfile?.platformUserId
+            ) {
               return;
             }
 
