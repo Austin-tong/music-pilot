@@ -3,7 +3,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'packages/web/dist/**', 'node_modules/**', 'state/**', '.agents/**', '**/*.d.ts', 'eslint.config.mjs']
+    ignores: ['dist/**', 'packages/web/dist/**', 'node_modules/**', 'state/**', '.agents/**', 'reports/**', '.stryker-tmp/**', '**/*.d.ts', 'eslint.config.mjs']
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked.map((cfg) => ({
