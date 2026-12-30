@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppleMusicAuthSheet,
   NeteaseAuthSheet,
@@ -48,6 +48,18 @@ interface ConnectionsViewProps {
 }
 
 type SyncScope = 'now' | 'since_date' | 'all';
+type ImportMode = 'since_date' | 'all';
+
+interface ImportTask {
+  sourcePlatform: SourcePlatformId;
+  mode: ImportMode;
+  sinceDate: string;
+}
+
+interface ActiveImportState extends ImportTask {
+  currentPage: number;
+  processedCount: number;
+}
 
 export function ConnectionsView({
   api,
@@ -70,8 +82,22 @@ export function ConnectionsView({
     return `${now.getFullYear()}-01-01`;
   });
   const [selectedImportSource, setSelectedImportSource] = useState<SourcePlatformId>('qishui');
-  const [importing, setImporting] = useState<boolean>(false);
-  const [importHint, setImportHint] = useState<string | null>(null);
+  const [activeImport, setActiveImport] = useState<ActiveImportState | null>(null);
+  const [importQueue, setImportQueue] = useState<ImportTask[]>([]);
+  const [importHintBySource, setImportHintBySource] = useState<
+    Partial<Record<SourcePlatformId, string>>
+  >({});
+
+  const runningImportRef = useRef<boolean>(false);
+  const importQueueRef = useRef<ImportTask[]>([]);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [advOpen, setAdvOpen] = useState<boolean>(false);
   const [activeSheet, setActiveSheet] = useState<ConnectionsActiveSheet>('');
@@ -155,21 +181,37 @@ export function ConnectionsView({
     }
   };
 
-  const handleImportHistory = async (mode: 'since_date' | 'all') => {
-    if (importing) return;
-    if (mode === 'since_date' && !/^\d{4}-\d{2}-\d{2}$/.test(sinceDate)) {
-      onToast('请先选择有效的起始日期', 'error');
-      return;
-    }
+  const setSourceHint = (sourcePlatform: SourcePlatformId, message: string | null) => {
+    setImportHintBySource((prev) => {
+      const next = { ...prev };
+      if (message === null) {
+        delete next[sourcePlatform];
+      } else {
+        next[sourcePlatform] = message;
+      }
+      return next;
+    });
+  };
 
-    const sourcePlatform = activeImportSource;
+  const runImportTask = async (task: ImportTask) => {
+    if (runningImportRef.current) return;
+    runningImportRef.current = true;
+
+    const { sourcePlatform, mode, sinceDate: taskSinceDate } = task;
     const sourceLabel = formatPlatformName(sourcePlatform);
 
-    setImporting(true);
-    setImportHint(null);
+    setActiveImport({
+      sourcePlatform,
+      mode,
+      sinceDate: taskSinceDate,
+      currentPage: 1,
+      processedCount: 0
+    });
+    setSourceHint(sourcePlatform, `${sourceLabel}正在导入第 1 批...`);
+
     const MAX_IMPORT_PAGES = 20;
     const rangeParam = mode === 'since_date' ? 'since' : 'all';
-    const scopeLabel = mode === 'since_date' ? `${sinceDate} 起` : '全部历史';
+    const scopeLabel = mode === 'since_date' ? `${taskSinceDate} 起` : '全部历史';
     let page = 1;
     let cursor: string | null = null;
     let importSessionId: string | null = null;
@@ -182,14 +224,16 @@ export function ConnectionsView({
 
     try {
       for (let i = 0; i < MAX_IMPORT_PAGES; i += 1) {
+        const currentBatch = i + 1;
         const res = await api.importHistory(sourcePlatform, {
           range: rangeParam,
-          since: mode === 'since_date' ? sinceDate : undefined,
+          since: mode === 'since_date' ? taskSinceDate : undefined,
           page,
           pageSize: 50,
           cursor,
           importSessionId
         });
+        if (!mountedRef.current) return;
         if (res.importSessionId) {
           importSessionId = res.importSessionId;
         }
@@ -211,13 +255,13 @@ export function ConnectionsView({
             res.message,
             `${sourceLabel}绑定已变更或已断开，已中止后续历史导入`
           );
-          setImportHint(msg);
+          setSourceHint(sourcePlatform, msg);
           onToast(msg, 'error');
           return;
         }
         if (pageAbortedByAuth) {
           const msg = `导入中途授权过期：已拉取 ${totalImported} 首，失败 ${totalFailed} 首，请重新连接后继续`;
-          setImportHint(msg);
+          setSourceHint(sourcePlatform, msg);
           onToast(msg, 'error');
           return;
         }
@@ -236,36 +280,101 @@ export function ConnectionsView({
         } else {
           page += 1;
         }
+
+        const nextBatch = currentBatch + 1;
+        setActiveImport((prev) =>
+          prev && prev.sourcePlatform === sourcePlatform
+            ? { ...prev, currentPage: nextBatch, processedCount: totalImported }
+            : prev
+        );
+        setSourceHint(
+          sourcePlatform,
+          `${sourceLabel}正在导入第 ${nextBatch} 批，已处理 ${totalImported} 首...`
+        );
       }
 
       if (totalFailed > 0) {
         const msg = `「${scopeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史）' : ''}`;
-        setImportHint(msg);
+        setSourceHint(sourcePlatform, msg);
         onToast(msg, 'error');
       } else if (hasMoreRemaining) {
         const msg = `已导入 ${totalImported} 首（达到单次上限），仍有剩余历史可再次点击继续`;
-        setImportHint(msg);
+        setSourceHint(sourcePlatform, msg);
         onToast(msg);
       } else if (usedFallback) {
         const msg = `平台未提供精确点赞日期，已按最近收藏顺序导入 ${totalImported} 首`;
-        setImportHint(msg);
+        setSourceHint(sourcePlatform, msg);
         onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       } else {
         const msg = `已按「${scopeLabel}」导入 ${totalImported} 首`;
-        setImportHint(msg);
+        setSourceHint(sourcePlatform, msg);
         onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg =
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '历史导入未完成，请稍后重试')
           : '历史导入未完成，请稍后重试';
       const prefix = totalImported > 0 ? `已拉取 ${totalImported} 首后中断：` : '';
-      setImportHint(`${prefix}${msg}`);
+      setSourceHint(sourcePlatform, `${prefix}${msg}`);
       onToast(`${prefix}${msg}`, 'error');
     } finally {
-      setImporting(false);
+      runningImportRef.current = false;
+      if (mountedRef.current) {
+        const nextTask = importQueueRef.current.shift() ?? null;
+        setImportQueue([...importQueueRef.current]);
+        if (nextTask) {
+          void runImportTask(nextTask);
+        } else {
+          setActiveImport(null);
+        }
+      }
     }
+  };
+
+  const handleImportHistory = (mode: ImportMode) => {
+    const sourcePlatform = activeImportSource;
+    if (activeImport?.sourcePlatform === sourcePlatform) {
+      return;
+    }
+
+    const existingQueued = importQueueRef.current.find(
+      (task) => task.sourcePlatform === sourcePlatform
+    );
+    if (existingQueued) {
+      importQueueRef.current = importQueueRef.current.filter(
+        (task) => task.sourcePlatform !== sourcePlatform
+      );
+      setImportQueue([...importQueueRef.current]);
+      setSourceHint(sourcePlatform, null);
+      onToast(`已取消${formatPlatformName(sourcePlatform)}的导入排队`);
+      return;
+    }
+
+    if (mode === 'since_date' && !/^\d{4}-\d{2}-\d{2}$/.test(sinceDate)) {
+      onToast('请先选择有效的起始日期', 'error');
+      return;
+    }
+
+    const task: ImportTask = {
+      sourcePlatform,
+      mode,
+      sinceDate
+    };
+
+    if (runningImportRef.current) {
+      importQueueRef.current = [...importQueueRef.current, task];
+      setImportQueue([...importQueueRef.current]);
+      const runningLabel = activeImport
+        ? formatPlatformName(activeImport.sourcePlatform)
+        : '当前平台';
+      setSourceHint(sourcePlatform, `已加入队列，等待${runningLabel}导入完成后自动开始`);
+      onToast(`${formatPlatformName(sourcePlatform)}已加入导入队列`);
+      return;
+    }
+
+    void runImportTask(task);
   };
 
   const handleToggleAiFallback = async () => {
@@ -335,6 +444,12 @@ export function ConnectionsView({
     );
   };
 
+  const isCurrentImporting = activeImport?.sourcePlatform === activeImportSource;
+  const isCurrentQueued = importQueue.some(
+    (task) => task.sourcePlatform === activeImportSource
+  );
+  const currentImportHint = importHintBySource[activeImportSource] ?? null;
+
   const importSinceLabel =
     connectedSources.length >= 2
       ? `立即补同步${formatPlatformName(activeImportSource)}`
@@ -343,6 +458,21 @@ export function ConnectionsView({
     connectedSources.length >= 2
       ? `开始导入${formatPlatformName(activeImportSource)}全部历史`
       : '开始导入全部历史';
+
+  const getImportButtonLabel = (mode: ImportMode) => {
+    if (isCurrentImporting && activeImport) {
+      return activeImport.processedCount > 0
+        ? `导入中（已处理 ${activeImport.processedCount} 首）...`
+        : '导入中...';
+    }
+    if (isCurrentQueued) {
+      return '取消排队';
+    }
+    if (activeImport) {
+      return `加入导入队列（等待${formatPlatformName(activeImport.sourcePlatform)}完成）`;
+    }
+    return mode === 'since_date' ? importSinceLabel : importAllLabel;
+  };
 
   return (
     <section>
@@ -555,10 +685,7 @@ export function ConnectionsView({
               role="radio"
               aria-checked={syncScope === 'now'}
               className={`seg-opt ${syncScope === 'now' ? 'active' : ''}`}
-              onClick={() => {
-                setSyncScope('now');
-                setImportHint(null);
-              }}
+              onClick={() => setSyncScope('now')}
             >
               仅从现在开始
             </button>
@@ -567,10 +694,7 @@ export function ConnectionsView({
               role="radio"
               aria-checked={syncScope === 'since_date'}
               className={`seg-opt ${syncScope === 'since_date' ? 'active' : ''}`}
-              onClick={() => {
-                setSyncScope('since_date');
-                setImportHint(null);
-              }}
+              onClick={() => setSyncScope('since_date')}
             >
               从指定日期起
             </button>
@@ -579,10 +703,7 @@ export function ConnectionsView({
               role="radio"
               aria-checked={syncScope === 'all'}
               className={`seg-opt ${syncScope === 'all' ? 'active' : ''}`}
-              onClick={() => {
-                setSyncScope('all');
-                setImportHint(null);
-              }}
+              onClick={() => setSyncScope('all')}
             >
               全部历史
             </button>
@@ -591,21 +712,28 @@ export function ConnectionsView({
 
         {connectedSources.length >= 2 ? (
           <div className="source-switch-row" role="radiogroup" aria-label="历史导入来源">
-            {connectedSources.map((srcId) => (
-              <button
-                key={srcId}
-                type="button"
-                role="radio"
-                aria-checked={activeImportSource === srcId}
-                className={`source-pill ${activeImportSource === srcId ? 'active' : ''}`}
-                onClick={() => {
-                  setSelectedImportSource(srcId);
-                  setImportHint(null);
-                }}
-              >
-                {formatPlatformName(srcId)}
-              </button>
-            ))}
+            {connectedSources.map((srcId) => {
+              const isSrcImporting = activeImport?.sourcePlatform === srcId;
+              const isSrcQueued = importQueue.some((task) => task.sourcePlatform === srcId);
+              const statusSuffix = isSrcImporting
+                ? ' · 导入中'
+                : isSrcQueued
+                  ? ' · 已排队'
+                  : '';
+              return (
+                <button
+                  key={srcId}
+                  type="button"
+                  role="radio"
+                  aria-checked={activeImportSource === srcId}
+                  className={`source-pill ${activeImportSource === srcId ? 'active' : ''} ${isSrcImporting ? 'is-importing' : isSrcQueued ? 'is-queued' : ''}`}
+                  onClick={() => setSelectedImportSource(srcId)}
+                >
+                  {isSrcImporting || isSrcQueued ? <span className="source-pill-dot" /> : null}
+                  <span>{`${formatPlatformName(srcId)}${statusSuffix}`}</span>
+                </button>
+              );
+            })}
           </div>
         ) : null}
 
@@ -636,14 +764,14 @@ export function ConnectionsView({
               <button
                 type="button"
                 className="btn-sec"
-                disabled={importing}
-                onClick={() => void handleImportHistory('since_date')}
+                disabled={isCurrentImporting}
+                onClick={() => handleImportHistory('since_date')}
               >
-                {importing ? '导入中...' : importSinceLabel}
+                {getImportButtonLabel('since_date')}
               </button>
             </div>
             <div className="sub-txt" style={{ marginTop: 6 }}>
-              {importHint ?? '若来源平台未提供精确点赞日期，将按最近收藏顺序分批导入。'}
+              {currentImportHint ?? '若来源平台未提供精确点赞日期，将按最近收藏顺序分批导入。'}
             </div>
           </>
         ) : (
@@ -658,15 +786,15 @@ export function ConnectionsView({
             }}
           >
             <span className="sub-txt">
-              {importHint ?? '分批导入过往全部「我喜欢」，已在库中的歌曲会自动跳过。'}
+              {currentImportHint ?? '分批导入过往全部「我喜欢」，已在库中的歌曲会自动跳过。'}
             </span>
             <button
               type="button"
               className="btn-sec"
-              disabled={importing}
-              onClick={() => void handleImportHistory('all')}
+              disabled={isCurrentImporting}
+              onClick={() => handleImportHistory('all')}
             >
-              {importing ? '导入中...' : importAllLabel}
+              {getImportButtonLabel('all')}
             </button>
           </div>
         )}

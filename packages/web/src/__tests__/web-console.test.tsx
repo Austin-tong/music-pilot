@@ -4026,4 +4026,328 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
     }
   });
+
+  it('回归 T2：历史导入按来源独立状态与安全串行队列（切 Tab 保留进度、可排队可取消、绝不并发）', async () => {
+    let resolveQishuiPage1!: (res: Response) => void;
+    let resolveQishuiPage2!: (res: Response) => void;
+    let resolveQqPage1!: (res: Response) => void;
+
+    const qishuiPage1 = new Promise<Response>((resolve) => {
+      resolveQishuiPage1 = resolve;
+    });
+    const qishuiPage2 = new Promise<Response>((resolve) => {
+      resolveQishuiPage2 = resolve;
+    });
+    const qqPage1 = new Promise<Response>((resolve) => {
+      resolveQqPage1 = resolve;
+    });
+
+    const inFlight: string[] = [];
+    let maxConcurrent = 0;
+    const importOrder: Array<{ platform: string; range?: string; since?: string; page?: number }> = [];
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        const now = Date.now();
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'c-qs',
+                  platform: 'qishui',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                },
+                {
+                  id: 'c-ne',
+                  platform: 'netease',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                },
+                {
+                  id: 'c-qq',
+                  platform: 'qq',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      const match = url.match(/^\/v1\/connections\/([^/]+)\/import-history$/);
+      if (match) {
+        const platform = match[1]!;
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          range?: string;
+          since?: string;
+          page?: number;
+          cursor?: string | null;
+        };
+        importOrder.push({ platform, range: body.range, since: body.since, page: body.page });
+        inFlight.push(platform);
+        maxConcurrent = Math.max(maxConcurrent, inFlight.length);
+
+        const wrap = (promise: Promise<Response>) =>
+          promise.finally(() => {
+            const idx = inFlight.indexOf(platform);
+            if (idx >= 0) inFlight.splice(idx, 1);
+          });
+
+        if (platform === 'qishui' && !body.cursor) {
+          return wrap(qishuiPage1);
+        }
+        if (platform === 'qishui' && body.cursor === 'qs-cur-2') {
+          return wrap(qishuiPage2);
+        }
+        if (platform === 'qq') {
+          return wrap(qqPage1);
+        }
+        return wrap(
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                page: 1,
+                pageSize: 50,
+                importedCount: 1,
+                filterMode: 'timestamp',
+                nextCursor: null,
+                hasMore: false,
+                total: 1,
+                batch: null
+              }),
+              { status: 200 }
+            )
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 进入平台连接页并切到「全部历史」
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    const allRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.includes('全部历史')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allRadio.click();
+    });
+    await flushPromises();
+
+    const getSourcePill = (label: string) =>
+      Array.from(container.querySelectorAll('.source-pill')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+
+    const getActionBtn = () =>
+      Array.from(container.querySelectorAll('button.btn-sec')).find((b) => {
+        const text = b.textContent ?? '';
+        return (
+          text.includes('开始导入') ||
+          text.includes('立即补同步') ||
+          text.includes('导入中') ||
+          text.includes('加入导入队列') ||
+          text.includes('取消排队')
+        );
+      }) as HTMLButtonElement;
+
+    // 1) 汽水开始导入（挂起）
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('汽水音乐').textContent).toContain('导入中');
+    expect(getActionBtn().disabled).toBe(true);
+    expect(getActionBtn().textContent).toContain('导入中');
+    expect(container.textContent).toContain('汽水音乐正在导入第 1 批...');
+
+    // 2) 切到网易云 Tab：按钮必须可点击，显示加入导入队列（绝不显示禁用态「导入中...」）
+    await act(async () => {
+      getSourcePill('网易云音乐').click();
+    });
+    await flushPromises();
+
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toContain('加入导入队列（等待汽水音乐完成）');
+
+    // 点击加入队列
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('网易云音乐').textContent).toContain('已排队');
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toBe('取消排队');
+    expect(container.textContent).toContain('已加入队列，等待汽水音乐导入完成后自动开始');
+
+    // 3) 切到 QQ 音乐 Tab：仍可排队（不并发发请求）
+    await act(async () => {
+      getSourcePill('QQ 音乐').click();
+    });
+    await flushPromises();
+
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toContain('加入导入队列（等待汽水音乐完成）');
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('QQ 音乐').textContent).toContain('已排队');
+    expect(importOrder).toHaveLength(1);
+    expect(maxConcurrent).toBe(1);
+
+    // 4) 切回网易云取消排队：不影响汽水运行，QQ 保持排队
+    await act(async () => {
+      getSourcePill('网易云音乐').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('网易云音乐').textContent).not.toContain('已排队');
+    expect(getSourcePill('QQ 音乐').textContent).toContain('已排队');
+    expect(getSourcePill('汽水音乐').textContent).toContain('导入中');
+
+    // 5) 汽水第 1 页返回（hasMore: true）：切回汽水验证实时进度更新
+    await act(async () => {
+      resolveQishuiPage1(
+        new Response(
+          JSON.stringify({
+            page: 1,
+            pageSize: 50,
+            importedCount: 50,
+            filterMode: 'timestamp',
+            nextCursor: 'qs-cur-2',
+            hasMore: true,
+            total: 80,
+            batch: { total: 50, synced: 50, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getSourcePill('汽水音乐').click();
+    });
+    await flushPromises();
+
+    expect(getActionBtn().disabled).toBe(true);
+    expect(getActionBtn().textContent).toContain('导入中（已处理 50 首）...');
+    expect(container.textContent).toContain('汽水音乐正在导入第 2 批，已处理 50 首...');
+
+    // 6) 汽水第 2 页完成：自动按序启动队列中的 QQ 音乐，绝不并发
+    await act(async () => {
+      resolveQishuiPage2(
+        new Response(
+          JSON.stringify({
+            page: 2,
+            pageSize: 50,
+            importedCount: 30,
+            filterMode: 'timestamp',
+            nextCursor: null,
+            hasMore: false,
+            total: 80,
+            batch: { total: 30, synced: 30, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    // 切回汽水仍保留最终完成提示，同时 QQ 已自动开始导入
+    expect(container.textContent).toContain('已按「全部历史」导入 80 首');
+    expect(getSourcePill('QQ 音乐').textContent).toContain('导入中');
+    expect(importOrder.map((c) => c.platform)).toEqual(['qishui', 'qishui', 'qq']);
+    expect(maxConcurrent).toBe(1);
+
+    // 7) QQ 音乐完成后，切换 Tab 回看 QQ 与汽水提示均完好保留
+    await act(async () => {
+      resolveQqPage1(
+        new Response(
+          JSON.stringify({
+            page: 1,
+            pageSize: 50,
+            importedCount: 12,
+            filterMode: 'timestamp',
+            nextCursor: null,
+            hasMore: false,
+            total: 12,
+            batch: { total: 12, synced: 12, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    expect(getSourcePill('QQ 音乐').textContent).not.toContain('导入中');
+    expect(container.textContent).toContain('已按「全部历史」导入 80 首');
+
+    await act(async () => {
+      getSourcePill('QQ 音乐').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('已按「全部历史」导入 12 首');
+  });
 });
