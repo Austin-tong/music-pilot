@@ -32,6 +32,8 @@ function parseArgs(argv) {
     withAuth: false,
     password: '',
     seedDemo: true,
+    multiPlatform: false,
+    antibanDemo: false,
     timeoutMs: 15_000,
     reuseDataDir: false,
     masterKeyFile: ''
@@ -45,6 +47,8 @@ function parseArgs(argv) {
     else if (arg === '--with-auth') opts.withAuth = true;
     else if (arg === '--password') opts.password = argv[++i] ?? '';
     else if (arg === '--no-seed') opts.seedDemo = false;
+    else if (arg === '--multi-platform') opts.multiPlatform = true;
+    else if (arg === '--antiban-demo') opts.antibanDemo = true;
     else if (arg === '--reuse-data-dir') opts.reuseDataDir = true;
     else if (arg === '--timeout-ms') opts.timeoutMs = Number(argv[++i] ?? '15000');
   }
@@ -241,6 +245,12 @@ if (opts.withAuth) {
 }
 if (!opts.seedDemo) {
   serverArgs.push('--no-seed');
+}
+if (opts.multiPlatform) {
+  serverArgs.push('--multi-platform');
+}
+if (opts.antibanDemo) {
+  serverArgs.push('--antiban-demo');
 }
 
 const child = spawn(process.execPath, serverArgs, {

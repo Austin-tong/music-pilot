@@ -39,28 +39,32 @@ npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/G
 - **浏览器驱动探测**：优先 `MUSICPILOT_E2E_PYTHON` / `--python`；显式传入 `--python` 时**只探测它且不回退**。探测要求解释器真实输出有效的 Playwright 探测 JSON——退出码 0 但无输出的可执行文件（例如 `/usr/bin/true`）会被拒绝；全部不可用时以退出码 `2` 输出可操作的安装/指定提示。
 - **产物位置**：
   - 默认：证据写入临时目录，跑完即删；
-  - `--evidence-dir <dir>` / `--keep-evidence`：保留 `report.json`、`report.md`、`phase-*.{config,result}.json` 与 22 张场景截图（命名见下）。
+  - `--evidence-dir <dir>` / `--keep-evidence`：保留 `report.json`、`report.md`、`phase-*.{config,result}.json` 与 28 张场景截图（命名见下）。
 
 ### 场景覆盖范围
 
-共 4 个阶段、18 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `scan` 2）。
+共 6 个阶段、29 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `v21` 5 / `antiban` 5 / `scan` 3）。
 
 | 场景 | 覆盖内容 | 关键断言 |
 | --- | --- | --- |
 | 1. 三页双端布局与触控健康 | `main` 阶段 1280×800 与 390×844 走查音乐库 / 同步动态 / 平台连接 | 每页 `scrollWidth <= innerWidth`；阶段首步与末步各断言一次零 `pageerror`、零 console error、零非预期 4xx/5xx（末步覆盖场景 2、3 全程） |
-| 2. 音乐库筛选、换绑与横条复位 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑写入 SQLite 且状态切为 `synced`；最近红心横条在 `updatedAt` 重排后复位到最左 |
+| 2. 音乐库筛选、换绑与横条排序稳定 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑弹出「已同步到 Apple Music」、写入 SQLite 且状态切为 `synced`；最近红心横条按入库时间稳定排序（换绑不插队重排） |
 | 3. AI 开关持久化 + 同步幂等 | 平台连接页点击 AI 开关、触发同步两次 | 开关落盘且刷新后保持；首轮新增写入、次轮命中缓存并「跳过写入」且零重复行 |
 | 4. 管理员口令鉴权闭环 | 独立 `--with-auth` 实例（`auth` 阶段） | 未登录 401 且控制台锁定；错口令拒登；正确口令在浏览器浮层解锁；登出后恢复拦截；末步断言零 `pageerror` 且除白名单路径的预期 401 外零失败响应（**本阶段不检查 console error**） |
-| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite（`persist` + `scan` 阶段） | 曲目标题、两次换绑选定的目标条目 ID（`platform_items.platform_track_id`）与 `sync_status='synced'`、以及 `aiFallbackEnabled` 设置完整保留；末步断言零 `pageerror` 与零非预期 4xx/5xx（**本阶段不检查 console error**）；服务端日志与 SQLite 明文列零模拟凭据/口令泄露——任一预期 `server.log` 或 SQLite 文件缺失即判 FAIL，**不按空文件静默跳过** |
+| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite（`persist` + `scan` 阶段） | 曲目标题、两次换绑选定的目标条目 ID（`platform_items.platform_track_id`）与 `sync_status='synced'`、以及 `aiFallbackEnabled` 设置完整保留；末步断言零 `pageerror` 与零非预期 4xx/5xx（**本阶段不检查 console error**）；全部实例的服务端日志与 SQLite 明文列零模拟凭据/口令泄露——任一预期 `server.log` 或 SQLite 文件缺失即判 FAIL，**不按空文件静默跳过** |
+| 6. 五平台连接与按平台历史导入配置持久化 + 断开保曲库 | 独立 `--multi-platform` 实例（`v21` 阶段） | 桌面与移动双端完整展示汽水/网易云/QQ/Apple Music/Spotify 5 张已连接卡片且零横向溢出；按平台独立维护历史起点与 `起始日期` 并在刷新后保持；`DELETE /v1/connections/qq` 仅标记未连接且 Vault 曲库零删除 |
+| 7. 多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 | 独立 `--antiban-demo` 实例（`antiban` 阶段） | 编译产物 `buildCatalogHeaders` 不含 `Media-User-Token` / `Music-User-Token`；Apple 429 时健康 Spotify 仍成功写入、源游标冻结、单曲 400 不阻塞后续正常曲目；冷却期内 `GET /v1/targets/apple-music/search` 直接返回 429 且零新增上游调用；三页界面零恐吓文案且同步动态展示真实歌名 |
 
 ### 覆盖边界（不夸大）
 
-- 仅在 `SourceAdapter` / `TargetAdapter` Seam 边界使用回环确定性 mock（`verify-server.mjs`），不触达任何真实音乐平台或外网接口。
-- 敏感扫描只覆盖本次各实例的 `server.log` 与对应 SQLite 的文本列，不扫描系统其他位置。
+- 仅在外部平台边界使用回环确定性 mock（`verify-server.mjs`），其中 `antiban` 阶段直接运行**真实编译后的 `AppleMusicWebAdapter`** 并注入回环 `fetchImpl` 抓取真实出站 HTTP 请求头；不触达任何真实音乐平台、扫码网关或外网网页登录弹窗。
+- 敏感扫描覆盖本次各实例（`main`、`main-restarted`、`auth`、`v21`、`antiban`）的 `server.log`、对应 SQLite 文本列，以及存活实例的 HTTP 响应体与响应头（含 `200`、`401`、`429` 与鉴权实例未登录/错口令/登录后/登出后响应），不扫描系统其他位置。
+- `run-e2e.mjs` 对全部 6 个阶段强制校验固定必跑步骤 ID 清单（`EXPECTED_STEP_IDS`），缺项、重复、未登记或失败一律判 FAIL；`s3_sync_and_idempotency` 通过 `GET /__verify/write-stats` 严格校验第二轮幂等同步触发的真实外部 `addToLibrary` 增量 `=== 0`。
 - 实例以 `aiConfigured: false` 启动，**不覆盖真实 LLM 调用**；AI 兜底识别路径在本套件中不触发。
-- 鉴权（场景 4）与重启持久化（场景 5）阶段只断言 `pageerror` 与失败响应，不检查 console error。
+- 鉴权（场景 4）、重启持久化（场景 5）与防封号（场景 7）阶段只断言 `pageerror` 与失败响应，不检查 console error。
+- 历史导入串行排队动画依赖多页慢速上游，目前通过组件单测覆盖，本回归套件重点覆盖按平台独立配置持久化与断开保曲库。
 
-截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`。
+截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`、`s6-{five-platforms-desktop,five-platforms-mobile,per-platform-import-persisted,after-disconnect-vault-preserved}.png`、`s7-antiban-{vault,activity}.png`。
 
 后续的 Launch / Doctor / Drive / Evidence / Cleanup 章节用于**单步排查与自定义取证**，日常回归请直接用 `npm run test:e2e`。
 
@@ -220,7 +224,7 @@ node .agents/skills/verify-music-pilot/scripts/cleanup.mjs --data-dir "$DATA_DIR
 | 脚本 | 作用 | 调用示例 |
 | --- | --- | --- |
 | `run-e2e.mjs` | **一条命令确定性 E2E 回归套件入口**（编排实例、驱动、清理与报告；含 runId 结果新鲜度校验、路径安全校验与信号安全停机） | `node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [--evidence-dir <dir>] [--keep-evidence] [--port 0] [--python <path>] [--chromium <path>] [--launch-timeout-ms <n>]` |
-| `e2e-driver.py` | 由 `run-e2e.mjs` 调用的 Playwright 驱动（`main` / `persist` / `auth` / `scan` 四阶段） | 由 `run-e2e.mjs` 自动调用，无需手动调用 |
+| `e2e-driver.py` | 由 `run-e2e.mjs` 调用的 Playwright 驱动（`main` / `persist` / `auth` / `v21` / `antiban` / `scan` 六阶段） | 由 `run-e2e.mjs` 自动调用，无需手动调用 |
 | `launch.mjs` | 校验路径安全、迁移临时库、预置演示数据、后台启动并等待全链路就绪 | `node .agents/skills/verify-music-pilot/scripts/launch.mjs --port 0 --data-dir <dir> --evidence-dir <dir> [--with-auth] [--password <pw>] [--no-seed] [--reuse-data-dir] [--master-key-file <path>]` |
 | `path-safety.mjs` | 规范化真实路径、拦截根目录/主目录/`~/.music-pilot`/重叠目录与托管标记校验 | 由 `launch.mjs` 与 `cleanup.mjs` 内部共用 |
 | `verify-server.mjs` | 由 `launch.mjs` 托管运行的编译后服务端（挂载回环 mock adapter） | 由 `launch.mjs` 自动拉起，无需手动调用 |

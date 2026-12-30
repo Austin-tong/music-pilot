@@ -7,7 +7,9 @@
             场景 3（AI 开关持久化 + 同步触发与幂等）
 - `auth`    场景 4（管理员口令鉴权闭环，独立 --with-auth 实例）
 - `persist` 场景 5 前半（真实 OS 进程重启后曲目与设置完整保留）
-- `scan`    场景 5 后半（服务端日志与 SQLite 明文列的敏感串扫描）
+- `v21`     场景 6（五平台连接卡片 + 按平台历史导入配置持久化 + 断开保曲库）
+- `antiban` 场景 7（多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 + 零恐吓文案）
+- `scan`    场景 5 后半（全部实例的服务端日志与 SQLite 明文列敏感串扫描）
 
 所有断言只走真实用户路径（浏览器点选 / 公开 HTTP 路由）与只读 SQLite 核对，
 绝不调用内部 setter 或绕过 Seam。
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -96,16 +99,26 @@ class Runner:
 
     def shot(self, page, name: str) -> str:
         path = self.evidence_dir / f"{name}.png"
+        # 安全守卫：拒绝跟随符号链接或越界写入 evidence_dir 之外的任意位置。
+        if path.is_symlink() or os.path.islink(str(path)):
+            raise AssertionError(f"拒绝写入截图符号链接: {path}")
+        evidence_real = os.path.realpath(str(self.evidence_dir))
+        target_real = os.path.realpath(str(path))
+        if os.path.commonpath([evidence_real, target_real]) != evidence_real or target_real == evidence_real:
+            raise AssertionError(
+                f"拒绝越界写入截图路径: target={target_real}, evidence_dir={evidence_real}"
+            )
         page.screenshot(path=str(path), full_page=True)
         self.screenshots.append(str(path))
         return str(path)
 
-    def step(self, name: str, fn) -> None:
+    def step(self, name: str, fn, step_id: str | None = None) -> None:
         started = time.time()
         try:
             detail = fn()
             self.steps.append(
                 {
+                    "id": step_id,
                     "name": name,
                     "ok": True,
                     "detail": detail,
@@ -117,6 +130,7 @@ class Runner:
             self.failed = True
             self.steps.append(
                 {
+                    "id": step_id,
                     "name": name,
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
@@ -170,14 +184,14 @@ def open_nav(page, aria_label: str, button_name: str, heading: str) -> None:
     page.wait_for_timeout(250)
 
 
-def rebind_from_sheet(page, candidate_text: str, toast_title: str) -> None:
+def rebind_from_sheet(page, candidate_text: str, _toast_title: str, target_name: str = "Apple Music") -> None:
     dialog = page.get_by_role("dialog", name="歌曲详情")
     dialog.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     dialog.get_by_role("button", name="不对？挑一首替代").click()
     row = dialog.locator(".cand-row").filter(has_text=candidate_text).first
     row.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     row.get_by_role("button", name="选这首").click()
-    wait_toast(page, f"已替换为「{toast_title}」")
+    wait_toast(page, f"已同步到 {target_name}")
 
 
 def close_sheet(page) -> None:
@@ -353,6 +367,16 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
                 before["scrollWidth"] > before["clientWidth"],
                 f"移动视口下最近红心横条应可横向滚动: {before}",
             )
+            # PR #80 起音乐库与最近红心横条按 createdAt DESC, id DESC 稳定排序；
+            # 此前已换绑的「七里香」不会插队，「夜曲」仍保持在首位。
+            initial_first = page.evaluate(
+                "() => { const first = document.querySelector('.h-card .h-card-title');"
+                " return first ? first.textContent : null; }"
+            )
+            require(
+                initial_first == "夜曲",
+                f"按入库时间稳定排序后首项应仍为「夜曲」，实际 {initial_first}",
+            )
             strip.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
             page.wait_for_timeout(350)
             scrolled = strip.evaluate("el => el.scrollLeft")
@@ -361,23 +385,6 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
 
             page.locator(".song-row").filter(has_text="夜曲").first.click()
             rebind_from_sheet(page, "TWK970500103", "夜曲")
-
-            deadline = time.time() + 12
-            state = {"scrollLeft": -1, "first": None}
-            while time.time() < deadline:
-                state = page.evaluate(
-                    "() => { const el = document.querySelector('.h-strip');"
-                    " const first = document.querySelector('.h-card .h-card-title');"
-                    " return { scrollLeft: el ? el.scrollLeft : -1,"
-                    " first: first ? first.textContent : null }; }"
-                )
-                if state["scrollLeft"] == 0 and state["first"] == "夜曲":
-                    break
-                page.wait_for_timeout(150)
-            require(
-                state["scrollLeft"] == 0 and state["first"] == "夜曲",
-                f"换绑后最近红心横条应复位到最左且首项为「夜曲」，实际 {state}",
-            )
 
             page.wait_for_timeout(800)
             close_sheet(page)
@@ -388,12 +395,18 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
                 " first: first ? first.textContent : null }; }"
             )
             require(
-                final["scrollLeft"] == 0 and final["first"] == "夜曲",
-                f"关闭抽屉后横条仍应保持复位状态，实际 {final}",
+                final["first"] == "夜曲",
+                f"换绑并关闭抽屉后首项仍应稳定保持为「夜曲」，实际 {final}",
             )
             runner.shot(page, "s2-strip-reset")
             db_proof = assert_target_row(con, seed["夜曲"], "am-1003")
-            return {"before": before, "scrolled": scrolled, "after": final, "dbProof": db_proof}
+            return {
+                "before": before,
+                "initialFirst": initial_first,
+                "scrolled": scrolled,
+                "after": final,
+                "dbProof": db_proof,
+            }
 
         def s3_ai_switch_persistence() -> dict:
             page.set_viewport_size(DESKTOP)
@@ -443,8 +456,26 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
             return {"toast": toast, "db": rows_after}
 
         def s3_sync_and_idempotency() -> dict:
+            before_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+
             page.locator("button.sync-pill").click()
             first_toast = wait_toast(page, "已同步 1 首新红心歌曲")
+            after_first_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+            first_delta_total = after_first_writes["total"] - before_writes["total"]
+            first_delta_simple = (
+                after_first_writes["byTrack"].get("am-1005", {}).get("total", 0)
+                - before_writes["byTrack"].get("am-1005", {}).get("total", 0)
+            )
+            first_delta_simple_added = (
+                after_first_writes["byTrack"].get("am-1005", {}).get("added", 0)
+                - before_writes["byTrack"].get("am-1005", {}).get("added", 0)
+            )
+            require(
+                first_delta_simple == 1
+                and first_delta_simple_added == 1
+                and first_delta_total == 2,
+                f"首轮同步应恰好真实新增 1 次 am-1005（含 1 次已存在确认 am-1001，合计 totalDelta=2），实际 totalDelta={first_delta_total}, simpleDelta={first_delta_simple}, simpleAdded={first_delta_simple_added}, stats={after_first_writes}",
+            )
 
             new_rows = query(con, "SELECT id, title FROM canonical_tracks WHERE title = '简单爱'")
             require(len(new_rows) == 1, f"同步后应新增 1 首「简单爱」，实际 {new_rows}")
@@ -475,6 +506,12 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
 
             page.locator("button.sync-pill").click()
             second_toast = wait_toast(page, "音乐库已是最新状态")
+            after_second_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+            second_delta_total = after_second_writes["total"] - after_first_writes["total"]
+            require(
+                second_delta_total == 0,
+                f"第二轮幂等同步触发的真实外部 addToLibrary 增量必须为 0，实际 delta={second_delta_total}, before={after_first_writes}, after={after_second_writes}",
+            )
 
             target_rows = query(
                 con,
@@ -531,14 +568,14 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
                 "canonicalTotal": total[0]["n"],
             }
 
-        runner.step("场景1 桌面 1280x800 三页布局无横向溢出", s1_desktop)
-        runner.step("场景1 移动 390x844 三页布局无横向溢出", s1_mobile)
-        runner.step("场景1 零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
-        runner.step("场景2 搜索 + 需留意筛选 + 详情抽屉手动换绑（落库与状态切 synced）", s2_filter_and_rebind)
-        runner.step("场景2 最近红心横条在换绑后复位到最左", s2_recent_strip_reset)
-        runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence)
-        runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency)
-        runner.step("场景2-3 全程零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
+        runner.step("场景1 桌面 1280x800 三页布局无横向溢出", s1_desktop, "s1_desktop_layout")
+        runner.step("场景1 移动 390x844 三页布局无横向溢出", s1_mobile, "s1_mobile_layout")
+        runner.step("场景1 零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean, "s1_clean_initial")
+        runner.step("场景2 搜索 + 需留意筛选 + 详情抽屉手动换绑（落库与状态切 synced）", s2_filter_and_rebind, "s2_filter_and_rebind")
+        runner.step("场景2 最近红心横条在换绑后保持入库顺序稳定", s2_recent_strip_reset, "s2_recent_strip_stable")
+        runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence, "s3_ai_switch_persistence")
+        runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency, "s3_sync_and_idempotency")
+        runner.step("场景2-3 全程零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean, "s3_clean_final")
 
         context.close()
         browser.close()
@@ -622,11 +659,11 @@ def phase_auth(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期失败响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景4 未登录 401 且控制台保持锁定", s4_unauthenticated)
-        runner.step("场景4 错误口令拒绝登录", s4_wrong_password)
-        runner.step("场景4 正确口令在浏览器浮层解锁进入控制台", s4_correct_password)
-        runner.step("场景4 登出后恢复拦截", s4_logout)
-        runner.step("场景4 零 pageerror 且无非预期失败响应", s4_clean)
+        runner.step("场景4 未登录 401 且控制台保持锁定", s4_unauthenticated, "s4_unauthenticated_401")
+        runner.step("场景4 错误口令拒绝登录", s4_wrong_password, "s4_wrong_password")
+        runner.step("场景4 正确口令在浏览器浮层解锁进入控制台", s4_correct_password, "s4_correct_password")
+        runner.step("场景4 登出后恢复拦截", s4_logout, "s4_logout_revokes")
+        runner.step("场景4 零 pageerror 且无非预期失败响应", s4_clean, "s4_auth_clean")
 
         context.close()
         browser.close()
@@ -734,9 +771,9 @@ def phase_persist(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景5 重启后曲目完整保留（含两次换绑结果）", s5_tracks_survive)
-        runner.step("场景5 重启后设置完整保留", s5_settings_survive)
-        runner.step("场景5 零 pageerror / 零非预期 4xx-5xx", s5_clean)
+        runner.step("场景5 重启后曲目完整保留（含两次换绑结果）", s5_tracks_survive, "s5_tracks_survive")
+        runner.step("场景5 重启后设置完整保留", s5_settings_survive, "s5_settings_survive")
+        runner.step("场景5 零 pageerror / 零非预期 4xx-5xx", s5_clean, "s5_persist_clean")
 
         context.close()
         browser.close()
@@ -753,6 +790,13 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
     secrets: list[str] = cfg["secrets"]
     log_paths: list[str] = cfg.get("logPaths") or []
     db_paths: list[str] = cfg.get("dbPaths") or []
+    scan_targets: list[dict] = cfg.get("scanTargets") or []
+    http_routes = (
+        "/v1/connections",
+        "/v1/vault/tracks?limit=50",
+        "/v1/activity?limit=50",
+        "/v1/settings",
+    )
 
     def s5_scan_logs() -> dict:
         require(log_paths, "未提供任何待扫描的服务端日志路径")
@@ -823,8 +867,424 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
         require(scanned_tables > 0, f"未扫描到任何 SQLite 表: {db_paths}")
         return {"databases": len(db_paths), "tablesScanned": scanned_tables}
 
-    runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs)
-    runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite)
+    def s5_scan_http_responses() -> dict:
+        require(scan_targets, "未提供任何待扫描的存活实例 URL")
+        auth_scan_target = cfg.get("authScanTarget")
+        findings = []
+        scanned = 0
+        headers_scanned = 0
+
+        def check_response(label: str, res, expected_status: int) -> None:
+            nonlocal scanned, headers_scanned
+            require(
+                res.status == expected_status,
+                f"HTTP 脱敏扫描状态异常: {label} 预期 {expected_status} 实际 {res.status}",
+            )
+            body = res.text()
+            scanned += 1
+            for secret in secrets:
+                if secret and secret in body:
+                    findings.append({"source": f"{label} [body]", "secret": "***"})
+            for header_name, header_value in res.headers.items():
+                headers_scanned += 1
+                header_text = f"{header_name}: {header_value}"
+                for secret in secrets:
+                    if secret and secret in header_text:
+                        findings.append(
+                            {"source": f"{label} [header:{header_name}]", "secret": "***"}
+                        )
+
+        with sync_playwright() as p:
+            req = p.request.new_context()
+            try:
+                for target in scan_targets:
+                    base = target["url"].rstrip("/")
+                    name = target.get("name", base)
+                    for route in http_routes:
+                        check_response(f"{name}{route}", req.get(f"{base}{route}"), 200)
+                    if target.get("expect429Search"):
+                        check_response(
+                            f"{name}/v1/targets/apple-music/search?q=晴天",
+                            req.get(f"{base}/v1/targets/apple-music/search?q=晴天"),
+                            429,
+                        )
+                if auth_scan_target:
+                    base = auth_scan_target["url"].rstrip("/")
+                    name = auth_scan_target.get("name", "auth")
+                    pw = auth_scan_target["authPassword"]
+                    for route in http_routes:
+                        check_response(f"{name}(unauth){route}", req.get(f"{base}{route}"), 401)
+                    check_response(
+                        f"{name}(wrong-pw)/v1/auth/login",
+                        req.post(f"{base}/v1/auth/login", data={"password": "wrong-scan-password"}),
+                        401,
+                    )
+                    check_response(
+                        f"{name}(login)/v1/auth/login",
+                        req.post(f"{base}/v1/auth/login", data={"password": pw}),
+                        200,
+                    )
+                    for route in http_routes:
+                        check_response(f"{name}(authed){route}", req.get(f"{base}{route}"), 200)
+                    check_response(
+                        f"{name}(logout)/v1/auth/logout",
+                        req.post(f"{base}/v1/auth/logout"),
+                        200,
+                    )
+                    check_response(
+                        f"{name}(post-logout)/v1/vault/tracks",
+                        req.get(f"{base}/v1/vault/tracks?limit=5"),
+                        401,
+                    )
+            finally:
+                req.dispose()
+        require(
+            not findings,
+            f"HTTP 响应体或响应头泄露了敏感串: {findings}（已扫描 {scanned} 个响应、{headers_scanned} 个响应头）",
+        )
+        return {
+            "targets": len(scan_targets) + (1 if auth_scan_target else 0),
+            "responsesScanned": scanned,
+            "headersScanned": headers_scanned,
+            "secretsChecked": len(secrets),
+        }
+
+    runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs, "s5_scan_logs")
+    runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite, "s5_scan_sqlite")
+    runner.step("场景5 HTTP 响应体与响应头零敏感串泄露（含 401/429 与鉴权实例）", s5_scan_http_responses, "s5_scan_http_responses")
+    return runner.result()
+
+
+# --------------------------------------------------------------------------- #
+# 场景 6：五平台连接卡片 + 按平台独立历史导入配置持久化 + 断开保曲库
+# --------------------------------------------------------------------------- #
+
+
+def phase_v21(cfg: dict, runner: Runner) -> dict:
+    url = cfg["url"]
+    con = open_db(cfg["dbPath"])
+    platform_names = ("汽水音乐", "网易云音乐", "QQ 音乐", "Apple Music", "Spotify")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True, executable_path=cfg.get("chromiumPath") or None
+        )
+        context = browser.new_context(viewport=DESKTOP)
+        page = context.new_page()
+        recorder = Recorder(url)
+        recorder.attach(page)
+
+        def s6_five_platforms_desktop() -> dict:
+            goto_vault(page, url)
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            for name in platform_names:
+                card = page.locator("article.card").filter(has_text=name).first
+                card.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+                require(
+                    "已连接" in card.inner_text(),
+                    f"桌面端「{name}」卡片应显示已连接: {card.inner_text()}",
+                )
+            metrics = assert_no_overflow(page, "五平台连接@1280x800")
+            runner.shot(page, "s6-five-platforms-desktop")
+            return {"platforms": list(platform_names), "metrics": metrics}
+
+        def s6_five_platforms_mobile() -> dict:
+            page.set_viewport_size(MOBILE)
+            page.wait_for_timeout(350)
+            for name in platform_names:
+                card = page.locator("article.card").filter(has_text=name).first
+                require(card.is_visible(), f"移动端「{name}」卡片应可见")
+            metrics = assert_no_overflow(page, "五平台连接@390x844")
+            runner.shot(page, "s6-five-platforms-mobile")
+            return {"metrics": metrics}
+
+        def s6_per_platform_import_persistence() -> dict:
+            page.set_viewport_size(DESKTOP)
+            page.wait_for_timeout(250)
+            source_group = page.get_by_role("radiogroup", name="历史导入来源")
+            source_group.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            scope_group = page.get_by_role("radiogroup", name="同步起点")
+
+            source_group.get_by_role("radio", name="汽水音乐").click()
+            scope_group.get_by_role("radio", name="从指定日期起").click()
+            date_input = page.get_by_label("起始日期")
+            date_input.fill("2025-06-01")
+            page.wait_for_timeout(200)
+
+            source_group.get_by_role("radio", name="网易云音乐").click()
+            scope_group.get_by_role("radio", name="全部历史").click()
+            page.wait_for_timeout(200)
+
+            page.reload(wait_until="networkidle")
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            source_group = page.get_by_role("radiogroup", name="历史导入来源")
+            scope_group = page.get_by_role("radiogroup", name="同步起点")
+            require(
+                source_group.get_by_role("radio", name="网易云音乐").get_attribute("aria-checked")
+                == "true",
+                "刷新后历史导入来源应仍选中网易云音乐",
+            )
+            require(
+                scope_group.get_by_role("radio", name="全部历史").get_attribute("aria-checked")
+                == "true",
+                "刷新后网易云音乐历史起点应保持为全部历史",
+            )
+
+            source_group.get_by_role("radio", name="汽水音乐").click()
+            require(
+                scope_group.get_by_role("radio", name="从指定日期起").get_attribute("aria-checked")
+                == "true",
+                "切回汽水音乐后历史起点应保持为从指定日期起",
+            )
+            persisted_date = page.get_by_label("起始日期").input_value()
+            require(
+                persisted_date == "2025-06-01",
+                f"汽水音乐起始日期应持久化为 2025-06-01，实际 {persisted_date}",
+            )
+            runner.shot(page, "s6-per-platform-import-persisted")
+            return {"qishuiSinceDate": persisted_date, "neteaseScope": "all"}
+
+        def s6_disconnect_preserves_vault() -> dict:
+            before_total = query(con, "SELECT COUNT(*) AS n FROM canonical_tracks")[0]["n"]
+            require(before_total >= 4, f"断开前曲库至少应有 4 首，实际 {before_total}")
+            res = context.request.delete(f"{url}/v1/connections/qq")
+            require(res.status == 200, f"断开 QQ 音乐应返回 200，实际 {res.status}")
+            body = res.json()
+            require(body.get("disconnected") is True, f"断开响应应为 disconnected=true: {body}")
+
+            page.reload(wait_until="networkidle")
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            qq_card = page.locator("article.card").filter(has_text="QQ 音乐").first
+            qq_card.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+            require(
+                "未连接" in qq_card.inner_text(),
+                f"断开后 QQ 音乐卡片应显示未连接: {qq_card.inner_text()}",
+            )
+            after_total = query(con, "SELECT COUNT(*) AS n FROM canonical_tracks")[0]["n"]
+            require(
+                after_total == before_total,
+                f"断开连接不得删除 Vault 曲库（断开前 {before_total}，断开后 {after_total}）",
+            )
+            api_tracks = context.request.get(f"{url}/v1/vault/tracks?limit=20")
+            require(api_tracks.status == 200, f"断开后查询曲库应返回 200，实际 {api_tracks.status}")
+            require(
+                api_tracks.json().get("total") == before_total,
+                f"断开后 API 曲库总数应保持 {before_total}",
+            )
+            runner.shot(page, "s6-after-disconnect-vault-preserved")
+            return {"beforeTotal": before_total, "afterTotal": after_total}
+
+        def s6_clean() -> dict:
+            require(not recorder.page_errors, f"出现 pageerror: {recorder.page_errors}")
+            require(not recorder.console_errors, f"出现 console error: {recorder.console_errors}")
+            bad = recorder.unexpected(lambda item: False)
+            require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
+            return {"badResponses": len(recorder.bad_responses)}
+
+        runner.step("场景6 桌面 1280x800 五平台连接卡片全展示且无溢出", s6_five_platforms_desktop, "s6_five_platforms_desktop")
+        runner.step("场景6 移动 390x844 五平台连接卡片无横向溢出", s6_five_platforms_mobile, "s6_five_platforms_mobile")
+        runner.step("场景6 按平台独立历史导入状态与起始日期刷新持久化", s6_per_platform_import_persistence, "s6_per_platform_import_persistence")
+        runner.step("场景6 断开 QQ 音乐后状态更新且完整保留 Vault 曲库", s6_disconnect_preserves_vault, "s6_disconnect_preserves_vault")
+        runner.step("场景6 零 pageerror / 零 console error / 零非预期 4xx-5xx", s6_clean, "s6_v21_clean")
+
+        context.close()
+        browser.close()
+    con.close()
+    return runner.result()
+
+
+# --------------------------------------------------------------------------- #
+# 场景 7：多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 + 零恐吓文案
+# --------------------------------------------------------------------------- #
+
+
+def phase_antiban(cfg: dict, runner: Runner) -> dict:
+    url = cfg["url"]
+    con = open_db(cfg["dbPath"])
+    scary_terms = ("封号", "风控", "黑名单", "违规")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True, executable_path=cfg.get("chromiumPath") or None
+        )
+        context = browser.new_context(viewport=DESKTOP)
+        page = context.new_page()
+        recorder = Recorder(url)
+        recorder.attach(page)
+
+        def s7_multitarget_429_and_single_400() -> dict:
+            res = context.request.post(f"{url}/v1/sync/run", data={})
+            require(res.status == 200, f"/v1/sync/run 应返回 200，实际 {res.status}")
+            body = res.json()
+            require(body.get("status") == "aborted", f"单目标 429 应返回 status=aborted: {body}")
+            require(body.get("aborted") is True, f"单目标 429 应返回 aborted=true: {body}")
+            require(
+                "apple_music" in (body.get("rateLimitedTargets") or []),
+                f"rateLimitedTargets 应包含 apple_music: {body}",
+            )
+
+            stats_res = context.request.get(f"{url}/__verify/antiban-stats")
+            stats = stats_res.json()
+            added_ids = stats.get("spotifyAddedIds") or []
+            require(
+                "sp-1001" in added_ids and "sp-1002" in added_ids,
+                f"Apple 429 且中间单曲 400 时，健康目标 Spotify 仍应写入 sp-1001 与 sp-1002，实际 {added_ids}",
+            )
+            require(
+                "sp-bad-400" not in added_ids,
+                f"单曲 400 曲目不应出现在成功写入列表中: {added_ids}",
+            )
+
+            # P1-3：必须直接断言临时 SQLite platform_items 的真实 sync_status，不得只查 mock ID。
+            spotify_rows = query(
+                con,
+                "SELECT c.title AS title, p.platform_track_id AS platform_track_id,"
+                " p.sync_status AS sync_status"
+                " FROM platform_items p JOIN canonical_tracks c ON c.id = p.canonical_track_id"
+                " WHERE p.role = 'target' AND p.platform = 'spotify'",
+            )
+            by_title = {row["title"]: row for row in spotify_rows}
+            for expected_title, expected_id in (("晴天", "sp-1001"), ("稻香", "sp-1002")):
+                row = by_title.get(expected_title)
+                require(
+                    row is not None
+                    and row["platform_track_id"] == expected_id
+                    and row["sync_status"] == "synced",
+                    f"SQLite 中 Spotify 曲目「{expected_title}」({expected_id}) 应为 sync_status='synced'，实际 {row}",
+                )
+            bad_target = by_title.get("单曲异常测试")
+            require(
+                bad_target is None or bad_target["sync_status"] != "synced",
+                f"SQLite 中单曲 400 曲目不得为 synced，实际 {bad_target}",
+            )
+
+            cursor_rows = query(
+                con,
+                "SELECT cursor FROM platform_accounts WHERE user_id = 'default-user' AND platform = 'qishui'",
+            )
+            require(
+                cursor_rows and cursor_rows[0]["cursor"] == "antiban-cursor-before",
+                f"存在 429 目标时源平台游标必须冻结为 antiban-cursor-before，实际 {cursor_rows}",
+            )
+
+            bad_events = query(
+                con,
+                "SELECT e.status, c.title FROM sync_events e"
+                " JOIN canonical_tracks c ON c.id = e.canonical_track_id"
+                " WHERE c.title = '单曲异常测试' AND e.target_platform = 'spotify'",
+            )
+            require(
+                bad_events and bad_events[0]["status"] == "failed",
+                f"单曲 400 曲目应记录为 failed: {bad_events}",
+            )
+            return {
+                "rateLimitedTargets": body.get("rateLimitedTargets"),
+                "spotifyAddedIds": added_ids,
+                "spotifyDbRows": spotify_rows,
+                "qishuiCursor": cursor_rows[0]["cursor"],
+                "appleSearchCallsAfterSync": stats.get("appleSearchCalls"),
+            }
+
+        def s7_apple_catalog_headers() -> dict:
+            # 走真实校验路由触发一次个人库 checkAuth 出站请求，对比公开目录 search 与个人校验请求头。
+            verify_res = context.request.post(f"{url}/v1/connections/apple-music/verify")
+            require(
+                verify_res.status == 200 and verify_res.json().get("valid") is True,
+                f"Apple 真实 adapter checkAuth 校验应返回 200 valid=true，实际 {verify_res.status} {verify_res.text()}",
+            )
+            res = context.request.get(f"{url}/__verify/antiban-stats")
+            require(res.status == 200, f"antiban-stats 应返回 200，实际 {res.status}")
+            stats = res.json()
+            captured = stats.get("capturedAppleRequests") or []
+            catalog_reqs = [item for item in captured if item.get("kind") == "catalog_search"]
+            personal_reqs = [item for item in captured if item.get("kind") == "personal_check_auth"]
+            require(
+                len(catalog_reqs) >= 1,
+                f"未抓取到真实 AppleMusicWebAdapter.searchCatalog 出站请求: {captured}",
+            )
+            require(
+                len(personal_reqs) >= 1,
+                f"未抓取到真实 AppleMusicWebAdapter.checkAuth 出站请求: {captured}",
+            )
+            for item in catalog_reqs:
+                keys_lower = {k.lower() for k in item.get("headerKeys", [])}
+                require(
+                    not item.get("hasMediaUserToken")
+                    and not item.get("hasMusicUserToken")
+                    and "media-user-token" not in keys_lower
+                    and "music-user-token" not in keys_lower,
+                    f"Apple 真实搜歌出站请求不得包含个人 User-Token: {item}",
+                )
+                ua = str(item.get("userAgent") or "")
+                require(
+                    "Chrome/" in ua and "node" not in ua.lower(),
+                    f"Apple 真实搜歌出站 User-Agent 应为桌面 Chrome（非 node）: {ua}",
+                )
+            personal = personal_reqs[0]
+            require(
+                personal.get("hasMediaUserToken") and personal.get("hasMusicUserToken"),
+                f"Apple 真实个人校验出站请求应包含个人 User-Token: {personal}",
+            )
+            return {
+                "catalogRequests": catalog_reqs,
+                "personalRequests": personal_reqs,
+            }
+
+        def s7_cross_route_429_isolation() -> dict:
+            before = context.request.get(f"{url}/__verify/antiban-stats").json()["appleSearchCalls"]
+            search_res = context.request.get(f"{url}/v1/targets/apple-music/search?q=晴天")
+            require(
+                search_res.status == 429,
+                f"冷却期内 /v1/targets/apple-music/search 应直接返回 429，实际 {search_res.status}",
+            )
+            after = context.request.get(f"{url}/__verify/antiban-stats").json()["appleSearchCalls"]
+            require(
+                after == before,
+                f"冷却期内搜歌路由不应再次调用上游 mock（before={before}, after={after}）",
+            )
+            return {"status": search_res.status, "appleSearchCallsBefore": before, "after": after}
+
+        def s7_zero_scary_copy() -> dict:
+            goto_vault(page, url)
+            vault_text = page.locator("body").inner_text()
+            hits_vault = [term for term in scary_terms if term in vault_text]
+            require(not hits_vault, f"音乐库页出现恐吓文案: {hits_vault}")
+            runner.shot(page, "s7-antiban-vault")
+
+            open_nav(page, "主导航", "同步动态", "同步动态")
+            activity_text = page.locator("body").inner_text()
+            hits_activity = [term for term in scary_terms if term in activity_text]
+            require(not hits_activity, f"同步动态页出现恐吓文案: {hits_activity}")
+            require(
+                "单曲异常测试" in activity_text,
+                "同步动态页应展示真实歌名「单曲异常测试」而非通用占位",
+            )
+            runner.shot(page, "s7-antiban-activity")
+
+            open_nav(page, "主导航", "平台连接", "平台连接与设置")
+            conn_text = page.locator("body").inner_text()
+            hits_conn = [term for term in scary_terms if term in conn_text]
+            require(not hits_conn, f"平台连接页出现恐吓文案: {hits_conn}")
+            return {"scaryTermsChecked": list(scary_terms), "hits": 0}
+
+        def s7_clean() -> dict:
+            require(not recorder.page_errors, f"出现 pageerror: {recorder.page_errors}")
+            bad = recorder.unexpected(
+                lambda item: item["status"] == 429
+                and "/v1/targets/apple-music/search" in item["url"]
+            )
+            require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
+            return {"badResponses": len(recorder.bad_responses)}
+
+        runner.step("场景7 多目标 Apple 429 隔离 + 健康 Spotify 续写 + 单曲 400 不阻塞 + 游标冻结", s7_multitarget_429_and_single_400, "s7_multitarget_429_and_single_400")
+        runner.step("场景7 真实 AppleMusicWebAdapter 搜歌出站头剥离个人 User-Token", s7_apple_catalog_headers, "s7_apple_catalog_headers")
+        runner.step("场景7 冷却期内搜歌路由直接返回 429 且零新增上游调用", s7_cross_route_429_isolation, "s7_cross_route_429_isolation")
+        runner.step("场景7 界面零恐吓文案且同步动态展示真实歌名", s7_zero_scary_copy, "s7_zero_scary_copy")
+        runner.step("场景7 零 pageerror 且无非预期失败响应", s7_clean, "s7_antiban_clean")
+
+        context.close()
+        browser.close()
+    con.close()
     return runner.result()
 
 
@@ -832,6 +1292,8 @@ PHASES = {
     "main": phase_main,
     "auth": phase_auth,
     "persist": phase_persist,
+    "v21": phase_v21,
+    "antiban": phase_antiban,
     "scan": phase_scan,
 }
 

@@ -2,13 +2,15 @@
 /**
  * music-pilot v2 一条命令可重复执行的确定性浏览器 E2E 回归套件。
  *
- * 覆盖 5 个真实用户路径场景（编译后的真实 Fastify + 真实 packages/web/dist +
+ * 覆盖 7 个真实用户路径场景（编译后的真实 Fastify + 真实 packages/web/dist +
  * 真实临时 SQLite + 回环确定性 mock）：
  *   1. 1280x800 / 390x844 双端三页布局与触控健康
  *   2. 音乐库筛选、详情抽屉换绑与最近红心横条复位
  *   3. 平台连接 AI 开关持久化 + 同步触发与幂等
  *   4. 管理员口令鉴权闭环（独立 --with-auth 实例）
- *   5. 真实 OS 进程重启持久化与服务端日志 / SQLite 敏感扫描
+ *   5. 真实 OS 进程重启持久化与全部实例服务端日志 / SQLite 敏感扫描
+ *   6. 五平台连接卡片与按平台独立历史导入配置持久化 + 断开保曲库（独立 --multi-platform 实例）
+ *   7. 多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 + 零恐吓文案（独立 --antiban-demo 实例）
  *
  * 用法：
  *   node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [选项]
@@ -49,16 +51,85 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
 const LAUNCH = join(SCRIPT_DIR, 'launch.mjs');
 const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
-const EXPECTED_PHASES = ['main', 'persist', 'auth', 'scan'];
+const EXPECTED_PHASES = ['main', 'persist', 'auth', 'v21', 'antiban', 'scan'];
 
-/** 证据目录内会被本脚本或驱动写入的全部产物基名。 */
+/** 每个阶段必须完整执行、唯一且全部通过的固定步骤 ID 清单，防止漏跑整步仍假通过。 */
+const EXPECTED_STEP_IDS = {
+  main: [
+    's1_desktop_layout',
+    's1_mobile_layout',
+    's1_clean_initial',
+    's2_filter_and_rebind',
+    's2_recent_strip_stable',
+    's3_ai_switch_persistence',
+    's3_sync_and_idempotency',
+    's3_clean_final'
+  ],
+  persist: ['s5_tracks_survive', 's5_settings_survive', 's5_persist_clean'],
+  auth: [
+    's4_unauthenticated_401',
+    's4_wrong_password',
+    's4_correct_password',
+    's4_logout_revokes',
+    's4_auth_clean'
+  ],
+  v21: [
+    's6_five_platforms_desktop',
+    's6_five_platforms_mobile',
+    's6_per_platform_import_persistence',
+    's6_disconnect_preserves_vault',
+    's6_v21_clean'
+  ],
+  antiban: [
+    's7_multitarget_429_and_single_400',
+    's7_apple_catalog_headers',
+    's7_cross_route_429_isolation',
+    's7_zero_scary_copy',
+    's7_antiban_clean'
+  ],
+  scan: ['s5_scan_logs', 's5_scan_sqlite', 's5_scan_http_responses']
+};
+
+/** 证据目录内会被本脚本或驱动写入的全部产物基名（含 s1..s7 全部截图）。 */
+const SCREENSHOT_BASENAMES = [
+  's1-desktop-vault.png',
+  's1-desktop-activity.png',
+  's1-desktop-connections.png',
+  's1-mobile-vault.png',
+  's1-mobile-activity.png',
+  's1-mobile-connections.png',
+  's2-search.png',
+  's2-attention.png',
+  's2-rebind-qilixiang.png',
+  's2-after-rebind.png',
+  's2-strip-scrolled.png',
+  's2-strip-reset.png',
+  's3-ai-off.png',
+  's3-ai-off-after-reload.png',
+  's3-after-first-sync.png',
+  's3-after-second-sync.png',
+  's4-locked.png',
+  's4-wrong-password.png',
+  's4-unlocked.png',
+  's4-logged-out.png',
+  's5-tracks-after-restart.png',
+  's5-settings-after-restart.png',
+  's6-five-platforms-desktop.png',
+  's6-five-platforms-mobile.png',
+  's6-per-platform-import-persisted.png',
+  's6-after-disconnect-vault-preserved.png',
+  's7-antiban-vault.png',
+  's7-antiban-activity.png'
+];
+
 const ARTIFACT_BASENAMES = [
   'report.json',
   'report.md',
   ...EXPECTED_PHASES.flatMap((phase) => [
     `phase-${phase}.config.json`,
     `phase-${phase}.result.json`
-  ])
+  ]),
+  ...SCREENSHOT_BASENAMES
 ];
 
 /**
@@ -295,10 +366,20 @@ if (requestedEvidenceDir) {
     process.exit(2);
   }
 
-  // 复审 P1-2：证据目录内若预先存在指向受保护区的 report.json / report.md 等产物符号链接，
-  // writeFileSync 会顺着链接把内容写进保护区。这里在任何写入之前一次性扫描并直接拒绝。
+  // 复审 P1-2：证据目录内若预先存在指向受保护区的 report.json / report.md / 截图等产物符号链接，
+  // 写入会顺着链接把内容写进外部目录或保护区。这里在任何写入之前一次性扫描并直接拒绝。
   const blockedArtifacts = [];
-  for (const basename of ARTIFACT_BASENAMES) {
+  const candidateNames = new Set(ARTIFACT_BASENAMES);
+  if (existsSync(requestedEvidenceDir)) {
+    try {
+      for (const entry of readdirSync(requestedEvidenceDir)) {
+        candidateNames.add(entry);
+      }
+    } catch {
+      // 读取失败交由后续步骤处理
+    }
+  }
+  for (const basename of candidateNames) {
     const artifactPath = join(requestedEvidenceDir, basename);
     const symlinkReason = getSymlinkPathReason(artifactPath);
     if (symlinkReason) {
@@ -351,6 +432,8 @@ console.log(`[e2e] runId：${runId}`);
 const tempRoot = mkdtempSync(join(tmpdir(), 'verify-music-pilot-e2e-'));
 const mainDataDir = join(tempRoot, 'main');
 const authDataDir = join(tempRoot, 'auth');
+const v21DataDir = join(tempRoot, 'v21');
+const antibanDataDir = join(tempRoot, 'antiban');
 const evidenceDir = requestedEvidenceDir || join(tempRoot, 'evidence');
 const evidenceIsTemp = !requestedEvidenceDir;
 const keepEvidence = Boolean(requestedEvidenceDir) || opts.keepEvidence;
@@ -358,7 +441,9 @@ const keepEvidence = Boolean(requestedEvidenceDir) || opts.keepEvidence;
 if (requestedEvidenceDir) {
   for (const [label, dir] of [
     ['main', mainDataDir],
-    ['auth', authDataDir]
+    ['auth', authDataDir],
+    ['v21', v21DataDir],
+    ['antiban', antibanDataDir]
   ]) {
     const overlapReason = getOverlapReason(canonicalizePath(dir), requestedEvidenceDir);
     if (overlapReason) {
@@ -375,6 +460,10 @@ const authPassword = `e2e-admin-${randomBytes(8).toString('hex')}`;
 
 const SECRETS = [
   'verify-mock-qishui',
+  'verify-mock-netease',
+  'verify-mock-qq',
+  'verify-mock-spotify',
+  'verify-mock-spotify-refresh',
   'verify-mock-dev-token',
   'verify-mock-user-token',
   'verify-pass-123',
@@ -519,16 +608,52 @@ async function runPhase(phase, config) {
     freshness = 'stale';
   }
   const fresh = freshness === 'ok';
+  const steps = Array.isArray(payload.steps) ? payload.steps : [];
+  const expectedIds = EXPECTED_STEP_IDS[phase] ?? [];
+  const expectedSet = new Set(expectedIds);
+  const seenCounts = new Map();
+  const unexpectedSteps = [];
+  for (const step of steps) {
+    const id = typeof step?.id === 'string' && step.id.length > 0 ? step.id : null;
+    if (!id) {
+      unexpectedSteps.push(`(missing-id:${step?.name ?? 'unknown'})`);
+      continue;
+    }
+    seenCounts.set(id, (seenCounts.get(id) ?? 0) + 1);
+    if (!expectedSet.has(id)) {
+      unexpectedSteps.push(id);
+    }
+  }
+  const missingSteps = expectedIds.filter((id) => !seenCounts.has(id));
+  const duplicateSteps = [...seenCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id]) => id);
+  const failedStepIds = steps
+    .filter((step) => !step?.ok)
+    .map((step) => step?.id ?? step?.name ?? 'unknown');
+  const contractOk =
+    missingSteps.length === 0 &&
+    duplicateSteps.length === 0 &&
+    unexpectedSteps.length === 0 &&
+    failedStepIds.length === 0;
+  const contractErrors = [];
+  if (missingSteps.length > 0) contractErrors.push(`缺少必跑步骤: ${missingSteps.join(', ')}`);
+  if (duplicateSteps.length > 0) contractErrors.push(`重复步骤: ${duplicateSteps.join(', ')}`);
+  if (unexpectedSteps.length > 0) contractErrors.push(`未登记步骤: ${unexpectedSteps.join(', ')}`);
   const fatal = fresh
-    ? (payload.fatal ?? null)
+    ? (payload.fatal ?? (contractErrors.length > 0 ? contractErrors.join('；') : null))
     : `结果文件不可信（${freshness}）：${payload.fatal ?? '驱动未真实执行本次阶段'}`;
 
   phaseResults.push({
     phase,
-    ok: fresh && Boolean(payload.ok) && code === 0,
+    ok: fresh && Boolean(payload.ok) && contractOk && code === 0,
     exitCode: code,
     durationMs: Date.now() - started,
-    steps: payload.steps ?? [],
+    steps,
+    expectedStepCount: expectedIds.length,
+    missingSteps,
+    duplicateSteps,
+    unexpectedSteps,
     screenshots: payload.screenshots ?? [],
     fatal,
     resultFreshness: freshness,
@@ -820,10 +945,68 @@ try {
     chromiumPath: opts.chromium || null
   });
 
+  const v21Instance = await launchInstance(
+    'v21',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      v21DataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(v21DataDir, 'master.key'),
+      '--multi-platform',
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    v21DataDir
+  );
+
+  await runPhase('v21', {
+    url: v21Instance.url,
+    dbPath: v21Instance.dbPath,
+    chromiumPath: opts.chromium || null
+  });
+
+  const antibanInstance = await launchInstance(
+    'antiban',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      antibanDataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(antibanDataDir, 'master.key'),
+      '--antiban-demo',
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    antibanDataDir
+  );
+
+  await runPhase('antiban', {
+    url: antibanInstance.url,
+    dbPath: antibanInstance.dbPath,
+    chromiumPath: opts.chromium || null
+  });
+
   await runPhase('scan', {
     secrets: SECRETS,
     logPaths: [...new Set(instances.map((item) => item.logPath))],
     dbPaths: [...new Set(instances.map((item) => item.dbPath))],
+    scanTargets: [
+      { name: restarted.name, url: restarted.url },
+      { name: v21Instance.name, url: v21Instance.url },
+      { name: antibanInstance.name, url: antibanInstance.url, expect429Search: true }
+    ],
+    authScanTarget: {
+      name: authInstance.name,
+      url: authInstance.url,
+      authPassword
+    },
     chromiumPath: opts.chromium || null
   });
 } catch (error) {
@@ -846,7 +1029,14 @@ if (shuttingDown) {
 
 const totalDurationMs = Date.now() - startedAt;
 const allPhasesOk = EXPECTED_PHASES.every((phase) =>
-  phaseResults.some((item) => item.phase === phase && item.ok)
+  phaseResults.some(
+    (item) =>
+      item.phase === phase &&
+      item.ok &&
+      (item.missingSteps?.length ?? 0) === 0 &&
+      (item.duplicateSteps?.length ?? 0) === 0 &&
+      (item.unexpectedSteps?.length ?? 0) === 0
+  )
 );
 const allPhasesFresh = phaseResults.every((item) => item.resultFreshness === 'ok');
 finalizeEvidence();
@@ -900,7 +1090,7 @@ if (keepEvidence) {
     for (const phase of phaseResults) {
       const passed = phase.steps.filter((step) => step.ok).length;
       lines.push(
-        `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.steps.length} | ${phase.resultFreshness} |`
+        `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.expectedStepCount ?? phase.steps.length} | ${phase.resultFreshness} |`
       );
     }
     lines.push('', '## 步骤明细', '');
@@ -934,7 +1124,7 @@ console.log('\n[e2e] ===== 汇总 =====');
 for (const phase of phaseResults) {
   const passed = phase.steps.filter((step) => step.ok).length;
   console.log(
-    `  ${phase.ok ? 'PASS' : 'FAIL'}  ${phase.phase.padEnd(8)} ${passed}/${phase.steps.length} 步骤  ${(phase.durationMs / 1000).toFixed(1)}s`
+    `  ${phase.ok ? 'PASS' : 'FAIL'}  ${phase.phase.padEnd(8)} ${passed}/${phase.expectedStepCount ?? phase.steps.length} 步骤  ${(phase.durationMs / 1000).toFixed(1)}s`
   );
   for (const step of phase.steps.filter((item) => !item.ok)) {
     console.log(`        ✗ ${step.name}: ${step.error ?? ''}`);

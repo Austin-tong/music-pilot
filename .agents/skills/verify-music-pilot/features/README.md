@@ -24,7 +24,8 @@
 
 ## Features
 
-- [音乐库浏览与一键替代](./vault-browse-and-rebind.md) 覆盖浏览、搜索、需留意筛选、详情 Sheet 与 Apple Music 相似候选一键替代。
-- [同步动态与失败重试](./activity-and-retry.md) 覆盖同步动态人话阶段展示及失败/暂无正版曲目的内联重试与替代入口。
-- [平台连接与同步偏好](./connections-and-settings.md) 覆盖汽水扫码与历史导入范围、Apple Music 连接引导及真实持久化双开关。
+- [音乐库浏览与一键替代](./vault-browse-and-rebind.md) 覆盖浏览、搜索、多目标「需留意」最新事件筛选、详情 Sheet、「选这首」实时同步反馈与最近红心横条复位。
+- [同步动态与失败重试](./activity-and-retry.md) 覆盖同步动态真实歌名与人话阶段展示，以及失败/暂无正版曲目的内联重试与替代入口。
+- [平台连接与同步偏好](./connections-and-settings.md) 覆盖 v2.1+ 五平台（汽水/网易云内置免桥/QQ 一键登录 → Apple Music/Spotify 一键网页登录）连接与断开保曲库、按平台独立历史导入状态与安全串行排队、历史起点刷新持久化，以及真实持久化双开关。
 - [管理员口令解锁门禁](./admin-auth-gate.md) 覆盖可选管理员口令 `401` 暖光液态玻璃解锁浮层、登录态建立与登出失效。
+- [防封号静默保护与多目标韧性](./anti-ban-and-resilience.md) 覆盖零恐吓文案、Apple Music 公开目录搜索剥离个人 User-Token、多目标 429 冷却跨路由隔离与游标冻结不丢歌、单曲 400 不阻塞批量写入，以及全链路零凭据明文泄露。

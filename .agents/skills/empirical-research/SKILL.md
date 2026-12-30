@@ -79,3 +79,4 @@ description: 面对新需求、新平台接入或架构调整时，在写正式�
 - **双系统互补 CI**：GitHub CI 保持快速 Linux（`verify` + `docker-smoke` + 防测试静默空跑），与开发者本机 macOS 实跑形成天然双系统互补，不增加 GitHub macOS 排队等待成本。
 - **汇报风格**：向主人汇报进度、验证结果与请求合入拍板时，默认采用 `ketchup` 大白话风格，直说做了什么、有没有风险、需要拍板什么。
 - **合入与真机收口节奏**：常规 PR 通过全部对应档位门禁后，经主人拍板即可直接合入 `main` 在主干自然体验；全新平台接入、底层大改或正式发版（打 Release Tag）前，再走合前/发版前真机收口。
+- **User Journey 与固定回归同步纪律**：凡新增或改动用户可见流程或平台能力，须同步更新 `.agents/skills/verify-music-pilot/features/README.md` 的 User Journey 地图并把关键路径沉淀进 `npm run test:e2e`，不得只跑一次性脚本了事。

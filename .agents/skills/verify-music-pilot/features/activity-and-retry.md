@@ -29,4 +29,4 @@ Preconditions:
 ## Gotchas
 
 - `verify-server.mjs` 默认不配置外部 LLM（`aiConfigured: false`），因此「让 AI 重试」在无模型情况下走 `deterministic` / `cache` 分支，若无可靠命中会如实返回提示而非虚构成功。
-- 卡片标题依赖已加载的 `trackTitles` 映射；若从空列表直达且尚未加载音乐库，可能回退显示为 `同步曲目`。
+- 卡片标题优先使用服务端返回并映射的真实歌名，不再回退为通用的 `同步曲目` 占位文本（即使直接打开同步动态页且未先加载音乐库列表）。
