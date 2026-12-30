@@ -329,6 +329,8 @@ export class SyncPipeline {
   private readonly entitlementGate: EntitlementGate;
   private readonly targetAdapters: Map<PlatformId, TargetAdapter>;
   private readonly mutex = new KeyedMutex();
+  /** 源曲目级互斥锁：序列化非 dryRun 的 canonical 建档与源关联，杜绝跨目标并发产生孤儿或重复档案。 */
+  private readonly sourceCanonicalMutex = new KeyedMutex();
   /** 目标级 429 冷却截止时间戳（内存态，跨源/批量/手动同步共享熔断）。 */
   private readonly targetCooldownUntil = new Map<PlatformId, number>();
   private readonly trackPacingMinMs: number;
@@ -1022,52 +1024,158 @@ export class SyncPipeline {
       };
     }
 
-    // 写前归属与冲突判定：
-    // - retryUnavailable（显式指定 forcedCanonicalTrackId）：目标 ID 或 ISRC 若归属他曲，立即抛 ConflictError（零写入、零事件）
-    // - ingestAndSync：多来源命中同一目标曲目时复用已有权威档案，不新建孤儿且不中断批次
+    // 写前归属与冲突判定 + 持久化单曲权威资产 + 挂载源关联：
+    // 在 (userId, sourcePlatform, sourceTrackId) 互斥锁内原子完成，且必须在 addToLibrary 之前落盘源关联，
+    // 防止跨目标并发（如 Spotify 挂起 429/503 + Apple 成功）产生重复 canonical_tracks 或迟到失败覆盖源指向。
+    const sourceLockKey = `${userId}:${sourceItem.platform}:${sourceItem.platformTrackId}`;
     const safeIsrc = normalizeIsrc(resolution.canonical.isrc);
-    const existingTargetOwner = this.vaultStore.findByTargetId?.(
-      userId,
-      targetAdapter.id,
-      resolution.targetTrack.catalogTrackId
-    );
-    const existingIsrcOwner = safeIsrc ? this.vaultStore.findByIsrc(userId, safeIsrc) : null;
+    const canonicalSetup = await this.sourceCanonicalMutex.runExclusive(sourceLockKey, async () => {
+      options.checkSource?.();
+      options.checkTarget?.();
 
-    let effectiveCanonicalId = knownCanonicalId;
-    let reusingExistingCanonical = false;
+      const freshBySource =
+        !options.forcedCanonicalTrackId && options.persistSourceItem
+          ? this.vaultStore.findBySourceId(userId, sourceItem.platform, sourceItem.platformTrackId)
+          : null;
+      const latestKnownCanonicalId =
+        options.forcedCanonicalTrackId ?? freshBySource?.canonical.id ?? knownCanonicalId;
 
-    if (options.forcedCanonicalTrackId) {
-      if (existingTargetOwner && existingTargetOwner.canonical.id !== options.forcedCanonicalTrackId) {
-        throw new ConflictError(
-          `目标条目 ${targetAdapter.id}:${resolution.targetTrack.catalogTrackId} 已被其他权威曲目占用`
-        );
+      const existingTargetOwner = this.vaultStore.findByTargetId?.(
+        userId,
+        targetAdapter.id,
+        resolution.targetTrack.catalogTrackId
+      );
+      const existingIsrcOwner = safeIsrc ? this.vaultStore.findByIsrc(userId, safeIsrc) : null;
+
+      let effectiveCanonicalId = latestKnownCanonicalId;
+      let reusingExistingCanonical = false;
+      let reusedCanonical = existingTargetOwner?.canonical ?? existingIsrcOwner;
+
+      if (options.forcedCanonicalTrackId) {
+        if (existingTargetOwner && existingTargetOwner.canonical.id !== options.forcedCanonicalTrackId) {
+          throw new ConflictError(
+            `目标条目 ${targetAdapter.id}:${resolution.targetTrack.catalogTrackId} 已被其他权威曲目占用`
+          );
+        }
+        if (existingIsrcOwner && existingIsrcOwner.id !== options.forcedCanonicalTrackId) {
+          throw new ConflictError('目标 ISRC 已被其他权威曲目占用');
+        }
+      } else if (freshBySource) {
+        effectiveCanonicalId = freshBySource.canonical.id;
+        reusingExistingCanonical = true;
+        reusedCanonical = freshBySource.canonical;
+      } else if (existingTargetOwner) {
+        effectiveCanonicalId = existingTargetOwner.canonical.id;
+        reusingExistingCanonical = true;
+      } else if (existingIsrcOwner) {
+        if (
+          latestKnownCanonicalId &&
+          existingIsrcOwner.id !== latestKnownCanonicalId &&
+          !isCompatibleTrack(
+            existingIsrcOwner.title,
+            existingIsrcOwner.artist,
+            resolution.canonical.title,
+            resolution.canonical.artist
+          )
+        ) {
+          const conflictReason = 'ISRC 与库中其他无关曲目冲突，已拒绝覆盖';
+          this.vaultStore.recordSyncEvent({
+            userId,
+            canonicalTrackId: latestKnownCanonicalId,
+            sourcePlatform: sourceItem.platform,
+            targetPlatform: targetAdapter.id,
+            resolutionStage: resolution.resolutionStage,
+            status: 'failed',
+            reason: conflictReason,
+            modelProvider: resolution.usage.modelProvider,
+            modelId: resolution.usage.modelId,
+            inputTokens: resolution.usage.inputTokens,
+            outputTokens: resolution.usage.outputTokens,
+            latencyMs: resolution.usage.latencyMs
+          });
+          return {
+            earlyReturn: {
+              authExpired: false,
+              didExternalTargetCall: resolvedViaExternalCall,
+              result: {
+                platform: sourceItem.platform,
+                platformTrackId: sourceItem.platformTrackId,
+                canonicalTrackId: latestKnownCanonicalId,
+                resolutionStage: resolution.resolutionStage,
+                status: 'failed' as const,
+                targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
+                reason: conflictReason,
+                skippedWrite: true,
+                usage: resolution.usage
+              }
+            }
+          };
+        }
+        effectiveCanonicalId = existingIsrcOwner.id;
+        reusingExistingCanonical = true;
       }
-      if (existingIsrcOwner && existingIsrcOwner.id !== options.forcedCanonicalTrackId) {
-        throw new ConflictError('目标 ISRC 已被其他权威曲目占用');
-      }
-    } else if (existingTargetOwner) {
-      effectiveCanonicalId = existingTargetOwner.canonical.id;
-      reusingExistingCanonical = true;
-    } else if (existingIsrcOwner) {
-      if (
-        knownCanonicalId &&
-        existingIsrcOwner.id !== knownCanonicalId &&
-        !isCompatibleTrack(
-          existingIsrcOwner.title,
-          existingIsrcOwner.artist,
-          resolution.canonical.title,
-          resolution.canonical.artist
-        )
-      ) {
-        const conflictReason = 'ISRC 与库中其他无关曲目冲突，已拒绝覆盖';
+
+      let resolvedCanonical;
+      try {
+        const resolvedArtworkUrl =
+          resolution.canonical.artworkUrl ??
+          resolution.targetTrack.artworkUrl ??
+          sourceItem.artworkUrl ??
+          null;
+        resolvedCanonical =
+          reusingExistingCanonical && reusedCanonical
+            ? !reusedCanonical.artworkUrl && resolvedArtworkUrl
+              ? this.vaultStore.upsertCanonicalTrack({
+                  id: reusedCanonical.id,
+                  userId,
+                  isrc: reusedCanonical.isrc,
+                  title: reusedCanonical.title,
+                  artist: reusedCanonical.artist,
+                  album: reusedCanonical.album,
+                  releaseYear: reusedCanonical.releaseYear,
+                  artworkUrl: resolvedArtworkUrl,
+                  variantKind: reusedCanonical.variantKind
+                })
+              : reusedCanonical
+            : this.vaultStore.upsertCanonicalTrack({
+                id: effectiveCanonicalId,
+                userId,
+                isrc: safeIsrc,
+                title: resolution.canonical.title,
+                artist: resolution.canonical.artist,
+                album: resolution.canonical.album,
+                releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
+                artworkUrl: resolvedArtworkUrl,
+                variantKind: resolution.canonical.variantKind
+              });
+
+        // 仅在源关联尚不存在时预关联为 pending，确保 addToLibrary 失败（429/503）不留孤儿，
+        // 且绝不覆盖其他并发目标已经写下的源关联或 synced 状态。
+        if (options.persistSourceItem && !freshBySource) {
+          this.vaultStore.linkPlatformItem({
+            userId,
+            canonicalTrackId: resolvedCanonical.id,
+            platform: sourceItem.platform,
+            role: 'source',
+            platformTrackId: sourceItem.platformTrackId,
+            rawTitle: sourceItem.title,
+            rawArtist: sourceItem.artist,
+            rawAlbum: sourceItem.album,
+            rawUrl: sourceItem.url,
+            variantKind: resolution.sourceVariantKind,
+            syncStatus: 'pending',
+            matchReason: resolution.reason
+          });
+        }
+      } catch {
         this.vaultStore.recordSyncEvent({
           userId,
-          canonicalTrackId: knownCanonicalId,
+          canonicalTrackId: effectiveCanonicalId ?? null,
           sourcePlatform: sourceItem.platform,
           targetPlatform: targetAdapter.id,
           resolutionStage: resolution.resolutionStage,
           status: 'failed',
-          reason: conflictReason,
+          reason: SAFE_PERSIST_ERROR_MESSAGE,
           modelProvider: resolution.usage.modelProvider,
           modelId: resolution.usage.modelId,
           inputTokens: resolution.usage.inputTokens,
@@ -1075,91 +1183,31 @@ export class SyncPipeline {
           latencyMs: resolution.usage.latencyMs
         });
         return {
-          authExpired: false,
-          didExternalTargetCall: resolvedViaExternalCall,
-          result: {
-            platform: sourceItem.platform,
-            platformTrackId: sourceItem.platformTrackId,
-            canonicalTrackId: knownCanonicalId,
-            resolutionStage: resolution.resolutionStage,
-            status: 'failed',
-            targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
-            reason: conflictReason,
-            skippedWrite: true,
-            usage: resolution.usage
+          earlyReturn: {
+            authExpired: false,
+            didExternalTargetCall: resolvedViaExternalCall,
+            result: {
+              platform: sourceItem.platform,
+              platformTrackId: sourceItem.platformTrackId,
+              canonicalTrackId: effectiveCanonicalId ?? null,
+              resolutionStage: resolution.resolutionStage,
+              status: 'failed' as const,
+              targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
+              reason: SAFE_PERSIST_ERROR_MESSAGE,
+              skippedWrite: true,
+              usage: resolution.usage
+            }
           }
         };
       }
-      effectiveCanonicalId = existingIsrcOwner.id;
-      reusingExistingCanonical = true;
-    }
 
-    // 持久化单曲权威资产（复用他来源已建权威档案时不再重复覆盖其元数据；若旧档案缺少封面则补全；对脏 releaseYear 做清洗）
-    let canonical;
-    try {
-      const reusedCanonical = existingTargetOwner?.canonical ?? existingIsrcOwner;
-      const resolvedArtworkUrl =
-        resolution.canonical.artworkUrl ??
-        resolution.targetTrack.artworkUrl ??
-        sourceItem.artworkUrl ??
-        null;
-      canonical =
-        reusingExistingCanonical && reusedCanonical
-          ? !reusedCanonical.artworkUrl && resolvedArtworkUrl
-            ? this.vaultStore.upsertCanonicalTrack({
-                id: reusedCanonical.id,
-                userId,
-                isrc: reusedCanonical.isrc,
-                title: reusedCanonical.title,
-                artist: reusedCanonical.artist,
-                album: reusedCanonical.album,
-                releaseYear: reusedCanonical.releaseYear,
-                artworkUrl: resolvedArtworkUrl,
-                variantKind: reusedCanonical.variantKind
-              })
-            : reusedCanonical
-          : this.vaultStore.upsertCanonicalTrack({
-              id: effectiveCanonicalId,
-              userId,
-              isrc: safeIsrc,
-              title: resolution.canonical.title,
-              artist: resolution.canonical.artist,
-              album: resolution.canonical.album,
-              releaseYear: sanitizeReleaseYear(resolution.canonical.releaseYear),
-              artworkUrl: resolvedArtworkUrl,
-              variantKind: resolution.canonical.variantKind
-            });
-    } catch {
-      this.vaultStore.recordSyncEvent({
-        userId,
-        canonicalTrackId: effectiveCanonicalId ?? null,
-        sourcePlatform: sourceItem.platform,
-        targetPlatform: targetAdapter.id,
-        resolutionStage: resolution.resolutionStage,
-        status: 'failed',
-        reason: SAFE_PERSIST_ERROR_MESSAGE,
-        modelProvider: resolution.usage.modelProvider,
-        modelId: resolution.usage.modelId,
-        inputTokens: resolution.usage.inputTokens,
-        outputTokens: resolution.usage.outputTokens,
-        latencyMs: resolution.usage.latencyMs
-      });
-      return {
-        authExpired: false,
-        didExternalTargetCall: resolvedViaExternalCall,
-        result: {
-          platform: sourceItem.platform,
-          platformTrackId: sourceItem.platformTrackId,
-          canonicalTrackId: effectiveCanonicalId ?? null,
-          resolutionStage: resolution.resolutionStage,
-          status: 'failed',
-          targetCatalogTrackId: resolution.targetTrack.catalogTrackId,
-          reason: SAFE_PERSIST_ERROR_MESSAGE,
-          skippedWrite: true,
-          usage: resolution.usage
-        }
-      };
+      return Promise.resolve({ canonical: resolvedCanonical, earlyReturn: null });
+    });
+
+    if (canonicalSetup.earlyReturn) {
+      return canonicalSetup.earlyReturn;
     }
+    const canonical = canonicalSetup.canonical;
 
     const detail = this.vaultStore.getTrackDetail(userId, canonical.id);
     const targetItemsForPlatform =
@@ -1382,24 +1430,8 @@ export class SyncPipeline {
         if (sanitized instanceof RateLimitedError) {
           this.recordTargetRateLimit(targetAdapter.id, sanitized);
         }
-        // 已创建权威曲目后若目标写入抛领域错误（429/503/超时等），先挂载来源关联，
-        // 避免产生无来源孤儿 canonical_tracks 导致后续目标或重试重复建档。
-        if (options.persistSourceItem) {
-          this.vaultStore.linkPlatformItem({
-            userId,
-            canonicalTrackId: canonical.id,
-            platform: sourceItem.platform,
-            role: 'source',
-            platformTrackId: sourceItem.platformTrackId,
-            rawTitle: sourceItem.title,
-            rawArtist: sourceItem.artist,
-            rawAlbum: sourceItem.album,
-            rawUrl: sourceItem.url,
-            variantKind: resolution.sourceVariantKind,
-            syncStatus: 'failed',
-            matchReason: sanitized.message
-          });
-        }
+        // 源关联已在 sourceCanonicalMutex 内于 addToLibrary 前完成，
+        // 迟到 429/503 绝不回写覆盖源关联，避免改指其他并发成功目标的档案。
         throw sanitized;
       }
 

@@ -661,3 +661,122 @@ describe('Stryker 高危幸存变异体定向补强（sync-scheduler）', () => 
     }
   });
 });
+
+describe('跨目标并发建档与迟到 429/503 回归（sync-pipeline）', () => {
+  for (const faultKind of ['429', '503'] as const) {
+    it(`无 ISRC 新歌挂起 Spotify addToLibrary -> Apple 成功 -> Spotify 延迟抛 ${faultKind}：仅存 1 条 canonical_tracks 且源关联与 Apple synced 指向同一档案`, async () => {
+      const cipher = AesGcmSecretCipher.fromBase64Key(MASTER_KEY);
+      const vaultStore = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+      try {
+        vaultStore.saveAccount({
+          userId: USER_ID,
+          platform: 'qishui',
+          status: 'connected',
+          plaintextCredentials: JSON.stringify({ sessionId: 'qs-race' }),
+          cursor: 'c-0'
+        });
+        vaultStore.saveAccount({
+          userId: USER_ID,
+          platform: 'apple_music',
+          status: 'connected',
+          plaintextCredentials: JSON.stringify({ token: 'am-race' })
+        });
+        vaultStore.saveAccount({
+          userId: USER_ID,
+          platform: 'spotify',
+          status: 'connected',
+          plaintextCredentials: JSON.stringify({ accessToken: 'sp-race' })
+        });
+
+        let markSpotifyInWrite!: () => void;
+        let releaseSpotifyWrite!: () => void;
+        const spotifyInWrite = new Promise<void>((resolve) => {
+          markSpotifyInWrite = resolve;
+        });
+        const spotifyGate = new Promise<void>((resolve) => {
+          releaseSpotifyWrite = resolve;
+        });
+
+        const appleAdapter: TargetAdapter = {
+          id: 'apple_music',
+          checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'AM', expiresAt: null }),
+          searchCatalog: (_acc, q) => Promise.resolve([makeCatalogTrack('apple_music', q)]),
+          addToLibrary: (_acc, catalogTrackId) =>
+            Promise.resolve({ catalogTrackId, added: true, alreadyPresent: false })
+        };
+
+        const spotifyAdapter: TargetAdapter = {
+          id: 'spotify',
+          checkAuth: () => Promise.resolve({ valid: true, accountLabel: 'SP', expiresAt: null }),
+          searchCatalog: (_acc, q) => Promise.resolve([makeCatalogTrack('spotify', q)]),
+          addToLibrary: async () => {
+            markSpotifyInWrite();
+            await spotifyGate;
+            if (faultKind === '429') {
+              throw new RateLimitedError(60_000, 'spotify 429');
+            }
+            throw new DomainError('UPSTREAM_ERROR', 'HTTP 503 spotify unavailable');
+          }
+        };
+
+        const pipeline = new SyncPipeline({
+          vaultStore,
+          trackResolver: new DefaultTrackResolver({ vaultStore }),
+          entitlementGate: new OpenSourceEntitlementGate(),
+          targetAdapters: { apple_music: appleAdapter, spotify: spotifyAdapter },
+          sleep: () => Promise.resolve()
+        });
+
+        const track: SourceTrackCandidate = {
+          platform: 'qishui',
+          platformTrackId: `qs-race-${faultKind}`,
+          title: 'PBT Track 99',
+          artist: 'PBT Artist 99',
+          album: 'PBT Album 99',
+          isrc: null,
+          durationMs: 180_000,
+          url: null,
+          hintVariantKind: 'original'
+        };
+
+        // 先发起 Spotify 并等待它挂起在 addToLibrary
+        const spotifyPromise = pipeline.ingestAndSync(USER_ID, [track], {
+          targetPlatform: 'spotify'
+        });
+        await spotifyInWrite;
+
+        // 并发发起 Apple 并让其先成功落盘
+        const appleResult = await pipeline.ingestAndSync(USER_ID, [track], {
+          targetPlatform: 'apple_music'
+        });
+        expect(appleResult.synced).toBe(1);
+
+        // 最后放行 Spotify 抛出迟到 429 / 503
+        releaseSpotifyWrite();
+        await expect(spotifyPromise).rejects.toBeInstanceOf(
+          faultKind === '429' ? RateLimitedError : DomainError
+        );
+
+        // 严格断言：仅 1 条 canonical_tracks，源关联与 Apple synced 均指向该唯一档案
+        const allTracks = vaultStore.queryTracks({ userId: USER_ID, limit: 20 });
+        expect(allTracks.total).toBe(1);
+        const onlyCanonicalId = allTracks.items[0]!.canonical.id;
+
+        const bySource = vaultStore.findBySourceId(USER_ID, 'qishui', track.platformTrackId);
+        expect(bySource).not.toBeNull();
+        expect(bySource!.canonical.id).toBe(onlyCanonicalId);
+
+        const detail = vaultStore.getTrackDetail(USER_ID, onlyCanonicalId);
+        expect(detail).not.toBeNull();
+        const appleTargetItem = detail!.targetItems.find(
+          (item) => item.platform === 'apple_music'
+        );
+        expect(appleTargetItem).toBeDefined();
+        expect(appleTargetItem!.syncStatus).toBe('synced');
+        expect(appleTargetItem!.canonicalTrackId).toBe(onlyCanonicalId);
+      } finally {
+        vaultStore.close();
+      }
+    });
+  }
+});
