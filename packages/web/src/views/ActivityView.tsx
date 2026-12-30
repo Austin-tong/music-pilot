@@ -41,7 +41,10 @@ export function ActivityView({
             const targetName = ev.targetPlatform ? formatPlatformName(ev.targetPlatform) : '目标曲库';
             const sourceName = formatPlatformName(ev.sourcePlatform);
             const title =
-              (ev.canonicalTrackId ? trackTitles[ev.canonicalTrackId] : undefined) ??
+              ev.trackTitle?.trim() ||
+              ev.title?.trim() ||
+              ev.canonicalTrack?.title?.trim() ||
+              (ev.canonicalTrackId ? trackTitles[ev.canonicalTrackId]?.trim() : undefined) ||
               '同步曲目';
             const detail = sanitizeErrorMessage(ev.reason, '已完成同步处理');
             const showActions = Boolean(ev.canonicalTrackId) && isAttentionStatus(ev.status);

@@ -74,6 +74,8 @@ export function TrackSheet({
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [rebindingCandidateId, setRebindingCandidateId] = useState<string | null>(null);
+  const [rebindError, setRebindError] = useState<string | null>(null);
 
   const searchReqIdRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
@@ -147,6 +149,8 @@ export function TrackSheet({
       setCandidates([]);
       setSearchError(null);
       setActionBusy(false);
+      setRebindingCandidateId(null);
+      setRebindError(null);
     }
   }, [trackId, initialOpenRebind, defaultSingleTarget]);
 
@@ -198,6 +202,7 @@ export function TrackSheet({
     setAccOpen(true);
     setRebindOpen(true);
     setRebindTarget(targetPlatform);
+    setRebindError(null);
     if (detail) {
       const q = rebindQuery.trim() || `${detail.canonical.title} ${detail.canonical.artist}`.trim();
       setRebindQuery(q);
@@ -208,6 +213,7 @@ export function TrackSheet({
   const handleToggleRebind = () => {
     const next = !rebindOpen;
     setRebindOpen(next);
+    setRebindError(null);
     if (next && detail) {
       const nextTarget = effectiveTargets[0] ?? 'apple_music';
       setRebindTarget(nextTarget);
@@ -229,14 +235,27 @@ export function TrackSheet({
 
   const handlePickCandidate = async (candidate: TargetSearchCandidate) => {
     if (!detail || actionBusy) return;
+    const targetName = formatPlatformName(rebindTarget);
     setActionBusy(true);
+    setRebindingCandidateId(candidate.platformTrackId);
+    setRebindError(null);
     try {
       const ok = await onRebind(detail.canonical.id, candidate, rebindTarget);
       if (ok) {
         setRebindOpen(false);
+        setRebindError(null);
+      } else {
+        setRebindError(`未能写入 ${targetName}，请换一首或稍后重试`);
       }
+    } catch (err) {
+      setRebindError(
+        err instanceof ApiError
+          ? sanitizeErrorMessage(err.message, `写入 ${targetName} 失败，请重试`)
+          : `写入 ${targetName} 失败，请换一首或稍后重试`
+      );
     } finally {
       setActionBusy(false);
+      setRebindingCandidateId(null);
     }
   };
 
@@ -543,6 +562,16 @@ export function TrackSheet({
                         </button>
                       </form>
 
+                      {rebindingCandidateId ? (
+                        <div className="target-rebind-banner cand-status-banner" role="status" aria-live="polite">
+                          <span>正在写入 {rebindTargetName}...</span>
+                        </div>
+                      ) : null}
+                      {rebindError ? (
+                        <div className="inline-error" role="alert">
+                          {rebindError}
+                        </div>
+                      ) : null}
                       {searchLoading ? (
                         <div
                           style={{
@@ -566,47 +595,54 @@ export function TrackSheet({
                           未搜到匹配候选，可换个关键词试试
                         </div>
                       ) : (
-                        candidates.map((cand) => (
-                          <div key={cand.platformTrackId} className="cand-row">
-                            <CoverArt src={cand.artworkUrl} alt={cand.title} size="sm" />
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div
-                                style={{
-                                  fontWeight: 600,
-                                  fontSize: 12,
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis'
-                                }}
-                              >
-                                {cand.title}
-                              </div>
-                              <div
-                                className="mono"
-                                style={{
-                                  fontSize: 10.5,
-                                  color: 'var(--mp-fg-muted)',
-                                  whiteSpace: 'nowrap',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis'
-                                }}
-                              >
-                                {cand.artist}
-                                {cand.album ? ` · ${cand.album}` : ''}
-                                {cand.releaseYear ? ` · ${cand.releaseYear}` : ''}
-                                {cand.isrc ? ` · ${cand.isrc}` : ''}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn-pri btn-sm"
-                              disabled={actionBusy}
-                              onClick={() => void handlePickCandidate(cand)}
+                        candidates.map((cand) => {
+                          const isSubmittingThis = rebindingCandidateId === cand.platformTrackId;
+                          return (
+                            <div
+                              key={cand.platformTrackId}
+                              className={`cand-row${isSubmittingThis ? ' is-busy' : ''}`}
                             >
-                              选这首
-                            </button>
-                          </div>
-                        ))
+                              <CoverArt src={cand.artworkUrl} alt={cand.title} size="sm" />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div
+                                  style={{
+                                    fontWeight: 600,
+                                    fontSize: 12,
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis'
+                                  }}
+                                >
+                                  {cand.title}
+                                </div>
+                                <div
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: 'var(--mp-fg-muted)',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis'
+                                  }}
+                                >
+                                  {cand.artist}
+                                  {cand.album ? ` · ${cand.album}` : ''}
+                                  {cand.releaseYear ? ` · ${cand.releaseYear}` : ''}
+                                  {cand.isrc ? ` · ${cand.isrc}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className={`btn-pri btn-sm${isSubmittingThis ? ' cand-btn-busy' : ''}`}
+                                disabled={actionBusy}
+                                aria-busy={isSubmittingThis || undefined}
+                                onClick={() => void handlePickCandidate(cand)}
+                              >
+                                {isSubmittingThis ? '同步中...' : '选这首'}
+                              </button>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   ) : null}
