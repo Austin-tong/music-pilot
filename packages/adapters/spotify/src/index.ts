@@ -3,12 +3,21 @@ export {
   DEFAULT_SPOTIFY_API_BASE_URL,
   DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
   DEFAULT_SPOTIFY_SCOPE,
+  SPOTIFY_AUTH_MODE_OAUTH,
+  SPOTIFY_AUTH_MODE_WEB_SESSION,
+  isSpotifyWebSessionContext,
+  isSpotifyWebSessionCredentials,
   parseSpotifyCredentials,
   serializeSpotifyCredentials,
   spotifyCredentialsSchema,
   spotifyMarketSchema,
+  spotifyWebSessionCredentialsSchema,
+  type SpotifyAnyCredentials,
+  type SpotifyAnyRequestContext,
   type SpotifyCredentials,
-  type SpotifyRequestContext
+  type SpotifyRequestContext,
+  type SpotifyWebSessionCredentials,
+  type SpotifyWebSessionRequestContext
 } from './credentials.js';
 export {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
@@ -25,9 +34,16 @@ export {
   type SpotifyTokenResult
 } from './oauth.js';
 export {
+  DEFAULT_SPOTIFY_ACCOUNT_ATTRIBUTES_HASH,
+  DEFAULT_SPOTIFY_ADD_TO_LIBRARY_HASH,
+  DEFAULT_SPOTIFY_PATHFINDER_URL,
+  DEFAULT_SPOTIFY_PROFILE_ATTRIBUTES_HASH,
   DEFAULT_SPOTIFY_SEARCH_LIMIT,
+  DEFAULT_SPOTIFY_SEARCH_TRACKS_HASH,
+  SPOTIFY_PERSISTED_QUERY_NOT_FOUND_MESSAGE,
   addSpotifyTrackToLibrary,
   checkSpotifyAuth,
+  mapPathfinderTrackToCatalogTrack,
   mapSpotifyTrackToCatalogTrack,
   searchSpotifyCatalog,
   type SpotifyProtocolOptions
@@ -38,3 +54,39 @@ export {
   type SpotifyCredentialsRefreshedCallback,
   type SpotifyTargetAdapterOptions
 } from './spotify-target-adapter.js';
+export {
+  DEFAULT_SPOTIFY_DATA_DIR,
+  DEFAULT_SPOTIFY_HEADLESS_REFRESH_COOLDOWN_MS,
+  DEFAULT_SPOTIFY_HEADLESS_REFRESH_TIMEOUT_MS,
+  DEFAULT_SPOTIFY_WEB_LOGIN_TIMEOUT_MS,
+  DEFAULT_SPOTIFY_WEB_LOGIN_URL,
+  SPOTIFY_BROWSER_PROFILE_DIR_NAME,
+  SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE,
+  SpotifyWebLoginManager,
+  createSpotifyWebSessionRefresher,
+  defaultLaunchBrowser,
+  defaultLaunchHeadlessBrowser,
+  detectChromiumExecutable,
+  isAllowedSpotifyHost,
+  isAllowedSpotifyUrl,
+  verifySpotifyWebSession,
+  type AccountVersionSnapshot,
+  type BrowserDetector,
+  type BrowserLauncher,
+  type CdpWebSocketFactory,
+  type CdpWebSocketLike,
+  type LaunchBrowserInput,
+  type SpawnedBrowserHandle,
+  type SpotifyCapturedCandidate,
+  type SpotifyWebLoginAuthChecker,
+  type SpotifyWebLoginCheckInput,
+  type SpotifyWebLoginCheckResult,
+  type SpotifyWebLoginManagerOptions,
+  type SpotifyWebLoginPublicState,
+  type SpotifyWebLoginSessionStatus,
+  type SpotifyWebSessionRefreshInput,
+  type SpotifyWebSessionRefreshResult,
+  type SpotifyWebSessionRefresher,
+  type SpotifyWebSessionRefresherOptions,
+  type VerifySpotifyWebSessionOptions
+} from './web-login.js';
