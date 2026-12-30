@@ -4894,4 +4894,386 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(container.textContent).not.toContain('同步曲目');
     expect(container.textContent).toContain('汽水音乐 → Apple Music');
   });
+
+  it('超千首 21 页历史导入：首轮跑满 20 页保留游标与会话，二次点击从 p21 续导直至尾页并清零', async () => {
+    const importCalls: Array<{
+      range?: string;
+      page?: number;
+      pageSize?: number;
+      cursor?: string;
+      importSessionId?: string;
+    }> = [];
+    const sessionId = 'sess-qs-21p';
+    const createdAt = 1_700_000_000_000;
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          Response.json({ authEnabled: false, authenticated: true, mode: 'local' })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(Response.json({ items: [], total: 0, limit: 30, offset: 0 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(Response.json({ items: [], total: 0, limit: 50, offset: 0 }));
+      }
+      if (url.startsWith('/v1/connections/qishui/import-history')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          range?: string;
+          page?: number;
+          pageSize?: number;
+          cursor?: string;
+          importSessionId?: string;
+        };
+        importCalls.push(body);
+        const page = Number(body.cursor?.slice(1) ?? 1);
+        const hasMore = page < 21;
+        return Promise.resolve(
+          Response.json({
+            page,
+            pageSize: 50,
+            importedCount: 50,
+            total: 1050,
+            filterMode: 'timestamp',
+            nextCursor: hasMore ? `p${page + 1}` : null,
+            importSessionId: hasMore ? sessionId : null,
+            hasMore,
+            batch: { total: 50, synced: 50, failed: 0, unavailable: 0 }
+          })
+        );
+      }
+      if (url.startsWith('/v1/connections')) {
+        return Promise.resolve(
+          Response.json({
+            items: [
+              {
+                id: 'conn-qs-1',
+                platform: 'qishui',
+                status: 'connected',
+                cursor: null,
+                lastVerifiedAt: createdAt,
+                hasCredentials: true,
+                createdAt,
+                updatedAt: createdAt
+              }
+            ]
+          })
+        );
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          Response.json({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: true })
+        );
+      }
+      return Promise.resolve(Response.json({}));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    const allRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.includes('全部历史')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allRadio.click();
+    });
+    await flushPromises();
+
+    // 第 1 轮：点击开始导入全部历史，跑满 20 页（1000 首）后保留续传游标 p21 与 importSessionId
+    const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('开始导入全部历史')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await flushPromises();
+
+    expect(importCalls).toHaveLength(20);
+    expect(importCalls[0]?.cursor).toBeUndefined();
+    expect(importCalls[0]?.importSessionId).toBeUndefined();
+    expect(importCalls[1]?.cursor).toBe('p2');
+    expect(importCalls[1]?.importSessionId).toBe(sessionId);
+    expect(importCalls[19]?.cursor).toBe('p20');
+    expect(importCalls[19]?.importSessionId).toBe(sessionId);
+    expect(container.textContent).toContain('已导入 1000 首');
+    expect(container.textContent).toContain('继续导入下一页');
+
+    // 确认 localStorage 已保存续传进度且不含敏感字段
+    const savedRaw = window.localStorage.getItem('music-pilot.history-import-preferences.v1');
+    expect(savedRaw).toBeTruthy();
+    const saved = JSON.parse(savedRaw ?? '{}') as {
+      bySource?: { qishui?: { resumeState?: { nextCursor?: string; importSessionId?: string } } };
+    };
+    expect(saved.bySource?.qishui?.resumeState?.nextCursor).toBe('p21');
+    expect(saved.bySource?.qishui?.resumeState?.importSessionId).toBe(sessionId);
+
+    // 第 2 轮：再次点击继续导入，必须直接请求 p21 并原样回传 importSessionId
+    const continueBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('继续导入全部历史')
+    ) as HTMLButtonElement;
+    expect(continueBtn).toBeDefined();
+    await act(async () => {
+      continueBtn.click();
+    });
+    await flushPromises();
+
+    expect(importCalls).toHaveLength(21);
+    expect(importCalls[20]?.cursor).toBe('p21');
+    expect(importCalls[20]?.importSessionId).toBe(sessionId);
+    expect(container.textContent).toContain('1050 首');
+
+    // 到达尾页 hasMore === false 后，自动清零续传进度
+    const clearedRaw = window.localStorage.getItem('music-pilot.history-import-preferences.v1');
+    const cleared = JSON.parse(clearedRaw ?? '{}') as {
+      bySource?: { qishui?: { resumeState?: unknown } };
+    };
+    expect(cleared.bySource?.qishui?.resumeState).toBeNull();
+    const resetBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('开始导入全部历史')
+    );
+    expect(resetBtn).toBeDefined();
+  });
+
+  it('importSessionId 跨页原样回传；切换范围、换号断开与 409 会话失效均自动清零旧续传游标', async () => {
+    const importCalls: Array<{
+      range?: string;
+      page?: number;
+      cursor?: string;
+      importSessionId?: string;
+    }> = [];
+    let currentConn: {
+      id: string;
+      platform: 'qishui';
+      status: 'connected' | 'disconnected';
+      cursor: null;
+      lastVerifiedAt: number;
+      hasCredentials: boolean;
+      createdAt: number;
+      updatedAt: number;
+    } = {
+      id: 'conn-a',
+      platform: 'qishui',
+      status: 'connected',
+      cursor: null,
+      lastVerifiedAt: 1_700_000_000_000,
+      hasCredentials: true,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000
+    };
+    let roundSessionId = 'sess-guard-a';
+    let failNextWith409 = false;
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          Response.json({ authEnabled: false, authenticated: true, mode: 'local' })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(Response.json({ items: [], total: 0, limit: 30, offset: 0 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(Response.json({ items: [], total: 0, limit: 50, offset: 0 }));
+      }
+      if (url.startsWith('/v1/connections/qishui/import-history')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          range?: string;
+          page?: number;
+          cursor?: string;
+          importSessionId?: string;
+        };
+        importCalls.push(body);
+        if (failNextWith409) {
+          failNextWith409 = false;
+          return Promise.resolve(
+            Response.json(
+              {
+                error: {
+                  code: 'IMPORT_SESSION_MISMATCH',
+                  message: '导入会话已失效，请重新开始'
+                }
+              },
+              { status: 409 }
+            )
+          );
+        }
+        const page = Number(body.cursor?.slice(1) ?? 1);
+        const hasMore = page < 21;
+        return Promise.resolve(
+          Response.json({
+            page,
+            pageSize: 50,
+            importedCount: 50,
+            total: 1050,
+            filterMode: 'timestamp',
+            nextCursor: hasMore ? `p${page + 1}` : null,
+            importSessionId: hasMore ? roundSessionId : null,
+            hasMore,
+            batch: { total: 50, synced: 50, failed: 0, unavailable: 0 }
+          })
+        );
+      }
+      if (url.startsWith('/v1/connections')) {
+        return Promise.resolve(Response.json({ items: [currentConn] }));
+      }
+      if (url.startsWith('/v1/settings')) {
+        return Promise.resolve(
+          Response.json({ autoSyncEnabled: true, aiFallbackEnabled: true, aiConfigured: true })
+        );
+      }
+      return Promise.resolve(Response.json({}));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    const clickRadio = async (label: string) => {
+      const radio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+      await act(async () => {
+        radio.click();
+      });
+      await flushPromises();
+    };
+
+    const readResumeState = () => {
+      const raw = window.localStorage.getItem('music-pilot.history-import-preferences.v1');
+      const parsed = JSON.parse(raw ?? '{}') as {
+        bySource?: { qishui?: { resumeState?: { nextCursor?: string; importSessionId?: string } | null } };
+      };
+      return parsed.bySource?.qishui?.resumeState ?? null;
+    };
+
+    // 1) 首轮跑满 20 页：断言第 2~20 次请求均原样回传首批 importSessionId（删除 api.ts 序列化字段必须打红）
+    await clickRadio('全部历史');
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('开始导入全部历史')
+      ) as HTMLButtonElement;
+      btn.click();
+    });
+    await flushPromises();
+
+    expect(importCalls).toHaveLength(20);
+    for (let idx = 1; idx < 20; idx += 1) {
+      expect(importCalls[idx]?.importSessionId).toBe('sess-guard-a');
+      expect(importCalls[idx]?.cursor).toBe(`p${idx + 1}`);
+    }
+    expect(readResumeState()?.nextCursor).toBe('p21');
+    expect(readResumeState()?.importSessionId).toBe('sess-guard-a');
+
+    // 2) 切换同步范围后，旧续传游标立即清零
+    await clickRadio('从指定日期起');
+    expect(readResumeState()).toBeNull();
+
+    // 3) 再次跑满 20 页后，后端返回 409 IMPORT_SESSION_MISMATCH 必须清零旧游标与会话
+    await clickRadio('全部历史');
+    roundSessionId = 'sess-guard-b';
+    importCalls.length = 0;
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('开始导入全部历史')
+      ) as HTMLButtonElement;
+      btn.click();
+    });
+    await flushPromises();
+    expect(readResumeState()?.importSessionId).toBe('sess-guard-b');
+
+    failNextWith409 = true;
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('继续导入全部历史')
+      ) as HTMLButtonElement;
+      btn.click();
+    });
+    await flushPromises();
+    expect(importCalls[importCalls.length - 1]?.cursor).toBe('p21');
+    expect(importCalls[importCalls.length - 1]?.importSessionId).toBe('sess-guard-b');
+    expect(readResumeState()).toBeNull();
+
+    // 4) 模拟预存旧账号游标，挂载新账号绑定（conn-b）时自动清零，绝不串号透传
+    window.localStorage.setItem(
+      'music-pilot.history-import-preferences.v1',
+      JSON.stringify({
+        selectedSource: 'qishui',
+        bySource: {
+          qishui: {
+            syncScope: 'all',
+            sinceDate: '2026-01-01',
+            lastImportHint: null,
+            resumeState: {
+              bindingKey: 'conn-a:1700000000000',
+              syncScope: 'all',
+              sinceDate: '',
+              nextCursor: 'p21',
+              nextPage: 1,
+              importSessionId: 'stale-sess-a',
+              processedCount: 1000
+            }
+          }
+        }
+      })
+    );
+    currentConn = {
+      ...currentConn,
+      id: 'conn-b',
+      createdAt: 1_700_000_099_000,
+      updatedAt: 1_700_000_099_000
+    };
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    const connTab2 = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab2.click();
+    });
+    await flushPromises();
+
+    expect(readResumeState()).toBeNull();
+    importCalls.length = 0;
+    roundSessionId = 'sess-guard-c';
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('开始导入全部历史')
+      ) as HTMLButtonElement;
+      btn.click();
+    });
+    await flushPromises();
+    expect(importCalls[0]?.cursor).toBeUndefined();
+    expect(importCalls[0]?.importSessionId).toBeUndefined();
+    expect(importCalls[1]?.importSessionId).toBe('sess-guard-c');
+  });
 });
