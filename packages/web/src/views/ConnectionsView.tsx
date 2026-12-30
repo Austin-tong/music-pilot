@@ -25,6 +25,8 @@ import {
   SOURCE_PLATFORMS
 } from '../lib/copy';
 import {
+  buildConnectionBindingKey,
+  doesResumeMatchContext,
   getDefaultSourcePreference,
   loadHistoryImportPreferences,
   saveHistoryImportPreferences,
@@ -123,6 +125,12 @@ export function ConnectionsView({
     }
     return map;
   }, [connections]);
+  const byPlatformRef = useRef<Map<PlatformId, PublicConnectionView>>(byPlatform);
+  byPlatformRef.current = byPlatform;
+  const sourcePrefsRef = useRef<Partial<Record<SourcePlatformId, SourceImportPreference>>>(
+    sourcePrefs
+  );
+  sourcePrefsRef.current = sourcePrefs;
 
   const qishui = byPlatform.get('qishui');
   const netease = byPlatform.get('netease');
@@ -161,6 +169,7 @@ export function ConnectionsView({
         ...prev,
         [platform]: nextEntry
       };
+      sourcePrefsRef.current = nextMap;
       saveHistoryImportPreferences({
         selectedSource: activeImportSourceRef.current,
         bySource: nextMap
@@ -168,6 +177,36 @@ export function ConnectionsView({
       return nextMap;
     });
   };
+
+  // 当来源账号断开或更换绑定时，自动清零旧续传游标与会话，防止跨账号污染。
+  useEffect(() => {
+    setSourcePrefs((prev) => {
+      let changed = false;
+      const nextMap: Partial<Record<SourcePlatformId, SourceImportPreference>> = { ...prev };
+      for (const platform of SOURCE_PLATFORMS) {
+        const entry = prev[platform];
+        const resume = entry?.resumeState;
+        if (!entry || !resume) continue;
+        const liveBindingKey = buildConnectionBindingKey(byPlatform.get(platform));
+        if (!liveBindingKey || liveBindingKey !== resume.bindingKey) {
+          nextMap[platform] = {
+            ...entry,
+            resumeState: null
+          };
+          changed = true;
+        }
+      }
+      if (!changed) {
+        return prev;
+      }
+      sourcePrefsRef.current = nextMap;
+      saveHistoryImportPreferences({
+        selectedSource: activeImportSourceRef.current,
+        bySource: nextMap
+      });
+      return nextMap;
+    });
+  }, [byPlatform]);
 
   const selectImportSource = (platform: SourcePlatformId) => {
     setSelectedImportSource(platform);
@@ -239,27 +278,50 @@ export function ConnectionsView({
 
     const { sourcePlatform, mode, sinceDate: taskSinceDate } = task;
     const sourceLabel = formatPlatformName(sourcePlatform);
-
-    setActiveImport({
-      sourcePlatform,
+    const liveBindingKey = buildConnectionBindingKey(byPlatformRef.current.get(sourcePlatform));
+    const savedResume = sourcePrefsRef.current[sourcePlatform]?.resumeState ?? null;
+    const activeResume = doesResumeMatchContext(savedResume, {
+      bindingKey: liveBindingKey,
       mode,
-      sinceDate: taskSinceDate,
-      currentPage: 1,
-      processedCount: 0
-    });
-    setSourceHint(sourcePlatform, `${sourceLabel}正在导入第 1 批...`);
+      sinceDate: mode === 'since_date' ? taskSinceDate : ''
+    })
+      ? savedResume
+      : null;
+
+    if (savedResume && !activeResume) {
+      updateSourcePref(sourcePlatform, { resumeState: null });
+    }
+
     const MAX_IMPORT_PAGES = 20;
     const rangeParam = mode === 'since_date' ? 'since' : 'all';
     const scopeLabel = mode === 'since_date' ? `${taskSinceDate} 起` : '全部历史';
-    let page = 1;
-    let cursor: string | null = null;
-    let importSessionId: string | null = null;
-    let totalImported = 0;
+    let page = activeResume ? activeResume.nextPage : 1;
+    let cursor: string | null = activeResume ? activeResume.nextCursor : null;
+    let importSessionId: string | null = activeResume ? activeResume.importSessionId : null;
+    let totalImported = activeResume ? activeResume.processedCount : 0;
+    let roundImported = 0;
     let totalFailed = 0;
     let totalUnavailable = 0;
     let usedFallback = false;
     let hasMoreRemaining = false;
     const seenCursors = new Set<string>();
+    if (cursor) {
+      seenCursors.add(cursor);
+    }
+
+    setActiveImport({
+      sourcePlatform,
+      mode,
+      sinceDate: taskSinceDate,
+      currentPage: page,
+      processedCount: totalImported
+    });
+    setSourceHint(
+      sourcePlatform,
+      activeResume
+        ? `${sourceLabel}正在从上次进度继续导入（已处理 ${totalImported} 首）...`
+        : `${sourceLabel}正在导入第 1 批...`
+    );
 
     try {
       for (let i = 0; i < MAX_IMPORT_PAGES; i += 1) {
@@ -276,6 +338,7 @@ export function ConnectionsView({
         if (res.importSessionId) {
           importSessionId = res.importSessionId;
         }
+        roundImported += res.importedCount;
         totalImported += res.importedCount;
         const batches = res.batches ?? (res.batch ? [res.batch] : []);
         let pageAbortedByAuth = false;
@@ -295,14 +358,14 @@ export function ConnectionsView({
             `${sourceLabel}绑定已变更或已断开，已中止后续历史导入`
           );
           setSourceHint(sourcePlatform, null);
-          updateSourcePref(sourcePlatform, { lastImportHint: msg });
+          updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: null });
           onToast(msg, 'error');
           return;
         }
         if (pageAbortedByAuth) {
           const msg = `导入中途授权过期：已拉取 ${totalImported} 首，失败 ${totalFailed} 首，请重新连接后继续`;
           setSourceHint(sourcePlatform, null);
-          updateSourcePref(sourcePlatform, { lastImportHint: msg });
+          updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: null });
           onToast(msg, 'error');
           return;
         }
@@ -334,36 +397,61 @@ export function ConnectionsView({
         );
       }
 
+      const nextResumeState =
+        hasMoreRemaining && liveBindingKey && (cursor || page > 1)
+          ? {
+              bindingKey: liveBindingKey,
+              syncScope: mode,
+              sinceDate: mode === 'since_date' ? taskSinceDate : '',
+              nextCursor: cursor,
+              nextPage: page,
+              importSessionId,
+              processedCount: totalImported
+            }
+          : null;
+
       if (totalFailed > 0) {
-        const msg = `「${scopeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史）' : ''}`;
+        const msg = `「${scopeLabel}」导入完成：处理 ${totalImported} 首，失败 ${totalFailed} 首${totalUnavailable > 0 ? `，${totalUnavailable} 首暂无正版` : ''}${hasMoreRemaining ? '（仍有剩余历史，可继续导入下一页）' : ''}`;
         setSourceHint(sourcePlatform, null);
-        updateSourcePref(sourcePlatform, { lastImportHint: msg });
+        updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: nextResumeState });
         onToast(msg, 'error');
       } else if (hasMoreRemaining) {
-        const msg = `已导入 ${totalImported} 首（达到单次上限），仍有剩余历史可再次点击继续`;
+        const msg = `已导入 ${totalImported} 首（达到单次上限），仍有剩余历史可继续导入下一页`;
         setSourceHint(sourcePlatform, null);
-        updateSourcePref(sourcePlatform, { lastImportHint: msg });
+        updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: nextResumeState });
         onToast(msg);
       } else if (usedFallback) {
         const msg = `平台未提供精确点赞日期，已按最近收藏顺序导入 ${totalImported} 首`;
         setSourceHint(sourcePlatform, null);
-        updateSourcePref(sourcePlatform, { lastImportHint: msg });
+        updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: null });
         onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       } else {
         const msg = `已按「${scopeLabel}」导入 ${totalImported} 首`;
         setSourceHint(sourcePlatform, null);
-        updateSourcePref(sourcePlatform, { lastImportHint: msg });
+        updateSourcePref(sourcePlatform, { lastImportHint: msg, resumeState: null });
         onToast(`已完成「${scopeLabel}」历史导入（${totalImported} 首）`);
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      const isSessionOrAuthError =
+        err instanceof ApiError &&
+        (err.status === 401 ||
+          err.status === 403 ||
+          err.status === 409 ||
+          err.code === 'UNAUTHORIZED' ||
+          err.code === 'AUTH_EXPIRED' ||
+          err.code === 'CONFLICT' ||
+          err.code.includes('IMPORT_SESSION'));
       const msg =
         err instanceof ApiError
           ? sanitizeErrorMessage(err.message, '历史导入未完成，请稍后重试')
           : '历史导入未完成，请稍后重试';
-      const prefix = totalImported > 0 ? `已拉取 ${totalImported} 首后中断：` : '';
+      const prefix = roundImported > 0 ? `已拉取 ${totalImported} 首后中断：` : '';
       setSourceHint(sourcePlatform, null);
-      updateSourcePref(sourcePlatform, { lastImportHint: `${prefix}${msg}` });
+      updateSourcePref(sourcePlatform, {
+        lastImportHint: `${prefix}${msg}`,
+        ...(isSessionOrAuthError ? { resumeState: null } : {})
+      });
       onToast(`${prefix}${msg}`, 'error');
     } finally {
       runningImportRef.current = false;
@@ -496,14 +584,26 @@ export function ConnectionsView({
   );
   const currentImportHint = importHintBySource[activeImportSource] ?? activeSourcePref.lastImportHint ?? null;
 
+  const activeBindingKey = buildConnectionBindingKey(byPlatform.get(activeImportSource));
+  const hasResumableProgress = (mode: ImportMode) =>
+    doesResumeMatchContext(activeSourcePref.resumeState, {
+      bindingKey: activeBindingKey,
+      mode,
+      sinceDate: mode === 'since_date' ? sinceDate : ''
+    });
+
   const importSinceLabel =
     connectedSources.length >= 2
-      ? `立即补同步${formatPlatformName(activeImportSource)}`
-      : '立即补同步';
+      ? `${hasResumableProgress('since_date') ? '继续' : '立即'}补同步${formatPlatformName(activeImportSource)}`
+      : hasResumableProgress('since_date')
+        ? '继续补同步'
+        : '立即补同步';
   const importAllLabel =
     connectedSources.length >= 2
-      ? `开始导入${formatPlatformName(activeImportSource)}全部历史`
-      : '开始导入全部历史';
+      ? `${hasResumableProgress('all') ? '继续' : '开始'}导入${formatPlatformName(activeImportSource)}全部历史`
+      : hasResumableProgress('all')
+        ? '继续导入全部历史'
+        : '开始导入全部历史';
 
   const getImportButtonLabel = (mode: ImportMode) => {
     if (isCurrentImporting && activeImport) {
@@ -732,7 +832,11 @@ export function ConnectionsView({
               aria-checked={syncScope === 'now'}
               className={`seg-opt ${syncScope === 'now' ? 'active' : ''}`}
               onClick={() => {
-                updateSourcePref(activeImportSource, { syncScope: 'now', lastImportHint: null });
+                updateSourcePref(activeImportSource, {
+                  syncScope: 'now',
+                  lastImportHint: null,
+                  resumeState: null
+                });
               }}
             >
               仅从现在开始
@@ -743,7 +847,11 @@ export function ConnectionsView({
               aria-checked={syncScope === 'since_date'}
               className={`seg-opt ${syncScope === 'since_date' ? 'active' : ''}`}
               onClick={() => {
-                updateSourcePref(activeImportSource, { syncScope: 'since_date', lastImportHint: null });
+                updateSourcePref(activeImportSource, {
+                  syncScope: 'since_date',
+                  lastImportHint: null,
+                  resumeState: null
+                });
               }}
             >
               从指定日期起
@@ -754,7 +862,11 @@ export function ConnectionsView({
               aria-checked={syncScope === 'all'}
               className={`seg-opt ${syncScope === 'all' ? 'active' : ''}`}
               onClick={() => {
-                updateSourcePref(activeImportSource, { syncScope: 'all', lastImportHint: null });
+                updateSourcePref(activeImportSource, {
+                  syncScope: 'all',
+                  lastImportHint: null,
+                  resumeState: null
+                });
               }}
             >
               全部历史
@@ -812,7 +924,10 @@ export function ConnectionsView({
                 aria-label="起始日期"
                 value={sinceDate}
                 onChange={(event) =>
-                  updateSourcePref(activeImportSource, { sinceDate: event.target.value })
+                  updateSourcePref(activeImportSource, {
+                    sinceDate: event.target.value,
+                    resumeState: null
+                  })
                 }
               />
               <button

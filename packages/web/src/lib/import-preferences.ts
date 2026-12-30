@@ -1,12 +1,24 @@
 import { sanitizeErrorMessage, SOURCE_PLATFORMS } from './copy';
-import type { SourcePlatformId } from './types';
+import type { PublicConnectionView, SourcePlatformId } from './types';
 
 export type SyncScope = 'now' | 'since_date' | 'all';
+
+export interface ImportResumeState {
+  /** 公开账号绑定标识（仅含连接记录 ID 与创建时间，严禁包含任何凭据/Cookie/Token）。 */
+  bindingKey: string;
+  syncScope: Exclude<SyncScope, 'now'>;
+  sinceDate: string;
+  nextCursor: string | null;
+  nextPage: number;
+  importSessionId: string | null;
+  processedCount: number;
+}
 
 export interface SourceImportPreference {
   syncScope: SyncScope;
   sinceDate: string;
   lastImportHint: string | null;
+  resumeState?: ImportResumeState | null;
 }
 
 export interface HistoryImportPreferences {
@@ -18,6 +30,44 @@ const STORAGE_KEY = 'music-pilot.history-import-preferences.v1';
 const VALID_SCOPES: readonly SyncScope[] = ['now', 'since_date', 'all'];
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_HINT_LENGTH = 200;
+const MAX_BINDING_KEY_LENGTH = 200;
+const MAX_CURSOR_LENGTH = 512;
+const MAX_SESSION_ID_LENGTH = 256;
+
+export function buildConnectionBindingKey(conn: PublicConnectionView | undefined): string | null {
+  if (!conn || conn.status !== 'connected') {
+    return null;
+  }
+  const id = conn.id.trim();
+  if (!id || id.length > MAX_BINDING_KEY_LENGTH - 32) {
+    return null;
+  }
+  const createdAt = Number.isFinite(conn.createdAt) ? Math.trunc(conn.createdAt) : 0;
+  return `${id}:${createdAt}`;
+}
+
+export function doesResumeMatchContext(
+  resume: ImportResumeState | null | undefined,
+  context: {
+    bindingKey: string | null;
+    mode: Exclude<SyncScope, 'now'>;
+    sinceDate: string;
+  }
+): resume is ImportResumeState {
+  if (!resume || !context.bindingKey) {
+    return false;
+  }
+  if (resume.bindingKey !== context.bindingKey) {
+    return false;
+  }
+  if (resume.syncScope !== context.mode) {
+    return false;
+  }
+  if (context.mode === 'since_date' && resume.sinceDate !== context.sinceDate) {
+    return false;
+  }
+  return Boolean(resume.nextCursor || resume.nextPage > 1);
+}
 
 export function getDefaultSinceDate(): string {
   const now = new Date();
@@ -28,7 +78,8 @@ export function getDefaultSourcePreference(): SourceImportPreference {
   return {
     syncScope: 'now',
     sinceDate: getDefaultSinceDate(),
-    lastImportHint: null
+    lastImportHint: null,
+    resumeState: null
   };
 }
 
@@ -51,6 +102,65 @@ function sanitizeHint(value: unknown): string | null {
   return trimmed.slice(0, MAX_HINT_LENGTH);
 }
 
+function sanitizeBoundedToken(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) {
+    return null;
+  }
+  return trimmed;
+}
+
+function normalizeImportResumeState(raw: unknown): ImportResumeState | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const bindingKey = sanitizeBoundedToken(obj.bindingKey, MAX_BINDING_KEY_LENGTH);
+  if (!bindingKey) {
+    return null;
+  }
+  const syncScope = obj.syncScope;
+  if (syncScope !== 'since_date' && syncScope !== 'all') {
+    return null;
+  }
+  const sinceDate =
+    syncScope === 'since_date'
+      ? typeof obj.sinceDate === 'string' && DATE_PATTERN.test(obj.sinceDate)
+        ? obj.sinceDate
+        : null
+      : '';
+  if (sinceDate === null) {
+    return null;
+  }
+  const nextCursor = sanitizeBoundedToken(obj.nextCursor, MAX_CURSOR_LENGTH);
+  const nextPage =
+    typeof obj.nextPage === 'number' && Number.isFinite(obj.nextPage) && obj.nextPage >= 1
+      ? Math.trunc(obj.nextPage)
+      : 1;
+  if (!nextCursor && nextPage <= 1) {
+    return null;
+  }
+  const importSessionId = sanitizeBoundedToken(obj.importSessionId, MAX_SESSION_ID_LENGTH);
+  const processedCount =
+    typeof obj.processedCount === 'number' &&
+    Number.isFinite(obj.processedCount) &&
+    obj.processedCount >= 0
+      ? Math.trunc(obj.processedCount)
+      : 0;
+  return {
+    bindingKey,
+    syncScope,
+    sinceDate,
+    nextCursor,
+    nextPage,
+    importSessionId,
+    processedCount
+  };
+}
+
 function normalizeSourcePreference(raw: unknown): SourceImportPreference {
   const fallback = getDefaultSourcePreference();
   if (!raw || typeof raw !== 'object') {
@@ -63,7 +173,18 @@ function normalizeSourcePreference(raw: unknown): SourceImportPreference {
       ? obj.sinceDate
       : fallback.sinceDate;
   const lastImportHint = sanitizeHint(obj.lastImportHint);
-  return { syncScope, sinceDate, lastImportHint };
+  const resumeState = normalizeImportResumeState(obj.resumeState);
+  return {
+    syncScope,
+    sinceDate,
+    lastImportHint,
+    resumeState:
+      resumeState &&
+      resumeState.syncScope === syncScope &&
+      (syncScope !== 'since_date' || resumeState.sinceDate === sinceDate)
+        ? resumeState
+        : null
+  };
 }
 
 export function loadHistoryImportPreferences(): HistoryImportPreferences {
