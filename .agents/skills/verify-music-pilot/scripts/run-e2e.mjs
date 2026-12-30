@@ -53,6 +53,43 @@ const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
 const EXPECTED_PHASES = ['main', 'persist', 'auth', 'v21', 'antiban', 'scan'];
 
+/** 每个阶段必须完整执行、唯一且全部通过的固定步骤 ID 清单，防止漏跑整步仍假通过。 */
+const EXPECTED_STEP_IDS = {
+  main: [
+    's1_desktop_layout',
+    's1_mobile_layout',
+    's1_clean_initial',
+    's2_filter_and_rebind',
+    's2_recent_strip_stable',
+    's3_ai_switch_persistence',
+    's3_sync_and_idempotency',
+    's3_clean_final'
+  ],
+  persist: ['s5_tracks_survive', 's5_settings_survive', 's5_persist_clean'],
+  auth: [
+    's4_unauthenticated_401',
+    's4_wrong_password',
+    's4_correct_password',
+    's4_logout_revokes',
+    's4_auth_clean'
+  ],
+  v21: [
+    's6_five_platforms_desktop',
+    's6_five_platforms_mobile',
+    's6_per_platform_import_persistence',
+    's6_disconnect_preserves_vault',
+    's6_v21_clean'
+  ],
+  antiban: [
+    's7_multitarget_429_and_single_400',
+    's7_apple_catalog_headers',
+    's7_cross_route_429_isolation',
+    's7_zero_scary_copy',
+    's7_antiban_clean'
+  ],
+  scan: ['s5_scan_logs', 's5_scan_sqlite', 's5_scan_http_responses']
+};
+
 /** 证据目录内会被本脚本或驱动写入的全部产物基名（含 s1..s7 全部截图）。 */
 const SCREENSHOT_BASENAMES = [
   's1-desktop-vault.png',
@@ -571,16 +608,52 @@ async function runPhase(phase, config) {
     freshness = 'stale';
   }
   const fresh = freshness === 'ok';
+  const steps = Array.isArray(payload.steps) ? payload.steps : [];
+  const expectedIds = EXPECTED_STEP_IDS[phase] ?? [];
+  const expectedSet = new Set(expectedIds);
+  const seenCounts = new Map();
+  const unexpectedSteps = [];
+  for (const step of steps) {
+    const id = typeof step?.id === 'string' && step.id.length > 0 ? step.id : null;
+    if (!id) {
+      unexpectedSteps.push(`(missing-id:${step?.name ?? 'unknown'})`);
+      continue;
+    }
+    seenCounts.set(id, (seenCounts.get(id) ?? 0) + 1);
+    if (!expectedSet.has(id)) {
+      unexpectedSteps.push(id);
+    }
+  }
+  const missingSteps = expectedIds.filter((id) => !seenCounts.has(id));
+  const duplicateSteps = [...seenCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id]) => id);
+  const failedStepIds = steps
+    .filter((step) => !step?.ok)
+    .map((step) => step?.id ?? step?.name ?? 'unknown');
+  const contractOk =
+    missingSteps.length === 0 &&
+    duplicateSteps.length === 0 &&
+    unexpectedSteps.length === 0 &&
+    failedStepIds.length === 0;
+  const contractErrors = [];
+  if (missingSteps.length > 0) contractErrors.push(`缺少必跑步骤: ${missingSteps.join(', ')}`);
+  if (duplicateSteps.length > 0) contractErrors.push(`重复步骤: ${duplicateSteps.join(', ')}`);
+  if (unexpectedSteps.length > 0) contractErrors.push(`未登记步骤: ${unexpectedSteps.join(', ')}`);
   const fatal = fresh
-    ? (payload.fatal ?? null)
+    ? (payload.fatal ?? (contractErrors.length > 0 ? contractErrors.join('；') : null))
     : `结果文件不可信（${freshness}）：${payload.fatal ?? '驱动未真实执行本次阶段'}`;
 
   phaseResults.push({
     phase,
-    ok: fresh && Boolean(payload.ok) && code === 0,
+    ok: fresh && Boolean(payload.ok) && contractOk && code === 0,
     exitCode: code,
     durationMs: Date.now() - started,
-    steps: payload.steps ?? [],
+    steps,
+    expectedStepCount: expectedIds.length,
+    missingSteps,
+    duplicateSteps,
+    unexpectedSteps,
     screenshots: payload.screenshots ?? [],
     fatal,
     resultFreshness: freshness,
@@ -927,8 +1000,13 @@ try {
     scanTargets: [
       { name: restarted.name, url: restarted.url },
       { name: v21Instance.name, url: v21Instance.url },
-      { name: antibanInstance.name, url: antibanInstance.url }
+      { name: antibanInstance.name, url: antibanInstance.url, expect429Search: true }
     ],
+    authScanTarget: {
+      name: authInstance.name,
+      url: authInstance.url,
+      authPassword
+    },
     chromiumPath: opts.chromium || null
   });
 } catch (error) {
@@ -951,7 +1029,14 @@ if (shuttingDown) {
 
 const totalDurationMs = Date.now() - startedAt;
 const allPhasesOk = EXPECTED_PHASES.every((phase) =>
-  phaseResults.some((item) => item.phase === phase && item.ok)
+  phaseResults.some(
+    (item) =>
+      item.phase === phase &&
+      item.ok &&
+      (item.missingSteps?.length ?? 0) === 0 &&
+      (item.duplicateSteps?.length ?? 0) === 0 &&
+      (item.unexpectedSteps?.length ?? 0) === 0
+  )
 );
 const allPhasesFresh = phaseResults.every((item) => item.resultFreshness === 'ok');
 finalizeEvidence();
@@ -1005,7 +1090,7 @@ if (keepEvidence) {
     for (const phase of phaseResults) {
       const passed = phase.steps.filter((step) => step.ok).length;
       lines.push(
-        `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.steps.length} | ${phase.resultFreshness} |`
+        `| ${phase.phase} | ${phase.ok ? '通过' : '失败'} | ${(phase.durationMs / 1000).toFixed(1)}s | ${passed}/${phase.expectedStepCount ?? phase.steps.length} | ${phase.resultFreshness} |`
       );
     }
     lines.push('', '## 步骤明细', '');
@@ -1039,7 +1124,7 @@ console.log('\n[e2e] ===== 汇总 =====');
 for (const phase of phaseResults) {
   const passed = phase.steps.filter((step) => step.ok).length;
   console.log(
-    `  ${phase.ok ? 'PASS' : 'FAIL'}  ${phase.phase.padEnd(8)} ${passed}/${phase.steps.length} 步骤  ${(phase.durationMs / 1000).toFixed(1)}s`
+    `  ${phase.ok ? 'PASS' : 'FAIL'}  ${phase.phase.padEnd(8)} ${passed}/${phase.expectedStepCount ?? phase.steps.length} 步骤  ${(phase.durationMs / 1000).toFixed(1)}s`
   );
   for (const step of phase.steps.filter((item) => !item.ok)) {
     console.log(`        ✗ ${step.name}: ${step.error ?? ''}`);

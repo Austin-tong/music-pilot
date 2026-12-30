@@ -112,12 +112,13 @@ class Runner:
         self.screenshots.append(str(path))
         return str(path)
 
-    def step(self, name: str, fn) -> None:
+    def step(self, name: str, fn, step_id: str | None = None) -> None:
         started = time.time()
         try:
             detail = fn()
             self.steps.append(
                 {
+                    "id": step_id,
                     "name": name,
                     "ok": True,
                     "detail": detail,
@@ -129,6 +130,7 @@ class Runner:
             self.failed = True
             self.steps.append(
                 {
+                    "id": step_id,
                     "name": name,
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
@@ -454,8 +456,26 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
             return {"toast": toast, "db": rows_after}
 
         def s3_sync_and_idempotency() -> dict:
+            before_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+
             page.locator("button.sync-pill").click()
             first_toast = wait_toast(page, "已同步 1 首新红心歌曲")
+            after_first_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+            first_delta_total = after_first_writes["total"] - before_writes["total"]
+            first_delta_simple = (
+                after_first_writes["byTrack"].get("am-1005", {}).get("total", 0)
+                - before_writes["byTrack"].get("am-1005", {}).get("total", 0)
+            )
+            first_delta_simple_added = (
+                after_first_writes["byTrack"].get("am-1005", {}).get("added", 0)
+                - before_writes["byTrack"].get("am-1005", {}).get("added", 0)
+            )
+            require(
+                first_delta_simple == 1
+                and first_delta_simple_added == 1
+                and first_delta_total == 2,
+                f"首轮同步应恰好真实新增 1 次 am-1005（含 1 次已存在确认 am-1001，合计 totalDelta=2），实际 totalDelta={first_delta_total}, simpleDelta={first_delta_simple}, simpleAdded={first_delta_simple_added}, stats={after_first_writes}",
+            )
 
             new_rows = query(con, "SELECT id, title FROM canonical_tracks WHERE title = '简单爱'")
             require(len(new_rows) == 1, f"同步后应新增 1 首「简单爱」，实际 {new_rows}")
@@ -486,6 +506,12 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
 
             page.locator("button.sync-pill").click()
             second_toast = wait_toast(page, "音乐库已是最新状态")
+            after_second_writes = context.request.get(f"{url}/__verify/write-stats").json()["byPlatform"]["apple_music"]
+            second_delta_total = after_second_writes["total"] - after_first_writes["total"]
+            require(
+                second_delta_total == 0,
+                f"第二轮幂等同步触发的真实外部 addToLibrary 增量必须为 0，实际 delta={second_delta_total}, before={after_first_writes}, after={after_second_writes}",
+            )
 
             target_rows = query(
                 con,
@@ -542,14 +568,14 @@ def phase_main(cfg: dict, runner: Runner) -> dict:
                 "canonicalTotal": total[0]["n"],
             }
 
-        runner.step("场景1 桌面 1280x800 三页布局无横向溢出", s1_desktop)
-        runner.step("场景1 移动 390x844 三页布局无横向溢出", s1_mobile)
-        runner.step("场景1 零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
-        runner.step("场景2 搜索 + 需留意筛选 + 详情抽屉手动换绑（落库与状态切 synced）", s2_filter_and_rebind)
-        runner.step("场景2 最近红心横条在换绑后保持入库顺序稳定", s2_recent_strip_reset)
-        runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence)
-        runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency)
-        runner.step("场景2-3 全程零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean)
+        runner.step("场景1 桌面 1280x800 三页布局无横向溢出", s1_desktop, "s1_desktop_layout")
+        runner.step("场景1 移动 390x844 三页布局无横向溢出", s1_mobile, "s1_mobile_layout")
+        runner.step("场景1 零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean, "s1_clean_initial")
+        runner.step("场景2 搜索 + 需留意筛选 + 详情抽屉手动换绑（落库与状态切 synced）", s2_filter_and_rebind, "s2_filter_and_rebind")
+        runner.step("场景2 最近红心横条在换绑后保持入库顺序稳定", s2_recent_strip_reset, "s2_recent_strip_stable")
+        runner.step("场景3 AI 开关点击落盘并在刷新后保持", s3_ai_switch_persistence, "s3_ai_switch_persistence")
+        runner.step("场景3 触发同步写入 + 二次同步幂等", s3_sync_and_idempotency, "s3_sync_and_idempotency")
+        runner.step("场景2-3 全程零 pageerror / 零 console error / 零非预期 4xx-5xx", s1_clean, "s3_clean_final")
 
         context.close()
         browser.close()
@@ -633,11 +659,11 @@ def phase_auth(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期失败响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景4 未登录 401 且控制台保持锁定", s4_unauthenticated)
-        runner.step("场景4 错误口令拒绝登录", s4_wrong_password)
-        runner.step("场景4 正确口令在浏览器浮层解锁进入控制台", s4_correct_password)
-        runner.step("场景4 登出后恢复拦截", s4_logout)
-        runner.step("场景4 零 pageerror 且无非预期失败响应", s4_clean)
+        runner.step("场景4 未登录 401 且控制台保持锁定", s4_unauthenticated, "s4_unauthenticated_401")
+        runner.step("场景4 错误口令拒绝登录", s4_wrong_password, "s4_wrong_password")
+        runner.step("场景4 正确口令在浏览器浮层解锁进入控制台", s4_correct_password, "s4_correct_password")
+        runner.step("场景4 登出后恢复拦截", s4_logout, "s4_logout_revokes")
+        runner.step("场景4 零 pageerror 且无非预期失败响应", s4_clean, "s4_auth_clean")
 
         context.close()
         browser.close()
@@ -745,9 +771,9 @@ def phase_persist(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景5 重启后曲目完整保留（含两次换绑结果）", s5_tracks_survive)
-        runner.step("场景5 重启后设置完整保留", s5_settings_survive)
-        runner.step("场景5 零 pageerror / 零非预期 4xx-5xx", s5_clean)
+        runner.step("场景5 重启后曲目完整保留（含两次换绑结果）", s5_tracks_survive, "s5_tracks_survive")
+        runner.step("场景5 重启后设置完整保留", s5_settings_survive, "s5_settings_survive")
+        runner.step("场景5 零 pageerror / 零非预期 4xx-5xx", s5_clean, "s5_persist_clean")
 
         context.close()
         browser.close()
@@ -843,8 +869,31 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
 
     def s5_scan_http_responses() -> dict:
         require(scan_targets, "未提供任何待扫描的存活实例 URL")
+        auth_scan_target = cfg.get("authScanTarget")
         findings = []
         scanned = 0
+        headers_scanned = 0
+
+        def check_response(label: str, res, expected_status: int) -> None:
+            nonlocal scanned, headers_scanned
+            require(
+                res.status == expected_status,
+                f"HTTP 脱敏扫描状态异常: {label} 预期 {expected_status} 实际 {res.status}",
+            )
+            body = res.text()
+            scanned += 1
+            for secret in secrets:
+                if secret and secret in body:
+                    findings.append({"source": f"{label} [body]", "secret": "***"})
+            for header_name, header_value in res.headers.items():
+                headers_scanned += 1
+                header_text = f"{header_name}: {header_value}"
+                for secret in secrets:
+                    if secret and secret in header_text:
+                        findings.append(
+                            {"source": f"{label} [header:{header_name}]", "secret": "***"}
+                        )
+
         with sync_playwright() as p:
             req = p.request.new_context()
             try:
@@ -852,31 +901,57 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
                     base = target["url"].rstrip("/")
                     name = target.get("name", base)
                     for route in http_routes:
-                        res = req.get(f"{base}{route}")
-                        require(
-                            res.status == 200,
-                            f"HTTP 脱敏扫描请求失败: {name}{route} status={res.status}",
+                        check_response(f"{name}{route}", req.get(f"{base}{route}"), 200)
+                    if target.get("expect429Search"):
+                        check_response(
+                            f"{name}/v1/targets/apple-music/search?q=晴天",
+                            req.get(f"{base}/v1/targets/apple-music/search?q=晴天"),
+                            429,
                         )
-                        body = res.text()
-                        scanned += 1
-                        for secret in secrets:
-                            if secret and secret in body:
-                                findings.append({"source": f"{name}{route}", "secret": "***"})
+                if auth_scan_target:
+                    base = auth_scan_target["url"].rstrip("/")
+                    name = auth_scan_target.get("name", "auth")
+                    pw = auth_scan_target["authPassword"]
+                    for route in http_routes:
+                        check_response(f"{name}(unauth){route}", req.get(f"{base}{route}"), 401)
+                    check_response(
+                        f"{name}(wrong-pw)/v1/auth/login",
+                        req.post(f"{base}/v1/auth/login", data={"password": "wrong-scan-password"}),
+                        401,
+                    )
+                    check_response(
+                        f"{name}(login)/v1/auth/login",
+                        req.post(f"{base}/v1/auth/login", data={"password": pw}),
+                        200,
+                    )
+                    for route in http_routes:
+                        check_response(f"{name}(authed){route}", req.get(f"{base}{route}"), 200)
+                    check_response(
+                        f"{name}(logout)/v1/auth/logout",
+                        req.post(f"{base}/v1/auth/logout"),
+                        200,
+                    )
+                    check_response(
+                        f"{name}(post-logout)/v1/vault/tracks",
+                        req.get(f"{base}/v1/vault/tracks?limit=5"),
+                        401,
+                    )
             finally:
                 req.dispose()
         require(
             not findings,
-            f"HTTP 响应体泄露了敏感串: {findings}（已扫描 {scanned} 个响应）",
+            f"HTTP 响应体或响应头泄露了敏感串: {findings}（已扫描 {scanned} 个响应、{headers_scanned} 个响应头）",
         )
         return {
-            "targets": len(scan_targets),
+            "targets": len(scan_targets) + (1 if auth_scan_target else 0),
             "responsesScanned": scanned,
+            "headersScanned": headers_scanned,
             "secretsChecked": len(secrets),
         }
 
-    runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs)
-    runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite)
-    runner.step("场景5 HTTP 响应体零敏感串泄露", s5_scan_http_responses)
+    runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs, "s5_scan_logs")
+    runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite, "s5_scan_sqlite")
+    runner.step("场景5 HTTP 响应体与响应头零敏感串泄露（含 401/429 与鉴权实例）", s5_scan_http_responses, "s5_scan_http_responses")
     return runner.result()
 
 
@@ -1006,11 +1081,11 @@ def phase_v21(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景6 桌面 1280x800 五平台连接卡片全展示且无溢出", s6_five_platforms_desktop)
-        runner.step("场景6 移动 390x844 五平台连接卡片无横向溢出", s6_five_platforms_mobile)
-        runner.step("场景6 按平台独立历史导入状态与起始日期刷新持久化", s6_per_platform_import_persistence)
-        runner.step("场景6 断开 QQ 音乐后状态更新且完整保留 Vault 曲库", s6_disconnect_preserves_vault)
-        runner.step("场景6 零 pageerror / 零 console error / 零非预期 4xx-5xx", s6_clean)
+        runner.step("场景6 桌面 1280x800 五平台连接卡片全展示且无溢出", s6_five_platforms_desktop, "s6_five_platforms_desktop")
+        runner.step("场景6 移动 390x844 五平台连接卡片无横向溢出", s6_five_platforms_mobile, "s6_five_platforms_mobile")
+        runner.step("场景6 按平台独立历史导入状态与起始日期刷新持久化", s6_per_platform_import_persistence, "s6_per_platform_import_persistence")
+        runner.step("场景6 断开 QQ 音乐后状态更新且完整保留 Vault 曲库", s6_disconnect_preserves_vault, "s6_disconnect_preserves_vault")
+        runner.step("场景6 零 pageerror / 零 console error / 零非预期 4xx-5xx", s6_clean, "s6_v21_clean")
 
         context.close()
         browser.close()
@@ -1201,11 +1276,11 @@ def phase_antiban(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景7 多目标 Apple 429 隔离 + 健康 Spotify 续写 + 单曲 400 不阻塞 + 游标冻结", s7_multitarget_429_and_single_400)
-        runner.step("场景7 真实 AppleMusicWebAdapter 搜歌出站头剥离个人 User-Token", s7_apple_catalog_headers)
-        runner.step("场景7 冷却期内搜歌路由直接返回 429 且零新增上游调用", s7_cross_route_429_isolation)
-        runner.step("场景7 界面零恐吓文案且同步动态展示真实歌名", s7_zero_scary_copy)
-        runner.step("场景7 零 pageerror 且无非预期失败响应", s7_clean)
+        runner.step("场景7 多目标 Apple 429 隔离 + 健康 Spotify 续写 + 单曲 400 不阻塞 + 游标冻结", s7_multitarget_429_and_single_400, "s7_multitarget_429_and_single_400")
+        runner.step("场景7 真实 AppleMusicWebAdapter 搜歌出站头剥离个人 User-Token", s7_apple_catalog_headers, "s7_apple_catalog_headers")
+        runner.step("场景7 冷却期内搜歌路由直接返回 429 且零新增上游调用", s7_cross_route_429_isolation, "s7_cross_route_429_isolation")
+        runner.step("场景7 界面零恐吓文案且同步动态展示真实歌名", s7_zero_scary_copy, "s7_zero_scary_copy")
+        runner.step("场景7 零 pageerror 且无非预期失败响应", s7_clean, "s7_antiban_clean")
 
         context.close()
         browser.close()

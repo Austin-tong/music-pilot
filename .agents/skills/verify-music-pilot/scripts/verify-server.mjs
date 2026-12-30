@@ -154,6 +154,27 @@ const mockCatalog = [
 
 // Seam 5 要求每条目录候选都带 platform 字段。
 const toCatalogTrack = (item) => ({ platform: 'apple_music', ...item });
+// 在 Set 去重之前按平台/曲目记录真实外部 addToLibrary 调用尝试次数（区分首轮新增、重复调用与失败）。
+const writeStats = {
+  totalCalls: 0,
+  byPlatform: {
+    apple_music: { total: 0, added: 0, alreadyPresent: 0, failed: 0, byTrack: {} },
+    spotify: { total: 0, added: 0, alreadyPresent: 0, failed: 0, byTrack: {} }
+  }
+};
+const recordWriteAttempt = (platform, catalogTrackId, outcome) => {
+  writeStats.totalCalls += 1;
+  const plat = writeStats.byPlatform[platform];
+  if (!plat) return;
+  plat.total += 1;
+  plat[outcome] += 1;
+  if (!plat.byTrack[catalogTrackId]) {
+    plat.byTrack[catalogTrackId] = { total: 0, added: 0, alreadyPresent: 0, failed: 0 };
+  }
+  plat.byTrack[catalogTrackId].total += 1;
+  plat.byTrack[catalogTrackId][outcome] += 1;
+};
+
 const antibanStats = {
   appleSearchCalls: 0,
   spotifySearchCalls: 0,
@@ -254,6 +275,7 @@ const mockAppleMusicAdapter = {
   async addToLibrary(_account, catalogTrackId) {
     const alreadyPresent = savedLibraryIds.has(catalogTrackId);
     savedLibraryIds.add(catalogTrackId);
+    recordWriteAttempt('apple_music', catalogTrackId, alreadyPresent ? 'alreadyPresent' : 'added');
     return { added: !alreadyPresent, alreadyPresent, catalogTrackId };
   }
 };
@@ -314,6 +336,7 @@ const mockSpotifyAdapter = {
   },
   async addToLibrary(_account, catalogTrackId) {
     if (opts.antibanDemo && catalogTrackId === 'sp-bad-400') {
+      recordWriteAttempt('spotify', catalogTrackId, 'failed');
       throw new ValidationError('目标平台暂时无法收录该曲目 (400)');
     }
     const alreadyPresent = mockSpotifySavedIds.has(catalogTrackId);
@@ -321,6 +344,7 @@ const mockSpotifyAdapter = {
     if (!alreadyPresent) {
       antibanStats.spotifyAddedIds.push(catalogTrackId);
     }
+    recordWriteAttempt('spotify', catalogTrackId, alreadyPresent ? 'alreadyPresent' : 'added');
     return { added: !alreadyPresent, alreadyPresent, catalogTrackId };
   }
 };
@@ -671,6 +695,9 @@ const app = createServer({
     cookieSecure: false
   }
 });
+
+// 仅在隔离 mock 边界暴露非敏感计数，供 E2E 核对真实外部写入次数与幂等零增量。
+app.get('/__verify/write-stats', async () => writeStats);
 
 if (opts.antibanDemo) {
   // 仅在隔离 mock 边界暴露非敏感计数与请求头键名，供 E2E 验证防封号契约。
