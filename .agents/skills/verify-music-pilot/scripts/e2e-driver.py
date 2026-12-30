@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -98,6 +99,15 @@ class Runner:
 
     def shot(self, page, name: str) -> str:
         path = self.evidence_dir / f"{name}.png"
+        # 安全守卫：拒绝跟随符号链接或越界写入 evidence_dir 之外的任意位置。
+        if path.is_symlink() or os.path.islink(str(path)):
+            raise AssertionError(f"拒绝写入截图符号链接: {path}")
+        evidence_real = os.path.realpath(str(self.evidence_dir))
+        target_real = os.path.realpath(str(path))
+        if os.path.commonpath([evidence_real, target_real]) != evidence_real or target_real == evidence_real:
+            raise AssertionError(
+                f"拒绝越界写入截图路径: target={target_real}, evidence_dir={evidence_real}"
+            )
         page.screenshot(path=str(path), full_page=True)
         self.screenshots.append(str(path))
         return str(path)
@@ -754,6 +764,13 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
     secrets: list[str] = cfg["secrets"]
     log_paths: list[str] = cfg.get("logPaths") or []
     db_paths: list[str] = cfg.get("dbPaths") or []
+    scan_targets: list[dict] = cfg.get("scanTargets") or []
+    http_routes = (
+        "/v1/connections",
+        "/v1/vault/tracks?limit=50",
+        "/v1/activity?limit=50",
+        "/v1/settings",
+    )
 
     def s5_scan_logs() -> dict:
         require(log_paths, "未提供任何待扫描的服务端日志路径")
@@ -824,8 +841,42 @@ def phase_scan(cfg: dict, runner: Runner) -> dict:
         require(scanned_tables > 0, f"未扫描到任何 SQLite 表: {db_paths}")
         return {"databases": len(db_paths), "tablesScanned": scanned_tables}
 
+    def s5_scan_http_responses() -> dict:
+        require(scan_targets, "未提供任何待扫描的存活实例 URL")
+        findings = []
+        scanned = 0
+        with sync_playwright() as p:
+            req = p.request.new_context()
+            try:
+                for target in scan_targets:
+                    base = target["url"].rstrip("/")
+                    name = target.get("name", base)
+                    for route in http_routes:
+                        res = req.get(f"{base}{route}")
+                        require(
+                            res.status == 200,
+                            f"HTTP 脱敏扫描请求失败: {name}{route} status={res.status}",
+                        )
+                        body = res.text()
+                        scanned += 1
+                        for secret in secrets:
+                            if secret and secret in body:
+                                findings.append({"source": f"{name}{route}", "secret": "***"})
+            finally:
+                req.dispose()
+        require(
+            not findings,
+            f"HTTP 响应体泄露了敏感串: {findings}（已扫描 {scanned} 个响应）",
+        )
+        return {
+            "targets": len(scan_targets),
+            "responsesScanned": scanned,
+            "secretsChecked": len(secrets),
+        }
+
     runner.step("场景5 服务端日志零敏感串泄露", s5_scan_logs)
     runner.step("场景5 SQLite 明文列零敏感串泄露", s5_scan_sqlite)
+    runner.step("场景5 HTTP 响应体零敏感串泄露", s5_scan_http_responses)
     return runner.result()
 
 
@@ -986,26 +1037,6 @@ def phase_antiban(cfg: dict, runner: Runner) -> dict:
         recorder = Recorder(url)
         recorder.attach(page)
 
-        def s7_apple_catalog_headers() -> dict:
-            res = context.request.get(f"{url}/__verify/antiban-stats")
-            require(res.status == 200, f"antiban-stats 应返回 200，实际 {res.status}")
-            stats = res.json()
-            catalog_lower = {k.lower() for k in stats.get("catalogHeaderKeys", [])}
-            personal_lower = {k.lower() for k in stats.get("personalHeaderKeys", [])}
-            for forbidden in ("media-user-token", "music-user-token"):
-                require(
-                    forbidden not in catalog_lower,
-                    f"Apple 公开目录搜歌请求头不得包含 {forbidden}: {sorted(catalog_lower)}",
-                )
-                require(
-                    forbidden in personal_lower,
-                    f"Apple 个人写库请求头应包含 {forbidden}: {sorted(personal_lower)}",
-                )
-            return {
-                "catalogHeaderKeys": stats.get("catalogHeaderKeys", []),
-                "personalHeaderKeys": stats.get("personalHeaderKeys", []),
-            }
-
         def s7_multitarget_429_and_single_400() -> dict:
             res = context.request.post(f"{url}/v1/sync/run", data={})
             require(res.status == 200, f"/v1/sync/run 应返回 200，实际 {res.status}")
@@ -1027,6 +1058,29 @@ def phase_antiban(cfg: dict, runner: Runner) -> dict:
             require(
                 "sp-bad-400" not in added_ids,
                 f"单曲 400 曲目不应出现在成功写入列表中: {added_ids}",
+            )
+
+            # P1-3：必须直接断言临时 SQLite platform_items 的真实 sync_status，不得只查 mock ID。
+            spotify_rows = query(
+                con,
+                "SELECT c.title AS title, p.platform_track_id AS platform_track_id,"
+                " p.sync_status AS sync_status"
+                " FROM platform_items p JOIN canonical_tracks c ON c.id = p.canonical_track_id"
+                " WHERE p.role = 'target' AND p.platform = 'spotify'",
+            )
+            by_title = {row["title"]: row for row in spotify_rows}
+            for expected_title, expected_id in (("晴天", "sp-1001"), ("稻香", "sp-1002")):
+                row = by_title.get(expected_title)
+                require(
+                    row is not None
+                    and row["platform_track_id"] == expected_id
+                    and row["sync_status"] == "synced",
+                    f"SQLite 中 Spotify 曲目「{expected_title}」({expected_id}) 应为 sync_status='synced'，实际 {row}",
+                )
+            bad_target = by_title.get("单曲异常测试")
+            require(
+                bad_target is None or bad_target["sync_status"] != "synced",
+                f"SQLite 中单曲 400 曲目不得为 synced，实际 {bad_target}",
             )
 
             cursor_rows = query(
@@ -1051,8 +1105,54 @@ def phase_antiban(cfg: dict, runner: Runner) -> dict:
             return {
                 "rateLimitedTargets": body.get("rateLimitedTargets"),
                 "spotifyAddedIds": added_ids,
+                "spotifyDbRows": spotify_rows,
                 "qishuiCursor": cursor_rows[0]["cursor"],
                 "appleSearchCallsAfterSync": stats.get("appleSearchCalls"),
+            }
+
+        def s7_apple_catalog_headers() -> dict:
+            # 走真实校验路由触发一次个人库 checkAuth 出站请求，对比公开目录 search 与个人校验请求头。
+            verify_res = context.request.post(f"{url}/v1/connections/apple-music/verify")
+            require(
+                verify_res.status == 200 and verify_res.json().get("valid") is True,
+                f"Apple 真实 adapter checkAuth 校验应返回 200 valid=true，实际 {verify_res.status} {verify_res.text()}",
+            )
+            res = context.request.get(f"{url}/__verify/antiban-stats")
+            require(res.status == 200, f"antiban-stats 应返回 200，实际 {res.status}")
+            stats = res.json()
+            captured = stats.get("capturedAppleRequests") or []
+            catalog_reqs = [item for item in captured if item.get("kind") == "catalog_search"]
+            personal_reqs = [item for item in captured if item.get("kind") == "personal_check_auth"]
+            require(
+                len(catalog_reqs) >= 1,
+                f"未抓取到真实 AppleMusicWebAdapter.searchCatalog 出站请求: {captured}",
+            )
+            require(
+                len(personal_reqs) >= 1,
+                f"未抓取到真实 AppleMusicWebAdapter.checkAuth 出站请求: {captured}",
+            )
+            for item in catalog_reqs:
+                keys_lower = {k.lower() for k in item.get("headerKeys", [])}
+                require(
+                    not item.get("hasMediaUserToken")
+                    and not item.get("hasMusicUserToken")
+                    and "media-user-token" not in keys_lower
+                    and "music-user-token" not in keys_lower,
+                    f"Apple 真实搜歌出站请求不得包含个人 User-Token: {item}",
+                )
+                ua = str(item.get("userAgent") or "")
+                require(
+                    "Chrome/" in ua and "node" not in ua.lower(),
+                    f"Apple 真实搜歌出站 User-Agent 应为桌面 Chrome（非 node）: {ua}",
+                )
+            personal = personal_reqs[0]
+            require(
+                personal.get("hasMediaUserToken") and personal.get("hasMusicUserToken"),
+                f"Apple 真实个人校验出站请求应包含个人 User-Token: {personal}",
+            )
+            return {
+                "catalogRequests": catalog_reqs,
+                "personalRequests": personal_reqs,
             }
 
         def s7_cross_route_429_isolation() -> dict:
@@ -1101,8 +1201,8 @@ def phase_antiban(cfg: dict, runner: Runner) -> dict:
             require(not bad, f"出现非预期 4xx/5xx 响应: {bad}")
             return {"badResponses": len(recorder.bad_responses)}
 
-        runner.step("场景7 Apple 公开目录搜歌请求头剥离个人 User-Token", s7_apple_catalog_headers)
         runner.step("场景7 多目标 Apple 429 隔离 + 健康 Spotify 续写 + 单曲 400 不阻塞 + 游标冻结", s7_multitarget_429_and_single_400)
+        runner.step("场景7 真实 AppleMusicWebAdapter 搜歌出站头剥离个人 User-Token", s7_apple_catalog_headers)
         runner.step("场景7 冷却期内搜歌路由直接返回 429 且零新增上游调用", s7_cross_route_429_isolation)
         runner.step("场景7 界面零恐吓文案且同步动态展示真实歌名", s7_zero_scary_copy)
         runner.step("场景7 零 pageerror 且无非预期失败响应", s7_clean)

@@ -43,7 +43,7 @@ npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/G
 
 ### 场景覆盖范围
 
-共 6 个阶段、28 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `v21` 5 / `antiban` 5 / `scan` 2）。
+共 6 个阶段、29 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `v21` 5 / `antiban` 5 / `scan` 3）。
 
 | 场景 | 覆盖内容 | 关键断言 |
 | --- | --- | --- |

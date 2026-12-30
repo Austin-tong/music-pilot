@@ -42,21 +42,20 @@ const opts = parseArgs(process.argv.slice(2));
 const repoRoot = process.cwd();
 const coreUrl = pathToFileURL(resolve(repoRoot, 'dist/packages/core/src/index.js')).href;
 const serverUrl = pathToFileURL(resolve(repoRoot, 'dist/packages/server/src/server.js')).href;
-const appleProtocolUrl = pathToFileURL(
-  resolve(repoRoot, 'dist/packages/adapters/apple-music/src/protocol.js')
+const appleWebAdapterUrl = pathToFileURL(
+  resolve(repoRoot, 'dist/packages/adapters/apple-music/src/web-adapter.js')
 ).href;
 
 const {
   AesGcmSecretCipher,
   DefaultTrackResolver,
   OpenSourceEntitlementGate,
-  RateLimitedError,
   SqliteVaultStore,
   SyncPipeline,
   ValidationError
 } = await import(coreUrl);
 const { createServer } = await import(serverUrl);
-const { buildCatalogHeaders, buildHeaders } = await import(appleProtocolUrl);
+const { AppleMusicWebAdapter } = await import(appleWebAdapterUrl);
 
 const dataDir = resolve(opts.dataDir);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -159,22 +158,74 @@ const antibanStats = {
   appleSearchCalls: 0,
   spotifySearchCalls: 0,
   spotifyAddedIds: [],
-  catalogHeaderKeys: Object.keys(
-    buildCatalogHeaders({
-      developerToken: 'verify-mock-dev-token',
-      origin: 'https://music.apple.com'
-    })
-  ),
-  personalHeaderKeys: Object.keys(
-    buildHeaders({
-      developerToken: 'verify-mock-dev-token',
-      mediaUserToken: 'verify-mock-user-token',
-      storefront: 'cn',
-      origin: 'https://music.apple.com',
-      apiBaseUrl: 'https://amp-api.music.apple.com'
-    })
-  )
+  capturedAppleRequests: []
 };
+
+const normalizeFetchHeaders = (headersInit) => {
+  const out = {};
+  if (!headersInit) return out;
+  if (headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key.toLowerCase()] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      out[String(key).toLowerCase()] = String(value);
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (value !== undefined) {
+      out[key.toLowerCase()] = String(value);
+    }
+  }
+  return out;
+};
+
+// antiban 模式走真实编译后的 AppleMusicWebAdapter，注入回环 fetchImpl 抓取真实出站 HTTP headers。
+const antibanAppleAdapter = new AppleMusicWebAdapter({
+  timeoutMs: 5_000,
+  fetchImpl: async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = normalizeFetchHeaders(init?.headers);
+    const kind = urlStr.includes('/v1/catalog/')
+      ? 'catalog_search'
+      : urlStr.includes('/v1/me/storefront')
+        ? 'personal_check_auth'
+        : 'other';
+    antibanStats.capturedAppleRequests.push({
+      kind,
+      method: (init?.method ?? 'GET').toUpperCase(),
+      url: urlStr,
+      headerKeys: Object.keys(headers).sort(),
+      hasMediaUserToken: Boolean(headers['media-user-token']),
+      hasMusicUserToken: Boolean(headers['music-user-token']),
+      userAgent: headers['user-agent'] ?? ''
+    });
+    if (kind === 'catalog_search') {
+      antibanStats.appleSearchCalls += 1;
+      return new Response(JSON.stringify({ errors: [{ title: 'Too Many Requests' }] }), {
+        status: 429,
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '60'
+        }
+      });
+    }
+    if (kind === 'personal_check_auth') {
+      return new Response(JSON.stringify({ data: [{ id: 'cn' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response(JSON.stringify({ data: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  }
+});
 
 const mockAppleMusicAdapter = {
   id: 'apple_music',
@@ -183,9 +234,6 @@ const mockAppleMusicAdapter = {
   },
   async searchCatalog(_account, query) {
     antibanStats.appleSearchCalls += 1;
-    if (opts.antibanDemo) {
-      throw new RateLimitedError(60_000, 'apple 429 cooldown');
-    }
     const q = String(query ?? '').trim().toLowerCase();
     if (!q) return mockCatalog.slice(0, 3).map(toCatalogTrack);
     const tokens = q.split(/\s+/).filter(Boolean);
@@ -577,8 +625,12 @@ const seedIds = opts.seedDemo ? seedDemoData() : {};
 
 const trackResolver = new DefaultTrackResolver({ vaultStore });
 const entitlementGate = new OpenSourceEntitlementGate();
-const targetAdapters =
-  opts.multiPlatform || opts.antibanDemo
+const targetAdapters = opts.antibanDemo
+  ? {
+      apple_music: antibanAppleAdapter,
+      spotify: mockSpotifyAdapter
+    }
+  : opts.multiPlatform
     ? {
         apple_music: mockAppleMusicAdapter,
         spotify: mockSpotifyAdapter

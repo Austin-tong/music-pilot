@@ -53,14 +53,46 @@ const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
 const EXPECTED_PHASES = ['main', 'persist', 'auth', 'v21', 'antiban', 'scan'];
 
-/** 证据目录内会被本脚本或驱动写入的全部产物基名。 */
+/** 证据目录内会被本脚本或驱动写入的全部产物基名（含 s1..s7 全部截图）。 */
+const SCREENSHOT_BASENAMES = [
+  's1-desktop-vault.png',
+  's1-desktop-activity.png',
+  's1-desktop-connections.png',
+  's1-mobile-vault.png',
+  's1-mobile-activity.png',
+  's1-mobile-connections.png',
+  's2-search.png',
+  's2-attention.png',
+  's2-rebind-qilixiang.png',
+  's2-after-rebind.png',
+  's2-strip-scrolled.png',
+  's2-strip-reset.png',
+  's3-ai-off.png',
+  's3-ai-off-after-reload.png',
+  's3-after-first-sync.png',
+  's3-after-second-sync.png',
+  's4-locked.png',
+  's4-wrong-password.png',
+  's4-unlocked.png',
+  's4-logged-out.png',
+  's5-tracks-after-restart.png',
+  's5-settings-after-restart.png',
+  's6-five-platforms-desktop.png',
+  's6-five-platforms-mobile.png',
+  's6-per-platform-import-persisted.png',
+  's6-after-disconnect-vault-preserved.png',
+  's7-antiban-vault.png',
+  's7-antiban-activity.png'
+];
+
 const ARTIFACT_BASENAMES = [
   'report.json',
   'report.md',
   ...EXPECTED_PHASES.flatMap((phase) => [
     `phase-${phase}.config.json`,
     `phase-${phase}.result.json`
-  ])
+  ]),
+  ...SCREENSHOT_BASENAMES
 ];
 
 /**
@@ -297,10 +329,20 @@ if (requestedEvidenceDir) {
     process.exit(2);
   }
 
-  // 复审 P1-2：证据目录内若预先存在指向受保护区的 report.json / report.md 等产物符号链接，
-  // writeFileSync 会顺着链接把内容写进保护区。这里在任何写入之前一次性扫描并直接拒绝。
+  // 复审 P1-2：证据目录内若预先存在指向受保护区的 report.json / report.md / 截图等产物符号链接，
+  // 写入会顺着链接把内容写进外部目录或保护区。这里在任何写入之前一次性扫描并直接拒绝。
   const blockedArtifacts = [];
-  for (const basename of ARTIFACT_BASENAMES) {
+  const candidateNames = new Set(ARTIFACT_BASENAMES);
+  if (existsSync(requestedEvidenceDir)) {
+    try {
+      for (const entry of readdirSync(requestedEvidenceDir)) {
+        candidateNames.add(entry);
+      }
+    } catch {
+      // 读取失败交由后续步骤处理
+    }
+  }
+  for (const basename of candidateNames) {
     const artifactPath = join(requestedEvidenceDir, basename);
     const symlinkReason = getSymlinkPathReason(artifactPath);
     if (symlinkReason) {
@@ -882,6 +924,11 @@ try {
     secrets: SECRETS,
     logPaths: [...new Set(instances.map((item) => item.logPath))],
     dbPaths: [...new Set(instances.map((item) => item.dbPath))],
+    scanTargets: [
+      { name: restarted.name, url: restarted.url },
+      { name: v21Instance.name, url: v21Instance.url },
+      { name: antibanInstance.name, url: antibanInstance.url }
+    ],
     chromiumPath: opts.chromium || null
   });
 } catch (error) {
