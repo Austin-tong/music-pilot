@@ -11,6 +11,10 @@ import {
   type TargetCatalogTrack
 } from '../../../core/src/index.js';
 import type { AppleMusicRequestContext } from './credentials.js';
+import {
+  APPLE_MUSIC_ACCEPT_LANGUAGE,
+  APPLE_MUSIC_DESKTOP_USER_AGENT
+} from './public-developer-token.js';
 
 export type AppleMusicFetch = typeof globalThis.fetch;
 
@@ -60,14 +64,41 @@ interface AppleMusicStorefrontResponse {
   }>;
 }
 
-function buildHeaders(ctx: AppleMusicRequestContext): Record<string, string> {
+export type AppleMusicCatalogRequestContext = Pick<
+  AppleMusicRequestContext,
+  'developerToken' | 'storefront' | 'origin' | 'apiBaseUrl'
+>;
+
+/**
+ * 公开目录请求头：严禁携带 Media-User-Token / Music-User-Token，
+ * 避免 80% 只读搜索流量暴露用户个人账号凭证。
+ */
+export function buildCatalogHeaders(
+  ctx: Pick<AppleMusicRequestContext, 'developerToken' | 'origin'>
+): Record<string, string> {
+  return {
+    Authorization: `Bearer ${ctx.developerToken}`,
+    Origin: ctx.origin,
+    Referer: `${ctx.origin}/`,
+    Accept: 'application/json',
+    'Accept-Language': APPLE_MUSIC_ACCEPT_LANGUAGE,
+    'User-Agent': APPLE_MUSIC_DESKTOP_USER_AGENT
+  };
+}
+
+/**
+ * 个人账号请求头：仅用于 /v1/me/storefront 登录校验与 /v1/me/library 写入。
+ */
+export function buildHeaders(ctx: AppleMusicRequestContext): Record<string, string> {
   return {
     Authorization: `Bearer ${ctx.developerToken}`,
     'Media-User-Token': ctx.mediaUserToken,
     'Music-User-Token': ctx.mediaUserToken,
     Origin: ctx.origin,
     Referer: `${ctx.origin}/`,
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'Accept-Language': APPLE_MUSIC_ACCEPT_LANGUAGE,
+    'User-Agent': APPLE_MUSIC_DESKTOP_USER_AGENT
   };
 }
 
@@ -118,6 +149,16 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
 }
 
+/**
+ * 内部结构化错误：标识公开目录接口返回 401/403（developerToken 过期/被拒）。
+ * 错误码为 UPSTREAM_UNAVAILABLE（绝非 AuthExpiredError），避免下游误判用户个人账号过期。
+ */
+export class CatalogTokenRejectedError extends DomainError {
+  constructor() {
+    super('UPSTREAM_UNAVAILABLE', 'Apple Music 公开目录凭据暂不可用，请稍后重试');
+  }
+}
+
 function mapHttpError(status: number, retryAfterHeader: string | null): DomainError {
   if (status === 401 || status === 403) {
     return new AuthExpiredError(
@@ -138,6 +179,13 @@ function mapHttpError(status: number, retryAfterHeader: string | null): DomainEr
     'UPSTREAM_ERROR',
     `Apple Music 上游请求失败 (HTTP ${status})`
   );
+}
+
+function mapCatalogHttpError(status: number, retryAfterHeader: string | null): DomainError {
+  if (status === 401 || status === 403) {
+    return new CatalogTokenRejectedError();
+  }
+  return mapHttpError(status, retryAfterHeader);
 }
 
 /**
@@ -315,9 +363,10 @@ export async function checkAppleMusicAuth(
 
 /**
  * 正版目录检索：调用 GET /v1/catalog/{storefront}/search 并提取标准元数据与 ISRC。
+ * 仅发送公开 developerToken（buildCatalogHeaders），绝不携带用户个人 token。
  */
 export async function searchAppleMusicCatalog(
-  ctx: AppleMusicRequestContext,
+  ctx: AppleMusicCatalogRequestContext,
   query: string,
   options?: AppleMusicProtocolOptions
 ): Promise<TargetCatalogTrack[]> {
@@ -336,11 +385,11 @@ export async function searchAppleMusicCatalog(
 
   return executeRequest(
     url,
-    { method: 'GET', headers: buildHeaders(ctx) },
+    { method: 'GET', headers: buildCatalogHeaders(ctx) },
     resolved,
     async (response) => {
       if (!response.ok) {
-        throw mapHttpError(response.status, response.headers.get('retry-after'));
+        throw mapCatalogHttpError(response.status, response.headers.get('retry-after'));
       }
 
       const rawText = await response.text();

@@ -1,20 +1,49 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  AesGcmSecretCipher,
   AuthExpiredError,
+  DefaultTrackResolver,
   DomainError,
   NotFoundError,
+  OpenSourceEntitlementGate,
   RateLimitedError,
+  SqliteVaultStore,
+  SyncPipeline,
   ValidationError,
   type DecryptedPlatformAccount
 } from '../../../../core/src/index.js';
 import {
+  APPLE_MUSIC_ACCEPT_LANGUAGE,
+  APPLE_MUSIC_DESKTOP_USER_AGENT,
   AppleMusicKitAdapter,
   AppleMusicWebAdapter,
-  parseAppleMusicWebCredentials
+  DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL,
+  PublicDeveloperTokenRefresher,
+  isValidDeveloperJwt,
+  parseAppleMusicWebCredentials,
+  searchAppleMusicCatalog
 } from '../index.js';
 
 const DEV_TOKEN = 'DEV-TOKEN-SECRET-XYZ-123456';
 const USER_TOKEN = 'MEDIA-USER-TOKEN-SECRET-ABC-789012';
+const TEST_MASTER_KEY = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') {
+    return input;
+  }
+  return input instanceof URL ? input.toString() : input.url;
+}
+
+function makeJwt(expSeconds: number, alg = 'ES256'): string {
+  const header = Buffer.from(JSON.stringify({ alg, typ: 'JWT', kid: 'test-kid' })).toString(
+    'base64url'
+  );
+  const payload = Buffer.from(
+    JSON.stringify({ iss: 'AMPWebPlay', iat: expSeconds - 3600, exp: expSeconds })
+  ).toString('base64url');
+  return `${header}.${payload}.signatureSegment123456`;
+}
 
 function makeAccount(
   overrides: Partial<{
@@ -120,6 +149,9 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
     expect(headers['Music-User-Token']).toBe(USER_TOKEN);
     expect(headers['Origin']).toBe('https://music.apple.com');
     expect(headers['Referer']).toBe('https://music.apple.com/');
+    expect(headers['Accept-Language']).toBe(APPLE_MUSIC_ACCEPT_LANGUAGE);
+    expect(headers['User-Agent']).toBe(APPLE_MUSIC_DESKTOP_USER_AGENT);
+    expect(headers['User-Agent']).not.toContain('HeadlessChrome');
 
     fetchMock.mockResolvedValueOnce(
       new Response(`unauthorized ${DEV_TOKEN} ${USER_TOKEN}`, { status: 401 })
@@ -214,19 +246,74 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('searchCatalog 对 401/403 抛脱敏 AuthExpiredError，对 429 抛 RateLimitedError', async () => {
+  it('searchCatalog 请求头严格剥离用户个人 token，含桌面 Chrome UA 与 Accept-Language 且保留 storefront', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ results: { songs: { data: [] } } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      )
+    );
+
+    for (const storefront of ['cn', 'us', 'jp']) {
+      await searchAppleMusicCatalog(
+        {
+          developerToken: DEV_TOKEN,
+          storefront,
+          origin: 'https://music.apple.com',
+          apiBaseUrl: 'https://amp-api.music.apple.com'
+        },
+        '晴天',
+        { fetchImpl: fetchMock }
+      );
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const storefronts = ['cn', 'us', 'jp'];
+    for (let i = 0; i < storefronts.length; i++) {
+      const [url, init] = fetchMock.mock.calls[i] ?? [];
+      expect(url).toContain(`/v1/catalog/${storefronts[i]}/search?`);
+      const headers = init?.headers as Record<string, string>;
+      expect(headers['Authorization']).toBe(`Bearer ${DEV_TOKEN}`);
+      expect(headers['Media-User-Token']).toBeUndefined();
+      expect(headers['Music-User-Token']).toBeUndefined();
+      expect(headers['Accept-Language']).toBe('en-US,en;q=0.9');
+      expect(headers['User-Agent']).toBe(APPLE_MUSIC_DESKTOP_USER_AGENT);
+      expect(headers['User-Agent']).not.toContain('HeadlessChrome');
+      expect(headers['Origin']).toBe('https://music.apple.com');
+      expect(headers['Referer']).toBe('https://music.apple.com/');
+    }
+  });
+
+  it('searchCatalog 对 401/403 不再抛 AuthExpiredError（刷新失败返 UPSTREAM_UNAVAILABLE），对 429 抛 RateLimitedError', async () => {
+    let clock = 1_700_000_000_000;
     const fetchMock = vi.fn<typeof globalThis.fetch>();
-    const adapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock });
+    const adapter = new AppleMusicWebAdapter({
+      fetchImpl: fetchMock,
+      now: () => clock,
+      publicTokenRefreshCooldownMs: 60_000
+    });
 
     for (const status of [401, 403]) {
       fetchMock.mockResolvedValueOnce(
         new Response(`error ${DEV_TOKEN} ${USER_TOKEN}`, { status })
       );
+      if (status === 401) {
+        // 首次刷新失败进入冷却期
+        fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+      } else {
+        // 推进时钟超出冷却期以再次验证 403 路径
+        clock += 61_000;
+        fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+      }
       try {
         await adapter.searchCatalog(makeAccount(), '晴天');
-        expect.fail(`HTTP ${status} 应当抛出 AuthExpiredError`);
+        expect.fail(`HTTP ${status} 应当抛出 UPSTREAM_UNAVAILABLE`);
       } catch (error) {
-        expect(error).toBeInstanceOf(AuthExpiredError);
+        expect(error).not.toBeInstanceOf(AuthExpiredError);
+        expect(error).toBeInstanceOf(DomainError);
+        expect((error as DomainError).code).toBe('UPSTREAM_UNAVAILABLE');
         assertNoSecretLeak(error);
       }
     }
@@ -244,6 +331,247 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
       expect(error).toBeInstanceOf(RateLimitedError);
       expect((error as RateLimitedError).retryAfterMs).toBe(7000);
       assertNoSecretLeak(error);
+    }
+
+    // HTTP 400 等非鉴权单曲错误保持原有 UPSTREAM_ERROR
+    fetchMock.mockResolvedValueOnce(
+      new Response(`bad request ${DEV_TOKEN}`, { status: 400 })
+    );
+    try {
+      await adapter.searchCatalog(makeAccount(), '晴天');
+      expect.fail('HTTP 400 应当抛出 UPSTREAM_ERROR');
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(AuthExpiredError);
+      expect(error).toBeInstanceOf(DomainError);
+      expect((error as DomainError).code).toBe('UPSTREAM_ERROR');
+      assertNoSecretLeak(error);
+    }
+  });
+
+  it('searchCatalog 遇 401 时单飞抓取公开 JS bundle 刷新 developerToken、并发仅抓 1 次并缓存复用', async () => {
+    const nowMs = 1_700_000_000_000;
+    const expiredToken = makeJwt(Math.floor(nowMs / 1_000) - 60);
+    const freshToken = makeJwt(Math.floor(nowMs / 1_000) + 86_400 * 30);
+
+    expect(isValidDeveloperJwt(expiredToken, nowMs)).toBe(false);
+    expect(isValidDeveloperJwt(freshToken, nowMs)).toBe(true);
+    expect(isValidDeveloperJwt('not-a-jwt', nowMs)).toBe(false);
+
+    let entryFetchCount = 0;
+    let bundleFetchCount = 0;
+    const seenSearchAuthHeaders: string[] = [];
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        entryFetchCount += 1;
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(
+              new Response(
+                '<html><head><script type="module" src="/assets/index~abc123.js"></script></head></html>',
+                { status: 200, headers: { 'Content-Type': 'text/html' } }
+              )
+            );
+          }, 20);
+        });
+      }
+      if (url === 'https://music.apple.com/assets/index~abc123.js') {
+        bundleFetchCount += 1;
+        return Promise.resolve(
+          new Response(`const expired="${expiredToken}";const token="${freshToken}";`, {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript' }
+          })
+        );
+      }
+      if (url.includes('/v1/catalog/')) {
+        const headers = init?.headers as Record<string, string>;
+        seenSearchAuthHeaders.push(headers['Authorization'] ?? '');
+        expect(headers['Media-User-Token']).toBeUndefined();
+        expect(headers['Music-User-Token']).toBeUndefined();
+        if (headers['Authorization'] === `Bearer ${expiredToken}`) {
+          return Promise.resolve(new Response('token expired', { status: 401 }));
+        }
+        if (headers['Authorization'] === `Bearer ${freshToken}`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                results: {
+                  songs: {
+                    data: [
+                      {
+                        id: 'fresh-1',
+                        attributes: { name: '晴天', artistName: '周杰伦' }
+                      }
+                    ]
+                  }
+                }
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+
+    const adapter = new AppleMusicWebAdapter({
+      fetchImpl: fetchMock,
+      now: () => nowMs
+    });
+    const account = makeAccount({ developerToken: expiredToken, storefront: 'cn' });
+
+    // 并发 2 个搜索，均使用过期 token 触发 401，但只应抓取 1 次 music.apple.com 入口与 bundle
+    const [r1, r2] = await Promise.all([
+      adapter.searchCatalog(account, '晴天'),
+      adapter.searchCatalog(account, '七里香')
+    ]);
+    expect(r1[0]?.catalogTrackId).toBe('fresh-1');
+    expect(r2[0]?.catalogTrackId).toBe('fresh-1');
+    expect(entryFetchCount).toBe(1);
+    expect(bundleFetchCount).toBe(1);
+
+    // 后续搜索直接复用缓存的新 token，不再先发旧 token
+    seenSearchAuthHeaders.length = 0;
+    const r3 = await adapter.searchCatalog(account, '夜曲');
+    expect(r3[0]?.catalogTrackId).toBe('fresh-1');
+    expect(seenSearchAuthHeaders).toEqual([`Bearer ${freshToken}`]);
+    expect(entryFetchCount).toBe(1);
+  });
+
+  it('公开刷新失败进入冷却期不连环重试；重试仍 401/403 抛 UPSTREAM_UNAVAILABLE（非 AuthExpiredError）', async () => {
+    let clock = 1_700_000_000_000;
+    const staleToken = makeJwt(Math.floor(clock / 1_000) - 60);
+    const rejectedFreshToken = makeJwt(Math.floor(clock / 1_000) + 86_400);
+
+    let entryFetchCount = 0;
+    let shouldReturnFreshBundle = false;
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        entryFetchCount += 1;
+        if (!shouldReturnFreshBundle) {
+          return Promise.resolve(new Response('gateway down', { status: 502 }));
+        }
+        return Promise.resolve(
+          new Response('<script src="/assets/index~def456.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~def456.js') {
+        return Promise.resolve(
+          new Response(`const t="${rejectedFreshToken}";`, { status: 200 })
+        );
+      }
+      if (url.includes('/v1/catalog/')) {
+        return Promise.resolve(new Response(`rejected ${staleToken}`, { status: 403 }));
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+
+    const refresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: fetchMock,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    const adapter = new AppleMusicWebAdapter({
+      fetchImpl: fetchMock,
+      publicTokenRefresher: refresher,
+      now: () => clock
+    });
+    const account = makeAccount({ developerToken: staleToken });
+
+    // 第 1 次：搜索 403 -> 抓取失败 -> 抛 UPSTREAM_UNAVAILABLE
+    await expect(adapter.searchCatalog(account, '晴天')).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(entryFetchCount).toBe(1);
+
+    // 冷却期内第 2 次：不再次抓取 music.apple.com
+    clock += 10_000;
+    try {
+      await adapter.searchCatalog(account, '晴天');
+      expect.fail('应当抛出 UPSTREAM_UNAVAILABLE');
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(AuthExpiredError);
+      expect((error as DomainError).code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(String(error)).not.toContain(staleToken);
+    }
+    expect(entryFetchCount).toBe(1);
+
+    // 超过冷却期，抓取到新 token 但重试仍返回 403 -> 仍抛 UPSTREAM_UNAVAILABLE，绝不抛 AuthExpiredError
+    clock += 60_000;
+    shouldReturnFreshBundle = true;
+    try {
+      await adapter.searchCatalog(account, '晴天');
+      expect.fail('应当抛出 UPSTREAM_UNAVAILABLE');
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(AuthExpiredError);
+      expect((error as DomainError).code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(String(error)).not.toContain(rejectedFreshToken);
+    }
+    expect(entryFetchCount).toBe(2);
+  });
+
+  it('SyncPipeline 集成：Apple 搜索 401 + 公开刷新失败不会将 SQLite 账号翻成 expired', async () => {
+    const vault = new SqliteVaultStore({
+      dbPath: ':memory:',
+      cipher: new AesGcmSecretCipher(Buffer.from(TEST_MASTER_KEY, 'hex'))
+    });
+    try {
+      const userId = 'user-am-anon-test';
+      vault.saveAccount({
+        userId,
+        platform: 'apple_music',
+        status: 'connected',
+        plaintextCredentials: JSON.stringify({
+          developerToken: DEV_TOKEN,
+          mediaUserToken: USER_TOKEN,
+          storefront: 'cn'
+        }),
+        lastVerifiedAt: Date.now()
+      });
+
+      const fetchMock = vi.fn<typeof globalThis.fetch>((input) => {
+        const url = requestUrl(input);
+        if (url.includes('/v1/catalog/')) {
+          return Promise.resolve(new Response('unauthorized', { status: 401 }));
+        }
+        return Promise.resolve(new Response('refresh unavailable', { status: 503 }));
+      });
+      const appleAdapter = new AppleMusicWebAdapter({ fetchImpl: fetchMock });
+
+      const pipeline = new SyncPipeline({
+        vaultStore: vault,
+        trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+        entitlementGate: new OpenSourceEntitlementGate(),
+        targetAdapters: { apple_music: appleAdapter }
+      });
+
+      const res = await pipeline.ingestAndSync(
+        userId,
+        [
+          {
+            platform: 'qishui',
+            platformTrackId: 'qs-101',
+            title: '晴天',
+            artist: '周杰伦',
+            album: '叶惠美',
+            isrc: null,
+            durationMs: null,
+            url: null
+          }
+        ],
+        { targetPlatform: 'apple_music', allowAgentFallback: false }
+      );
+
+      expect(res.abortedByAuthExpired).toBe(false);
+      expect(res.failed).toBe(1);
+
+      const persistedAccount = vault.getAccount(userId, 'apple_music');
+      expect(persistedAccount?.status).toBe('connected');
+    } finally {
+      vault.close();
     }
   });
 
@@ -264,6 +592,11 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
     const [firstUrl, firstInit] = fetchMock.mock.calls[0] ?? [];
     expect(firstUrl).toBe('https://amp-api.music.apple.com/v1/me/library?ids[songs]=1001');
     expect(firstInit?.method).toBe('POST');
+    const firstHeaders = firstInit?.headers as Record<string, string>;
+    expect(firstHeaders['Media-User-Token']).toBe(USER_TOKEN);
+    expect(firstHeaders['Music-User-Token']).toBe(USER_TOKEN);
+    expect(firstHeaders['User-Agent']).toBe(APPLE_MUSIC_DESKTOP_USER_AGENT);
+    expect(firstHeaders['Accept-Language']).toBe(APPLE_MUSIC_ACCEPT_LANGUAGE);
 
     // 401 / 403 -> AuthExpiredError
     for (const status of [401, 403]) {
