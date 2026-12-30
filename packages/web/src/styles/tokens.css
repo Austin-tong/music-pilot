@@ -1112,6 +1112,7 @@ html, body, #root {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   white-space: nowrap;
 }
 
@@ -1120,6 +1121,21 @@ html, body, #root {
   border-color: rgba(232, 74, 39, 0.35);
   color: #B83214;
   font-weight: 600;
+}
+
+.source-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.source-pill.is-importing .source-pill-dot {
+  background: var(--mp-accent);
+}
+
+.source-pill.is-queued .source-pill-dot {
+  background: var(--mp-status-warn-dot);
 }
 
 .target-status-list {

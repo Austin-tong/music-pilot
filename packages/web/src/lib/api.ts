@@ -15,6 +15,7 @@ import type {
   SourcePlatformId,
   SpotifyOAuthCallbackResponse,
   SpotifyOAuthStartResponse,
+  SpotifyWebLoginResponse,
   SyncEvent,
   SyncStatus,
   TargetPlatformAlias,
@@ -372,6 +373,29 @@ export class MusicPilotApi {
     });
   }
 
+  /** 启动 Spotify 一键网页登录（拉起本机持久化浏览器，响应绝不回传任何 Token）。 */
+  startSpotifyWebLogin(): Promise<SpotifyWebLoginResponse> {
+    return this.request<SpotifyWebLoginResponse>('/v1/connections/spotify/web-login/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollSpotifyWebLogin(sessionId: string): Promise<SpotifyWebLoginResponse> {
+    return this.request<SpotifyWebLoginResponse>(
+      `/v1/connections/spotify/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelSpotifyWebLogin(sessionId: string): Promise<SpotifyWebLoginResponse & { ok: boolean }> {
+    return this.request<SpotifyWebLoginResponse & { ok: boolean }>(
+      `/v1/connections/spotify/web-login/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE'
+      }
+    );
+  }
+
   startQqWebLogin(): Promise<WebLoginResponse> {
     return this.request<WebLoginResponse>('/v1/connections/qq/web-login/start', {
       method: 'POST',
@@ -424,7 +448,29 @@ export class MusicPilotApi {
     });
   }
 
-  startNeteaseQr(payload: { bridgeBaseUrl?: string } = {}): Promise<QrStartResponse> {
+  startNeteaseWebLogin(): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>('/v1/connections/netease/web-login/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollNeteaseWebLogin(sessionId: string): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>(
+      `/v1/connections/netease/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelNeteaseWebLogin(sessionId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/v1/connections/netease/web-login/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE'
+      }
+    );
+  }
+
+  startNeteaseQr(payload: { bridgeBaseUrl?: string | null } = {}): Promise<QrStartResponse> {
     return this.request<QrStartResponse>('/v1/connections/netease/qr/start', {
       method: 'POST',
       body: JSON.stringify(payload)
@@ -439,7 +485,7 @@ export class MusicPilotApi {
 
   connectNetease(payload: {
     cookie: string;
-    bridgeBaseUrl?: string;
+    bridgeBaseUrl?: string | null;
   }): Promise<{
     connection: PublicConnectionView;
     accountLabel?: string | null;

@@ -960,7 +960,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url === '/v1/connections/qishui/qr/start') {
@@ -2476,7 +2484,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
@@ -2594,7 +2610,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
     });
 
-    // 1) 未配置 Client ID -> 打开 SpotifyAuthSheet -> 保存 Client ID
+    // 1) 首屏隐藏 Client ID -> 展开「高级：使用自有 Spotify 开发者应用」-> 保存 Client ID
     const api = new MusicPilotApi({ fetchImpl });
     await act(async () => {
       root.render(<App apiOverride={api} />);
@@ -2612,7 +2628,18 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (spCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('需要先填写 Spotify 应用编号');
+    // 首屏默认隐藏 Client ID 与回调地址，展示一键网页登录主按钮
+    expect(container.querySelector('#spotify-client-id')).toBeNull();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('一键打开网页登录');
+
+    const advToggle = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('高级：使用自有 Spotify 开发者应用')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      advToggle.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('付费会员方可创建开发者应用且个人模式限 5 人');
     const cidInput = container.querySelector('#spotify-client-id') as HTMLInputElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     await act(async () => {
@@ -2640,7 +2667,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(window.location.search).toBe('');
     expect(container.textContent).toContain('Spotify 已连接，将自动同步正版曲目');
 
-    // 3) 回跳取消：携带 ?error=access_denied -> 清理 URL + 自动打开 Sheet + 错误条
+    // 3) 回跳取消：携带 ?error=access_denied -> 清理 URL + 自动打开 Sheet 并展开高级区 + 错误条
     await act(async () => {
       root.unmount();
     });
@@ -2651,7 +2678,8 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
     expect(window.location.search).toBe('');
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('已取消 Spotify 授权，随时可重新连接');
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('已取消 Spotify 官方授权，随时可重新连接');
+    expect(container.querySelector('#spotify-client-id')).not.toBeNull();
   });
 
   it('Phase 1b QQ 音乐桌面切换与手机存码 + 网易云 BRIDGE_UNAVAILABLE 自动展开 + 多来源导入与多目标 TrackSheet', async () => {
@@ -2734,7 +2762,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url.includes('/import-history')) {
@@ -2827,7 +2863,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     await flushPromises();
     expect(importCalls[0]).toBe('/v1/connections/netease/import-history');
 
-    // 网易云 Sheet：BRIDGE_UNAVAILABLE 自动展开服务地址与手动凭证
+    // 网易云 Sheet：默认停在桌面「一键网页登录（推荐）」，切换「手机扫码登录」后若自定义桥返回 BRIDGE_UNAVAILABLE 自动展开高级设置
     const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
       a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
     ) as HTMLElement;
@@ -2835,7 +2871,17 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('尚未连上网易云连接服务');
+    expect(container.querySelector('#netease-bridge-url')).toBeNull();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('一键网页登录（推荐）');
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('手机扫码登录');
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('无法连上自定义连接桥');
     expect(container.querySelector('#netease-bridge-url')).not.toBeNull();
     // 底部断开按钮 + 原位确认条
     const neDisconnectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
@@ -3069,7 +3115,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
@@ -3148,7 +3202,15 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       }
       if (url === '/v1/settings') {
         return Promise.resolve(
-          new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }), { status: 200 })
+          new Response(
+            JSON.stringify({
+              autoSyncEnabled: true,
+              aiFallbackEnabled: false,
+              aiConfigured: false,
+              neteaseBridgeUrl: 'http://127.0.0.1:4099'
+            }),
+            { status: 200 }
+          )
         );
       }
       if (url === '/v1/connections/qq/web-login/start') {
@@ -3293,12 +3355,19 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 1) Spotify 填写未保存 Client ID -> 点「复制回调地址」触发 Toast 重渲染 -> Client ID 必须保留
+    // 1) Spotify 展开高级折叠区 -> 填写未保存 Client ID -> 点「复制回调地址」触发 Toast 重渲染 -> Client ID 必须保留
     const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
       a.querySelector('strong')?.textContent?.trim() === 'Spotify'
     ) as HTMLElement;
     await act(async () => {
       (spCard.querySelector('button') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('高级：使用自有 Spotify 开发者应用')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      advBtn.click();
     });
     await flushPromises();
     const cidInput = container.querySelector('#spotify-client-id') as HTMLInputElement;
@@ -3324,7 +3393,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     });
     await flushPromises();
 
-    // 2) 打开网易云弹窗 -> 保存服务地址（PATCH 挂起）-> 关闭弹窗 -> PATCH 返回后不得重启扫码轮询
+    // 2) 打开网易云弹窗 -> 切到扫码并展开高级设置 -> 保存服务地址（PATCH 挂起）-> 关闭弹窗 -> PATCH 返回后不得重启扫码轮询
     const neCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
       a.querySelector('strong')?.textContent?.trim() === '网易云音乐'
     ) as HTMLElement;
@@ -3332,6 +3401,22 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
+    if (!container.querySelector('#netease-bridge-url')) {
+      const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级设置')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        advBtn.click();
+      });
+      await flushPromises();
+    }
     const qrCallsBeforeSave = neteaseQrCalls.length;
     const bridgeInput = container.querySelector('#netease-bridge-url') as HTMLInputElement;
     await act(async () => {
@@ -3417,7 +3502,7 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       await flushPromises();
       if (!container.querySelector('#netease-bridge-url')) {
         const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
-          b.textContent?.includes('高级：服务地址与手动凭证')
+          b.textContent?.includes('高级设置')
         ) as HTMLButtonElement;
         await act(async () => {
           advBtn.click();
@@ -3536,9 +3621,16 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
       (neCard.querySelector('button') as HTMLButtonElement).click();
     });
     await flushPromises();
+    const neQrTab = Array.from(container.querySelectorAll('[role="dialog"] [role="radio"]')).find((b) =>
+      b.textContent?.includes('手机扫码登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      neQrTab.click();
+    });
+    await flushPromises();
     if (!container.querySelector('#netease-bridge-url')) {
       const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
-        b.textContent?.includes('高级：服务地址与手动凭证')
+        b.textContent?.includes('高级设置')
       ) as HTMLButtonElement;
       await act(async () => {
         advBtn.click();
@@ -3577,6 +3669,724 @@ describe('L1 暖光液态玻璃 Web 控制台核心交互', () => {
     expect(patchCalls.length).toBe(2);
     expect(findSaveBridgeBtn().textContent).toContain('保存并重连');
     expect(findSaveBridgeBtn().disabled).toBe(false);
+  });
+
+  it('Spotify 一键网页登录：默认主路径进度条/取消、BROWSER_UNAVAILABLE 自动展开高级区、手机端复制链接', async () => {
+    let returnUnavailable = false;
+    const cancelCalls: string[] = [];
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId: null }), { status: 200 }));
+      }
+      if (url === '/v1/connections/spotify/web-login/start' && init?.method === 'POST') {
+        if (returnUnavailable) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { code: 'BROWSER_UNAVAILABLE', message: 'BROWSER_UNAVAILABLE' } }),
+              { status: 502 }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: 'sp-web-1',
+              status: 'waiting',
+              message: '请在弹出的 Spotify 网页完成登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/connections/spotify/web-login/sp-web-1' && init?.method === 'DELETE') {
+        cancelCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              sessionId: 'sp-web-1',
+              status: 'expired',
+              message: '已取消网页登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+
+    // 1) 桌面端：启动一键网页登录 -> 展示进度条 -> 点击取消调用 DELETE
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+    const openSp = () => {
+      const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+      ) as HTMLElement;
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    };
+    await act(async () => {
+      openSp();
+    });
+    await flushPromises();
+
+    expect(container.querySelector('#spotify-client-id')).toBeNull();
+    const startBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('请在弹出的 Spotify 网页完成登录');
+    expect(container.querySelector('.step-dots')).not.toBeNull();
+
+    const cancelBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.trim() === '取消'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    await flushPromises();
+    expect(cancelCalls).toEqual(['/v1/connections/spotify/web-login/sp-web-1']);
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('未完成 Spotify 网页登录，随时可重新打开尝试');
+
+    // 2) 无头环境 BROWSER_UNAVAILABLE -> 暖黄提示并自动展开高级区
+    returnUnavailable = true;
+    const retryBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      retryBtn.click();
+    });
+    await flushPromises();
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain('当前环境无法弹出登录窗口');
+    expect(container.querySelector('#spotify-client-id')).not.toBeNull();
+
+    // 3) 390px 手机端：主按钮为「复制本页链接到电脑」且首屏隐藏 Client ID
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('640px'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }));
+    try {
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await flushPromises();
+      await act(async () => {
+        (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+      });
+      await flushPromises();
+      await act(async () => {
+        openSp();
+      });
+      await flushPromises();
+      expect(container.querySelector('[role="dialog"]')?.textContent).toContain('复制本页链接到电脑');
+      expect(container.querySelector('#spotify-client-id')).toBeNull();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it('回归(Codex review 145e8a1)：启动中取消/Esc 补发 DELETE 且解锁重试、等待中复制不中断轮询、无 clipboard 诚实提示', async () => {
+    const deleteCalls: string[] = [];
+    const pollCalls: string[] = [];
+    const deferredStart: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let delayStart = true;
+    let startSeq = 0;
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 }));
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 }));
+      }
+      if (url === '/v1/connections') {
+        return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(new Response(JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false, spotifyClientId: null }), { status: 200 }));
+      }
+      if (url === '/v1/connections/spotify/web-login/start' && init?.method === 'POST') {
+        startSeq += 1;
+        const sid = `sp-race-${startSeq}`;
+        const response = new Response(
+          JSON.stringify({
+            sessionId: sid,
+            status: 'waiting',
+            message: '请在弹出的 Spotify 网页完成登录',
+            market: null,
+            accountLabel: null,
+            expiresAt: Date.now() + 180_000,
+            tokenExpiresAt: null
+          }),
+          { status: 200 }
+        );
+        if (delayStart) {
+          delayStart = false;
+          return new Promise<Response>((resolve) => {
+            deferredStart.resolve = () => resolve(response);
+          });
+        }
+        return Promise.resolve(response);
+      }
+      if (url.startsWith('/v1/connections/spotify/web-login/') && init?.method === 'DELETE') {
+        deleteCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              sessionId: url.split('/').pop(),
+              status: 'expired',
+              message: '已取消网页登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/v1/connections/spotify/web-login/')) {
+        pollCalls.push(url);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sessionId: url.split('/').pop(),
+              status: 'waiting',
+              message: '请在弹出的 Spotify 网页完成登录',
+              market: null,
+              accountLabel: null,
+              expiresAt: Date.now() + 180_000,
+              tokenExpiresAt: null
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+    await act(async () => {
+      (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+    });
+    await flushPromises();
+
+    const openSp = () => {
+      const spCard = Array.from(container.querySelectorAll('article.card')).find((a) =>
+        a.querySelector('strong')?.textContent?.trim() === 'Spotify'
+      ) as HTMLElement;
+      (spCard.querySelector('button') as HTMLButtonElement).click();
+    };
+    await act(async () => {
+      openSp();
+    });
+    await flushPromises();
+
+    // 1) 启动中点「取消」：按钮立即可重试，且迟到响应返回后立刻补发 DELETE
+    const startBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    const cancelBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.trim() === '取消'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    const retryBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+      b.textContent?.includes('一键打开网页登录')
+    ) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+
+    // 释放迟到的 start 响应 -> 必须补发 DELETE /sp-race-1
+    await act(async () => {
+      deferredStart.resolve?.(new Response('{}', { status: 200 }));
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/spotify/web-login/sp-race-1');
+
+    // 2) 等待期间展开高级区点击「复制回调地址」触发 Toast 重渲染 -> 轮询绝不中断
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        retryBtn.click();
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const advBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('高级：使用自有 Spotify 开发者应用')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        advBtn.click();
+      });
+      const copyRedirectBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('复制回调地址')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        copyRedirectBtn.click();
+      });
+      await Promise.resolve();
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_100);
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(pollCalls).toContain('/v1/connections/spotify/web-login/sp-race-2');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3) 等待中按 Esc 关闭弹窗 -> 立即发送 DELETE /sp-race-2
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    await flushPromises();
+    expect(deleteCalls).toContain('/v1/connections/spotify/web-login/sp-race-2');
+
+    // 4) 移动端无 navigator.clipboard 时：execCommand 返回 false 不得误报「已复制」
+    const origMatchMedia = window.matchMedia;
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const origExecCommand = document.execCommand;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    document.execCommand = vi.fn(() => false);
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('640px'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }));
+    try {
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      await act(async () => {
+        root.render(<App apiOverride={api} />);
+      });
+      await flushPromises();
+      await act(async () => {
+        (container.querySelector('.mob-route-btn') as HTMLButtonElement).click();
+      });
+      await flushPromises();
+      await act(async () => {
+        openSp();
+      });
+      await flushPromises();
+
+      const copyUrlBtn = Array.from(container.querySelectorAll('[role="dialog"] button')).find((b) =>
+        b.textContent?.includes('复制本页链接到电脑')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        copyUrlBtn.click();
+      });
+      await flushPromises();
+      expect(copyUrlBtn.textContent).not.toContain('已复制本页链接');
+      expect(container.textContent).toContain('请长按地址栏复制本页链接到电脑打开');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      document.execCommand = origExecCommand;
+      if (origClipboard) {
+        Object.defineProperty(navigator, 'clipboard', origClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      }
+    }
+  });
+
+  it('回归 T2：历史导入按来源独立状态与安全串行队列（切 Tab 保留进度、可排队可取消、绝不并发）', async () => {
+    let resolveQishuiPage1!: (res: Response) => void;
+    let resolveQishuiPage2!: (res: Response) => void;
+    let resolveQqPage1!: (res: Response) => void;
+
+    const qishuiPage1 = new Promise<Response>((resolve) => {
+      resolveQishuiPage1 = resolve;
+    });
+    const qishuiPage2 = new Promise<Response>((resolve) => {
+      resolveQishuiPage2 = resolve;
+    });
+    const qqPage1 = new Promise<Response>((resolve) => {
+      resolveQqPage1 = resolve;
+    });
+
+    const inFlight: string[] = [];
+    let maxConcurrent = 0;
+    const importOrder: Array<{ platform: string; range?: string; since?: string; page?: number }> = [];
+
+    const fetchImpl = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/v1/auth/status') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ authEnabled: false, authenticated: true, mode: 'local' }), {
+            status: 200
+          })
+        );
+      }
+      if (url.startsWith('/v1/vault/tracks')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 30, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url.startsWith('/v1/activity')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), { status: 200 })
+        );
+      }
+      if (url === '/v1/connections') {
+        const now = Date.now();
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'c-qs',
+                  platform: 'qishui',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                },
+                {
+                  id: 'c-ne',
+                  platform: 'netease',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                },
+                {
+                  id: 'c-qq',
+                  platform: 'qq',
+                  status: 'connected',
+                  cursor: null,
+                  lastVerifiedAt: now,
+                  hasCredentials: true,
+                  createdAt: now,
+                  updatedAt: now
+                }
+              ]
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/v1/settings') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ autoSyncEnabled: true, aiFallbackEnabled: false, aiConfigured: false }),
+            { status: 200 }
+          )
+        );
+      }
+      const match = url.match(/^\/v1\/connections\/([^/]+)\/import-history$/);
+      if (match) {
+        const platform = match[1]!;
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          range?: string;
+          since?: string;
+          page?: number;
+          cursor?: string | null;
+        };
+        importOrder.push({ platform, range: body.range, since: body.since, page: body.page });
+        inFlight.push(platform);
+        maxConcurrent = Math.max(maxConcurrent, inFlight.length);
+
+        const wrap = (promise: Promise<Response>) =>
+          promise.finally(() => {
+            const idx = inFlight.indexOf(platform);
+            if (idx >= 0) inFlight.splice(idx, 1);
+          });
+
+        if (platform === 'qishui' && !body.cursor) {
+          return wrap(qishuiPage1);
+        }
+        if (platform === 'qishui' && body.cursor === 'qs-cur-2') {
+          return wrap(qishuiPage2);
+        }
+        if (platform === 'qq') {
+          return wrap(qqPage1);
+        }
+        return wrap(
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                page: 1,
+                pageSize: 50,
+                importedCount: 1,
+                filterMode: 'timestamp',
+                nextCursor: null,
+                hasMore: false,
+                total: 1,
+                batch: null
+              }),
+              { status: 200 }
+            )
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+
+    const api = new MusicPilotApi({ fetchImpl });
+    await act(async () => {
+      root.render(<App apiOverride={api} />);
+    });
+    await flushPromises();
+
+    // 进入平台连接页并切到「全部历史」
+    const connTab = Array.from(container.querySelectorAll('.desk-top-bar .nav-btn')).find((b) =>
+      b.textContent?.includes('平台连接')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      connTab.click();
+    });
+    await flushPromises();
+
+    const allRadio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+      b.textContent?.includes('全部历史')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      allRadio.click();
+    });
+    await flushPromises();
+
+    const getSourcePill = (label: string) =>
+      Array.from(container.querySelectorAll('.source-pill')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+
+    const getActionBtn = () =>
+      Array.from(container.querySelectorAll('button.btn-sec')).find((b) => {
+        const text = b.textContent ?? '';
+        return (
+          text.includes('开始导入') ||
+          text.includes('立即补同步') ||
+          text.includes('导入中') ||
+          text.includes('加入导入队列') ||
+          text.includes('取消排队')
+        );
+      }) as HTMLButtonElement;
+
+    // 1) 汽水开始导入（挂起）
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('汽水音乐').textContent).toContain('导入中');
+    expect(getActionBtn().disabled).toBe(true);
+    expect(getActionBtn().textContent).toContain('导入中');
+    expect(container.textContent).toContain('汽水音乐正在导入第 1 批...');
+
+    const clickAllHistory = async () => {
+      const radio = Array.from(container.querySelectorAll('button[role="radio"]')).find((b) =>
+        b.textContent?.includes('全部历史')
+      ) as HTMLButtonElement;
+      await act(async () => {
+        radio.click();
+      });
+      await flushPromises();
+    };
+
+    // 2) 切到网易云 Tab 并选择「全部历史」（按平台独立 syncScope）：按钮必须可点击，显示加入导入队列（绝不显示禁用态「导入中...」）
+    await act(async () => {
+      getSourcePill('网易云音乐').click();
+    });
+    await flushPromises();
+    await clickAllHistory();
+
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toContain('加入导入队列（等待汽水音乐完成）');
+
+    // 点击加入队列
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('网易云音乐').textContent).toContain('已排队');
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toBe('取消排队');
+    expect(container.textContent).toContain('已加入队列，等待汽水音乐导入完成后自动开始');
+
+    // 3) 切到 QQ 音乐 Tab 并选择「全部历史」：仍可排队（不并发发请求）
+    await act(async () => {
+      getSourcePill('QQ 音乐').click();
+    });
+    await flushPromises();
+    await clickAllHistory();
+
+    expect(getActionBtn().disabled).toBe(false);
+    expect(getActionBtn().textContent).toContain('加入导入队列（等待汽水音乐完成）');
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('QQ 音乐').textContent).toContain('已排队');
+    expect(importOrder).toHaveLength(1);
+    expect(maxConcurrent).toBe(1);
+
+    // 4) 切回网易云取消排队：不影响汽水运行，QQ 保持排队
+    await act(async () => {
+      getSourcePill('网易云音乐').click();
+    });
+    await flushPromises();
+    await act(async () => {
+      getActionBtn().click();
+    });
+    await flushPromises();
+
+    expect(getSourcePill('网易云音乐').textContent).not.toContain('已排队');
+    expect(getSourcePill('QQ 音乐').textContent).toContain('已排队');
+    expect(getSourcePill('汽水音乐').textContent).toContain('导入中');
+
+    // 5) 汽水第 1 页返回（hasMore: true）：切回汽水验证实时进度更新
+    await act(async () => {
+      resolveQishuiPage1(
+        new Response(
+          JSON.stringify({
+            page: 1,
+            pageSize: 50,
+            importedCount: 50,
+            filterMode: 'timestamp',
+            nextCursor: 'qs-cur-2',
+            hasMore: true,
+            total: 80,
+            batch: { total: 50, synced: 50, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    await act(async () => {
+      getSourcePill('汽水音乐').click();
+    });
+    await flushPromises();
+
+    expect(getActionBtn().disabled).toBe(true);
+    expect(getActionBtn().textContent).toContain('导入中（已处理 50 首）...');
+    expect(container.textContent).toContain('汽水音乐正在导入第 2 批，已处理 50 首...');
+
+    // 6) 汽水第 2 页完成：自动按序启动队列中的 QQ 音乐，绝不并发
+    await act(async () => {
+      resolveQishuiPage2(
+        new Response(
+          JSON.stringify({
+            page: 2,
+            pageSize: 50,
+            importedCount: 30,
+            filterMode: 'timestamp',
+            nextCursor: null,
+            hasMore: false,
+            total: 80,
+            batch: { total: 30, synced: 30, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    // 切回汽水仍保留最终完成提示，同时 QQ 已自动开始导入
+    expect(container.textContent).toContain('已按「全部历史」导入 80 首');
+    expect(getSourcePill('QQ 音乐').textContent).toContain('导入中');
+    expect(importOrder.map((c) => c.platform)).toEqual(['qishui', 'qishui', 'qq']);
+    expect(maxConcurrent).toBe(1);
+
+    // 7) QQ 音乐完成后，切换 Tab 回看 QQ 与汽水提示均完好保留
+    await act(async () => {
+      resolveQqPage1(
+        new Response(
+          JSON.stringify({
+            page: 1,
+            pageSize: 50,
+            importedCount: 12,
+            filterMode: 'timestamp',
+            nextCursor: null,
+            hasMore: false,
+            total: 12,
+            batch: { total: 12, synced: 12, failed: 0, unavailable: 0 }
+          }),
+          { status: 200 }
+        )
+      );
+    });
+    await flushPromises();
+
+    expect(getSourcePill('QQ 音乐').textContent).not.toContain('导入中');
+    expect(container.textContent).toContain('已按「全部历史」导入 80 首');
+
+    await act(async () => {
+      getSourcePill('QQ 音乐').click();
+    });
+    await flushPromises();
+    expect(container.textContent).toContain('已按「全部历史」导入 12 首');
   });
 
   it('回归 Bug F：TrackSheet 点击「选这首」仅目标按钮显示「同步中...」并提示正在写入，成功后收起选择区、更新为「已同步」并弹 Toast，失败保留候选列表', async () => {

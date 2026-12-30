@@ -872,4 +872,48 @@ describe('NeteaseSourceAdapter 只读采集与边界保护', () => {
     const result = await adapter.fetchLikesSince(makeAccount(initialCursor), initialCursor);
     expect(result.items.map((i) => i.platformTrackId)).toEqual(['4', '3']);
   });
+
+  it('首次建基线 fetchLikesSince(null) 仅拉取单页 Top 20 锚点窗口，不分页拉取全量歌单', async () => {
+    const allIds = Array.from({ length: 1200 }, (_, i) => 1200 - i);
+    const playlistRequests: Array<{ limit: string | null; offset: string | null }> = [];
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = toUrl(input);
+      if (url.pathname === '/likelist') {
+        return Promise.resolve(jsonResponse({ code: 200, ids: allIds }));
+      }
+      if (url.pathname === '/user/playlist') {
+        return Promise.resolve(
+          jsonResponse({
+            code: 200,
+            playlist: [{ id: 555, specialType: 5, userId: 123456789 }],
+            more: false
+          })
+        );
+      }
+      if (url.pathname === '/playlist/track/all') {
+        const limit = url.searchParams.get('limit');
+        const offset = url.searchParams.get('offset');
+        playlistRequests.push({ limit, offset });
+        const start = Number(offset ?? '0');
+        const size = Number(limit ?? '500');
+        return Promise.resolve(
+          jsonResponse({ code: 200, songs: allIds.slice(start, start + size).map((id) => ({ id })) })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const adapter = new NeteaseSourceAdapter({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const baseline = await adapter.fetchLikesSince(makeAccount(null), null);
+
+    expect(playlistRequests).toEqual([{ limit: '20', offset: '0' }]);
+    expect(baseline.items).toEqual([]);
+    expect(baseline.hasMore).toBe(false);
+    const parsed = JSON.parse(baseline.nextCursor ?? '{}') as {
+      anchorTrackId: string;
+      anchorTrackIds: string[];
+    };
+    expect(parsed.anchorTrackId).toBe('1200');
+    expect(parsed.anchorTrackIds).toHaveLength(20);
+  });
 });

@@ -27,6 +27,9 @@ export const DEFAULT_QQ_PAGE_SIZE = 50;
 export const DEFAULT_QQ_MAX_DELTA_SCAN = 1_000;
 export const DEFAULT_QQ_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const QQ_FAVORITE_DIRID = 201;
+const QQ_LOGIN_USER_MODULE = 'music.UserInfo.userInfoServer';
+const QQ_LOGIN_USER_METHOD = 'GetLoginUserInfo';
+const QQ_LOGIN_INFO_MISSING_CODE = 'AUTH_INFO_MISSING';
 
 const AUTH_EXPIRED_CODES = new Set([401, 403, 1000, 1001, 2000, 10001]);
 const RATE_LIMIT_CODES = new Set([429, 100001, 100002, 500001]);
@@ -60,13 +63,20 @@ interface QqDissCreator {
   musicid?: unknown;
   encrypt_uin?: unknown;
   name?: unknown;
+  nick?: unknown;
 }
 
 interface QqDissInfo {
   id?: unknown;
   title?: unknown;
   songnum?: unknown;
+  host_uin?: unknown;
+  host_nick?: unknown;
   creator?: QqDissCreator;
+}
+
+interface QqLoginUserInfoData {
+  info?: unknown;
 }
 
 interface QqRawSinger {
@@ -125,6 +135,23 @@ function asIdString(value: unknown): string {
     return String(value);
   }
   return '';
+}
+
+/**
+ * 仅接受「非零纯数字」的平台账号标识。
+ * 真实 uniform_get_Dissinfo 响应中 creator.uin 常缺失、musicid / host_uin 常为 0，
+ * encrypt_uin 为加密串绝不可当作 uin 比较，因此这里一律拒绝 0、空串与非数字串。
+ */
+function pickUinCandidate(value: unknown): string | null {
+  const text = asIdString(value);
+  if (!text) {
+    return null;
+  }
+  const normalized = normalizeQqUin(text);
+  if (!/^\d+$/.test(normalized) || normalized === '0') {
+    return null;
+  }
+  return normalized;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -302,28 +329,14 @@ export class QqMusicSourceAdapter implements SourceAdapter {
     }
 
     try {
-      const expectedUin = normalizeQqUin(credentials.platformUserId ?? credentials.uin);
-      const page = await this.fetchFavoritePage(credentials, 0, 1);
-      if (!page.userId) {
-        return {
-          valid: false,
-          accountLabel: null,
-          expiresAt: credentials.expiresAt ?? null,
-          reason: 'QQ 音乐响应缺少有效用户标识'
-        };
-      }
-      if (page.userId !== expectedUin) {
-        return {
-          valid: false,
-          accountLabel: null,
-          expiresAt: credentials.expiresAt ?? null,
-          reason: 'QQ 音乐返回账号标识与凭据不一致'
-        };
-      }
+      // 鉴权只依赖「登录用户信息」接口：Cookie 中的 uin 与 qm_keyst 必须成对有效，
+      // 缺 Cookie / 篡改 key / 篡改 uin 均会返回 1000，因此它才是真正的凭据校验。
+      // 绝不能再用「我喜欢」歌单反推身份：该接口不带 Cookie 也会返回公开歌单数据。
+      const identity = await this.fetchLoginUserInfo(credentials);
       return {
         valid: true,
         // 绝不回传完整平台账号 ID：无昵称时返回 null
-        accountLabel: page.nickname || credentials.nickname || null,
+        accountLabel: identity.nickname || credentials.nickname || null,
         expiresAt: credentials.expiresAt ?? null
       };
     } catch (error) {
@@ -346,6 +359,14 @@ export class QqMusicSourceAdapter implements SourceAdapter {
             accountLabel: null,
             expiresAt: credentials.expiresAt ?? null,
             reason: 'QQ 音乐返回账号标识与凭据不一致'
+          };
+        }
+        if (error.code === QQ_LOGIN_INFO_MISSING_CODE) {
+          return {
+            valid: false,
+            accountLabel: null,
+            expiresAt: credentials.expiresAt ?? null,
+            reason: 'QQ 音乐响应缺少登录用户信息'
           };
         }
         throw error;
@@ -562,6 +583,62 @@ export class QqMusicSourceAdapter implements SourceAdapter {
     return credentials;
   }
 
+  /**
+   * 只读鉴权探针：拉取「当前登录用户信息」。
+   * - 真实响应结构：req_0.code === 0 且 data.info 为对象（info 内含 nick 等字段）；
+   * - 缺 Cookie / 篡改 qm_keyst / 篡改 uin 均返回 req_0.code === 1000（由 assertEnvelopeCode 转为 AuthExpiredError）；
+   * - 请求体里的 comm.uin 不参与鉴权（实测传 0 / 伪造值 / 完全省略均不影响结果），身份完全由 Cookie 决定。
+   */
+  private async fetchLoginUserInfo(credentials: QqCredentials): Promise<{ nickname: string }> {
+    const uinNumeric = normalizeQqUin(credentials.uin);
+    const body = JSON.stringify({
+      comm: {
+        uin: uinNumeric,
+        format: 'json',
+        ct: 24,
+        cv: 0
+      },
+      req_0: {
+        module: QQ_LOGIN_USER_MODULE,
+        method: QQ_LOGIN_USER_METHOD,
+        param: {}
+      }
+    });
+
+    const url = new URL('/cgi-bin/musicu.fcg', this.baseUrl);
+    const { payload, retryAfterHeader } = await this.fetchJsonWithTimeout<QqMusicuEnvelope>(
+      url.toString(),
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Cookie: credentials.cookie,
+          Referer: 'https://y.qq.com/'
+        },
+        body
+      },
+      'QQ 音乐登录校验响应格式异常'
+    );
+
+    this.assertEnvelopeCode(payload.code, retryAfterHeader);
+    if (!isRecord(payload.req_0)) {
+      throw new DomainError('UPSTREAM_ERROR', 'QQ 音乐登录校验响应缺少 req_0 字段');
+    }
+    this.assertEnvelopeCode(payload.req_0.code, retryAfterHeader);
+
+    if (!isRecord(payload.req_0.data)) {
+      throw new DomainError(QQ_LOGIN_INFO_MISSING_CODE, 'QQ 音乐登录校验响应缺少 data 对象');
+    }
+    const data = payload.req_0.data as QqLoginUserInfoData;
+    if (!isRecord(data.info)) {
+      throw new DomainError(QQ_LOGIN_INFO_MISSING_CODE, 'QQ 音乐登录校验响应缺少登录用户信息');
+    }
+
+    const info = data.info as { nick?: unknown; name?: unknown };
+    return { nickname: asText(info.nick) || asText(info.name) };
+  }
+
   private async fetchFavoritePage(
     credentials: QqCredentials,
     songBegin: number,
@@ -663,14 +740,16 @@ export class QqMusicSourceAdapter implements SourceAdapter {
       }
     }
 
-    const creator = isRecord(data.dirinfo?.creator) ? data.dirinfo?.creator : undefined;
-    const rawCreatorUin =
-      asIdString(creator?.uin) ||
-      asIdString(creator?.musicid) ||
-      asText(creator?.encrypt_uin) ||
-      null;
-    const creatorUin = rawCreatorUin ? normalizeQqUin(rawCreatorUin) : null;
-    const nickname = asText(creator?.name);
+    const dirinfo = isRecord(data.dirinfo) ? data.dirinfo : undefined;
+    const creator = isRecord(dirinfo?.creator) ? dirinfo?.creator : undefined;
+    // 真实响应：creator.uin 缺失、creator.musicid 与 dirinfo.host_uin 常为 0、encrypt_uin 为加密串。
+    // 仅接受非零纯数字标识；取不到则不参与一致性判定，绝不用 encrypt_uin 误判串号。
+    const creatorUin =
+      pickUinCandidate(creator?.uin) ??
+      pickUinCandidate(creator?.musicid) ??
+      pickUinCandidate(dirinfo?.host_uin);
+    const nickname =
+      asText(creator?.name) || asText(creator?.nick) || asText(dirinfo?.host_nick);
 
     const expectedUin = normalizeQqUin(credentials.platformUserId ?? credentials.uin);
     if (creatorUin && creatorUin !== expectedUin) {

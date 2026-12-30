@@ -10,11 +10,8 @@ import {
 } from '../../../core/src/index.js';
 import {
   DEFAULT_ANCHOR_WINDOW_SIZE,
-  DEFAULT_NETEASE_BRIDGE_URL,
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
-  fetchWithBodyTimeout,
-  freshTimestamp,
   getBaselineAnchorSet,
   normalizeBridgeBaseUrl,
   parseBaselineCursor,
@@ -23,10 +20,21 @@ import {
   serializeBaselineCursor,
   type NeteaseCredentials
 } from './credentials.js';
+import {
+  createNeteaseTransport,
+  type NeteaseEmbeddedApi,
+  type NeteaseEmbeddedRequestFn,
+  type NeteaseTransport
+} from './transport.js';
 
 export interface NeteaseSourceAdapterOptions {
+  /** 测试注入 fetch：一旦注入即强制走 HTTP 桥（保持既有单测与回环测试行为） */
   fetchImpl?: typeof fetch;
-  defaultBridgeBaseUrl?: string;
+  /** 显式配置的自定义外部桥地址；缺省 / null 表示进程内内置直连（默认） */
+  defaultBridgeBaseUrl?: string | null;
+  /** 测试注入内置 api 模块（生产环境不传） */
+  embeddedApi?: NeteaseEmbeddedApi;
+  embeddedRequestFn?: NeteaseEmbeddedRequestFn;
   pageSize?: number;
   playlistTrackPageSize?: number;
   requestTimeoutMs?: number;
@@ -245,10 +253,11 @@ function mergeLikedTrackIds(
 }
 
 /**
- * Seam 4：网易云音乐严格只读 SourceAdapter 实现（面向本地 api-enhanced 桥）。
+ * Seam 4：网易云音乐严格只读 SourceAdapter 实现。
+ * - 默认通过进程内内置传输层直连官方接口，普通用户无需自建 / 另启任何 3000 端口连接桥；
+ *   仅当显式配置了自定义 bridgeBaseUrl（或测试注入 fetchImpl）时才走外部 HTTP 桥；
  * - 绝不实现收藏 / 取消收藏等任何写入接口；
- * - 所有读取请求带严格递增防缓存 timestamp 与 x-apicache-force-fetch 请求头；
- * - 全程使用 AbortController 覆盖响应头与响应体完整超时控制；
+ * - HTTP 桥路径保留防缓存 timestamp 与 x-apicache-force-fetch 请求头；
  * - 首次无游标时执行 baseline-only，仅记录滚动 Top 20 锚点窗口；
  * - 畸形或缺失列表字段响应直接抛 UPSTREAM_ERROR，绝不建立空基线；
  * - 遇 429/风控限流抛结构化 RateLimitedError，过期抛脱敏 AuthExpiredError（绝不泄露 cookie）。
@@ -257,7 +266,10 @@ export class NeteaseSourceAdapter implements SourceAdapter {
   readonly id = 'netease' as const;
 
   private readonly fetchImpl: typeof fetch;
-  private readonly defaultBridgeBaseUrl: string;
+  private readonly hasInjectedFetch: boolean;
+  private readonly defaultBridgeBaseUrl: string | null;
+  private readonly embeddedApi: NeteaseEmbeddedApi | undefined;
+  private readonly embeddedRequestFn: NeteaseEmbeddedRequestFn | undefined;
   private readonly pageSize: number;
   private readonly playlistTrackPageSize: number;
   private readonly requestTimeoutMs: number;
@@ -268,9 +280,14 @@ export class NeteaseSourceAdapter implements SourceAdapter {
 
   constructor(options: NeteaseSourceAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.defaultBridgeBaseUrl = normalizeBridgeBaseUrl(
-      options.defaultBridgeBaseUrl ?? DEFAULT_NETEASE_BRIDGE_URL
-    );
+    this.hasInjectedFetch = options.fetchImpl !== undefined;
+    const rawDefaultBridge = options.defaultBridgeBaseUrl?.trim();
+    this.defaultBridgeBaseUrl =
+      rawDefaultBridge && rawDefaultBridge.length > 0
+        ? normalizeBridgeBaseUrl(rawDefaultBridge)
+        : null;
+    this.embeddedApi = options.embeddedApi;
+    this.embeddedRequestFn = options.embeddedRequestFn;
     this.pageSize = Math.min(Math.max(1, options.pageSize ?? DEFAULT_PAGE_SIZE), 100);
     this.playlistTrackPageSize = Math.min(
       Math.max(1, options.playlistTrackPageSize ?? DEFAULT_PLAYLIST_TRACK_PAGE_SIZE),
@@ -284,14 +301,14 @@ export class NeteaseSourceAdapter implements SourceAdapter {
   }
 
   /**
-   * 通过 Cookie 与桥地址探测网易云登录身份（用于扫码确认或 Cookie 导入校验）。
+   * 通过 Cookie 探测网易云登录身份（用于扫码确认或 Cookie 导入校验）。
+   * bridgeBaseUrl 缺省 / null 时使用进程内内置直连。
    */
   async verifyCookie(
     cookie: string,
-    bridgeBaseUrl?: string
-  ): Promise<{ uid: string; nickname: string; bridgeBaseUrl: string }> {
-    const resolvedBaseUrl = normalizeBridgeBaseUrl(bridgeBaseUrl ?? this.defaultBridgeBaseUrl);
-    return this.fetchLoginIdentity(cookie, resolvedBaseUrl);
+    bridgeBaseUrl?: string | null
+  ): Promise<{ uid: string; nickname: string; bridgeBaseUrl: string | null }> {
+    return this.fetchLoginIdentity(cookie, this.resolveBridgeBaseUrl(bridgeBaseUrl));
   }
 
   async checkAuth(account: DecryptedPlatformAccount): Promise<AuthCheckResult> {
@@ -317,7 +334,7 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     try {
       const identity = await this.fetchLoginIdentity(
         credentials.cookie,
-        credentials.bridgeBaseUrl
+        credentials.bridgeBaseUrl ?? null
       );
       if (identity.uid !== credentials.uid) {
         return {
@@ -362,10 +379,11 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     const credentials = this.requireCredentials(account);
     const baseline = parseBaselineCursor(cursor);
     const anchorSet = baseline ? getBaselineAnchorSet(baseline) : undefined;
-    const mergedIds = await this.fetchMergedLikedIds(credentials, anchorSet);
+    const isBaselineOnly = !baseline || !anchorSet;
+    const mergedIds = await this.fetchMergedLikedIds(credentials, anchorSet, isBaselineOnly);
 
     // 首次无游标：仅建立滚动锚点基线，绝不一次性倒灌历史曲目
-    if (!baseline || !anchorSet) {
+    if (isBaselineOnly) {
       const anchorIds = mergedIds.slice(0, DEFAULT_ANCHOR_WINDOW_SIZE);
       return {
         items: [],
@@ -497,8 +515,8 @@ export class NeteaseSourceAdapter implements SourceAdapter {
 
   private async fetchLoginIdentity(
     cookie: string,
-    bridgeBaseUrl: string
-  ): Promise<{ uid: string; nickname: string; bridgeBaseUrl: string }> {
+    bridgeBaseUrl: string | null
+  ): Promise<{ uid: string; nickname: string; bridgeBaseUrl: string | null }> {
     const payload = await this.freshGetJson<NeteaseLoginStatusPayload>(
       bridgeBaseUrl,
       '/login/status',
@@ -523,10 +541,11 @@ export class NeteaseSourceAdapter implements SourceAdapter {
 
   private async fetchMergedLikedIds(
     credentials: NeteaseCredentials,
-    anchorIds?: Set<string>
+    anchorIds?: Set<string>,
+    baselineOnly = false
   ): Promise<string[]> {
     const likelistIds = await this.fetchLikelistIds(credentials);
-    const playlistIds = await this.fetchLikedPlaylistIds(credentials);
+    const playlistIds = await this.fetchLikedPlaylistIds(credentials, baselineOnly);
     return mergeLikedTrackIds(likelistIds, playlistIds, anchorIds);
   }
 
@@ -559,7 +578,10 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     return ids;
   }
 
-  private async fetchLikedPlaylistIds(credentials: NeteaseCredentials): Promise<string[]> {
+  private async fetchLikedPlaylistIds(
+    credentials: NeteaseCredentials,
+    baselineOnly = false
+  ): Promise<string[]> {
     const playlistId =
       credentials.likedPlaylistId ?? (await this.resolveLikedPlaylistId(credentials));
 
@@ -567,16 +589,22 @@ export class NeteaseSourceAdapter implements SourceAdapter {
       return [];
     }
 
+    // 首次建基线只需最新锚点窗口（Top 20），绝不分页拉取全量数千首曲目
+    const pageLimit = baselineOnly
+      ? Math.min(this.playlistTrackPageSize, DEFAULT_ANCHOR_WINDOW_SIZE)
+      : this.playlistTrackPageSize;
+    const maxPages = baselineOnly ? 1 : this.maxPlaylistPages;
+
     const ids: string[] = [];
     const seen = new Set<string>();
-    for (let page = 0; page < this.maxPlaylistPages; page += 1) {
-      const offset = page * this.playlistTrackPageSize;
+    for (let page = 0; page < maxPages; page += 1) {
+      const offset = page * pageLimit;
       const payload = await this.freshGetJson<NeteasePlaylistTracksPayload>(
         credentials.bridgeBaseUrl,
         '/playlist/track/all',
         {
           id: playlistId,
-          limit: String(this.playlistTrackPageSize),
+          limit: String(pageLimit),
           offset: String(offset)
         },
         credentials.cookie,
@@ -712,56 +740,68 @@ export class NeteaseSourceAdapter implements SourceAdapter {
     return ordered;
   }
 
+  private resolveBridgeBaseUrl(explicit?: string | null): string | null {
+    const trimmed = explicit?.trim();
+    if (trimmed && trimmed.length > 0) {
+      return normalizeBridgeBaseUrl(trimmed);
+    }
+    return this.defaultBridgeBaseUrl;
+  }
+
+  private transportFor(bridgeBaseUrl: string | null | undefined): NeteaseTransport {
+    return createNeteaseTransport({
+      bridgeBaseUrl,
+      // 仅在测试显式注入 fetch 时强制走 HTTP 桥；生产默认走内置直连
+      fetchImpl: this.hasInjectedFetch ? this.fetchImpl : undefined,
+      timeoutMs: this.requestTimeoutMs,
+      now: this.now,
+      embeddedApi: this.embeddedApi,
+      embeddedRequestFn: this.embeddedRequestFn
+    });
+  }
+
   private async freshGetJson<T>(
-    bridgeBaseUrl: string,
+    bridgeBaseUrl: string | null | undefined,
     path: string,
     query: Record<string, string>,
     cookie: string,
     formatErrorMessage: string
   ): Promise<T> {
-    const url = new URL(path, bridgeBaseUrl);
-    for (const [k, v] of Object.entries(query)) {
-      url.searchParams.set(k, v);
-    }
-    url.searchParams.set('timestamp', String(freshTimestamp(this.now)));
+    const transport = this.transportFor(bridgeBaseUrl);
+    const result = await transport.send({
+      path,
+      query,
+      cookie,
+      timeoutMessage: '网易云只读请求超时'
+    });
 
-    const { response, bodyText } = await fetchWithBodyTimeout(
-      this.fetchImpl,
-      url.toString(),
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Cookie: cookie,
-          Referer: 'https://music.163.com/',
-          'x-apicache-force-fetch': 'true'
-        }
-      },
-      this.requestTimeoutMs
-    );
-
-    if (response.status === 429) {
-      const retryAfterMs = parseRetryAfterMs(
-        response.headers.get('retry-after'),
-        this.defaultRetryAfterMs
-      );
+    if (result.status === 429) {
+      const retryAfterMs = parseRetryAfterMs(result.retryAfter, this.defaultRetryAfterMs);
       throw new RateLimitedError(retryAfterMs, '网易云请求触发限流，已按退避策略延后重试');
     }
 
-    if (response.status === 401 || response.status === 403) {
+    if (result.status === 401 || result.status === 403 || result.status === 301 || result.status === 302) {
       throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
     }
 
-    if (!response.ok) {
-      throw new DomainError('UPSTREAM_ERROR', `网易云只读请求失败（HTTP ${String(response.status)}）`);
+    if (result.status < 200 || result.status >= 300) {
+      // 兼容部分桥 / 内置库将 -460 包装为 400、或将 429/301/401/403 包装为 502 的情形
+      if (result.json && typeof result.json === 'object' && !Array.isArray(result.json)) {
+        const bodyCode = (result.json as { code?: unknown }).code;
+        if (typeof bodyCode === 'number' && Number.isFinite(bodyCode)) {
+          if (RATE_LIMIT_CODES.has(bodyCode)) {
+            const retryAfterMs = parseRetryAfterMs(result.retryAfter, this.defaultRetryAfterMs);
+            throw new RateLimitedError(retryAfterMs, '网易云平台风控限流，已按退避策略延后重试');
+          }
+          if (AUTH_EXPIRED_CODES.has(bodyCode)) {
+            throw new AuthExpiredError('netease', '网易云授权已过期，请重新连接');
+          }
+        }
+      }
+      throw new DomainError('UPSTREAM_ERROR', `网易云只读请求失败（HTTP ${String(result.status)}）`);
     }
 
-    let raw: unknown;
-    try {
-      raw = JSON.parse(bodyText);
-    } catch {
-      throw new DomainError('UPSTREAM_ERROR', formatErrorMessage);
-    }
+    const raw = result.json;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new DomainError('UPSTREAM_ERROR', formatErrorMessage);
     }

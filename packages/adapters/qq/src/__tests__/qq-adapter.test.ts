@@ -32,8 +32,7 @@ function makeCreds(uin = '123456789', nickname = '测试QQ用户'): string {
 function makeAccount(
   credentials: string,
   cursor: string | null = null
-): DecryptedPlatformAccount {
-  return {
+): DecryptedPlatformAccount {  return {
     id: 'acc-qq-1',
     userId: 'user-1',
     platform: 'qq',
@@ -106,6 +105,78 @@ function makeDissResponse(
   );
 }
 
+/**
+ * 登录用户信息接口（music.UserInfo.userInfoServer / GetLoginUserInfo）的脱敏响应构造器。
+ * 真实结构：req_0.code === 0 且 data.info 为对象；鉴权失败时 req_0.code === 1000 且无 data。
+ */
+function makeUserInfoResponse(
+  options: {
+    code?: number;
+    reqCode?: number;
+    nick?: string;
+    withInfo?: boolean;
+  } = {}
+): Response {
+  const { code = 0, reqCode = 0, nick = 'Alice', withInfo = true } = options;
+  return new Response(
+    JSON.stringify({
+      code,
+      req_0: {
+        code: reqCode,
+        data: withInfo
+          ? { errMsg: '', identify: '', info: { nick, logo: '', gender: 0 } }
+          : { errMsg: '' }
+      }
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+}
+
+/**
+ * 真实「我喜欢」响应结构（脱敏）：creator 无 uin 字段、musicid 与 host_uin 均为 0、
+ * 仅存在 encrypt_uin（加密串，绝不可当作 uin 比较）。
+ */
+function makeRealisticDissResponse(songs: MockSong[], total = songs.length): Response {
+  return new Response(
+    JSON.stringify({
+      code: 0,
+      req_0: {
+        code: 0,
+        data: {
+          code: 0,
+          subcode: 0,
+          dirinfo: {
+            id: 201,
+            dirid: 201,
+            title: '我喜欢',
+            songnum: total,
+            host_uin: 0,
+            host_nick: '',
+            encrypt_uin: 'on**ENCRYPTED**',
+            creator: {
+              musicid: 0,
+              type: 0,
+              singerid: 0,
+              nick: '',
+              headurl: '',
+              ifpicurl: '',
+              encrypt_uin: 'on**ENCRYPTED**',
+              isVip: 0,
+              ai_uin: 0,
+              encrypt_ai_uin: '',
+              ext: {}
+            }
+          },
+          songlist: songs,
+          login_uin: 0,
+          total_song_num: total
+        }
+      }
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+}
+
 describe('QqMusicSourceAdapter', () => {
   it('凭据工具：规范化 uin 并组装 Cookie', () => {
     expect(normalizeQqUin('o00123456789')).toBe('123456789');
@@ -113,10 +184,10 @@ describe('QqMusicSourceAdapter', () => {
     expect(normalizeQqUin('0000')).toBe('0');
   });
 
-  it('checkAuth：有效响应通过；非 0 状态码/缺用户标识/畸形响应明确拒绝且不泄露凭据', async () => {
+  it('checkAuth：有效响应通过；非 0 状态码/缺登录用户信息/畸形响应明确拒绝且不泄露凭据', async () => {
     const validAdapter = new QqMusicSourceAdapter({
       fetchImpl: vi.fn(() =>
-        Promise.resolve(makeDissResponse([], { creatorUin: '123456789', creatorName: 'Alice' }))
+        Promise.resolve(makeUserInfoResponse({ nick: 'Alice' }))
       ) as unknown as typeof fetch
     });
     const ok = await validAdapter.checkAuth(makeAccount(makeCreds()));
@@ -145,14 +216,15 @@ describe('QqMusicSourceAdapter', () => {
     expect(bad.valid).toBe(false);
     expect(bad.reason ?? '').not.toContain(SECRET_QM_KEYST);
 
-    // 缺少用户标识
+    // 缺少登录用户信息（data.info 缺失）
     const noUserAdapter = new QqMusicSourceAdapter({
       fetchImpl: vi.fn(() =>
-        Promise.resolve(makeDissResponse([], { creatorUin: null }))
+        Promise.resolve(makeUserInfoResponse({ withInfo: false }))
       ) as unknown as typeof fetch
     });
     const noUser = await noUserAdapter.checkAuth(makeAccount(makeCreds()));
     expect(noUser.valid).toBe(false);
+    expect(noUser.reason ?? '').not.toContain(SECRET_QM_KEYST);
 
     // 畸形 JSON 属于上游故障，必须抛 UPSTREAM_ERROR（不得误判为鉴权失效）
     const malformedAdapter = new QqMusicSourceAdapter({
@@ -509,13 +581,123 @@ describe('QqMusicSourceAdapter', () => {
         Promise.resolve(makeDissResponse([], { creatorUin: '30003', creatorName: 'WrongUser' }))
       ) as unknown as typeof fetch
     });
-    const authRes = await mismatchAdapter.checkAuth(makeAccount(makeCreds('10001')));
-    expect(authRes.valid).toBe(false);
-    expect(authRes.reason).toContain('不一致');
-
+    // 歌单读取仍必须拒绝串号（防漏歌 / 防漂移契约不变）
     await expect(
       mismatchAdapter.fetchLikesSince(makeAccount(makeCreds('10001')), null)
     ).rejects.toMatchObject({ code: 'ACCOUNT_MISMATCH' });
+
+    // 鉴权不再依赖歌单 creator（真实响应无 uin），改由登录用户信息接口判定：
+    // uin 与 key 不成对时上游返回 1000，必须明确拒绝且不泄露凭据
+    const forgedAuthAdapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(makeUserInfoResponse({ reqCode: 1000 }))
+      ) as unknown as typeof fetch
+    });
+    const authRes = await forgedAuthAdapter.checkAuth(makeAccount(makeCreds('10001')));
+    expect(authRes.valid).toBe(false);
+    expect(authRes.reason ?? '').not.toContain(SECRET_QM_KEYST);
+  });
+
+  it('真实响应结构回归：creator 无 uin、musicid/host_uin 为 0、仅有 encrypt_uin 时绝不误判串号', async () => {
+    const baselineSongs: MockSong[] = [
+      {
+        mid: 'mid-real-1',
+        title: '真实曲目',
+        singer: [{ name: '某歌手' }],
+        album: { name: '某专辑' },
+        interval: 200
+      }
+    ];
+
+    // 鉴权走登录用户信息接口，不读歌单
+    const authFetch = vi.fn((_url: string, _init?: RequestInit) =>
+      Promise.resolve(makeUserInfoResponse({ nick: '真实用户' }))
+    );
+    const authAdapter = new QqMusicSourceAdapter({
+      fetchImpl: authFetch as unknown as typeof fetch
+    });
+    const auth = await authAdapter.checkAuth(makeAccount(makeCreds()));
+    expect(auth.valid).toBe(true);
+    expect(auth.accountLabel).toBe('真实用户');
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    const [authUrl, authInit] = authFetch.mock.calls[0] ?? [];
+    expect(authUrl ?? '').toContain('/cgi-bin/musicu.fcg');
+    const authBodyText = typeof authInit?.body === 'string' ? authInit.body : '';
+    const authBody = JSON.parse(authBodyText) as {
+      req_0: { module: string; method: string };
+    };
+    expect(authBody.req_0.module).toBe('music.UserInfo.userInfoServer');
+    expect(authBody.req_0.method).toBe('GetLoginUserInfo');
+
+    // 歌单读取：基线建立成功，不抛 ACCOUNT_MISMATCH
+    const adapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(makeRealisticDissResponse(baselineSongs, 1))
+      ) as unknown as typeof fetch
+    });
+    const baseline = await adapter.fetchLikesSince(makeAccount(makeCreds()), null);
+    expect(baseline.items).toEqual([]);
+    expect(baseline.hasMore).toBe(false);
+    expect(parseQqBaselineCursor(baseline.nextCursor)?.anchorTrackIds).toEqual(['mid-real-1']);
+
+    // 增量拉取：新增一首在锚点之前，必须被识别
+    const updatedSongs: MockSong[] = [
+      {
+        mid: 'mid-real-new',
+        title: '新增曲目',
+        singer: [{ name: '某歌手' }],
+        album: { name: '新专辑' },
+        interval: 180
+      },
+      ...baselineSongs
+    ];
+    const adapter2 = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(makeRealisticDissResponse(updatedSongs, 2))
+      ) as unknown as typeof fetch
+    });
+    const delta = await adapter2.fetchLikesSince(
+      makeAccount(makeCreds(), baseline.nextCursor),
+      baseline.nextCursor
+    );
+    expect(delta.items.map((item) => item.platformTrackId)).toEqual(['mid-real-new']);
+    expect(delta.hasMore).toBe(false);
+  });
+
+  it('微信登录态（qqmusic_key + wxuin）同样可以通过鉴权并读取「我喜欢」', async () => {
+    const wxCookie = `wxuin=o00123456789; qqmusic_key=WX_STYLE_SECRET_KEY; tmeLoginType=1; qm_keyst=${SECRET_QM_KEYST}`;
+    const wxCredentials = serializeQqCredentials({
+      uin: '123456789',
+      qmKeyst: SECRET_QM_KEYST,
+      cookie: wxCookie,
+      platformUserId: '123456789',
+      expiresAt: null
+    });
+
+    const authFetch = vi.fn((_url: string, _init?: RequestInit) =>
+      Promise.resolve(makeUserInfoResponse({ nick: '微信用户' }))
+    );
+    const adapter = new QqMusicSourceAdapter({
+      fetchImpl: authFetch as unknown as typeof fetch
+    });
+    const auth = await adapter.checkAuth(makeAccount(wxCredentials));
+    expect(auth.valid).toBe(true);
+    expect(auth.accountLabel).toBe('微信用户');
+
+    const [, init] = authFetch.mock.calls[0] ?? [];
+    const rawHeaders = init?.headers;
+    const cookieHeader =
+      rawHeaders instanceof Headers
+        ? (rawHeaders.get('Cookie') ?? '')
+        : ((rawHeaders as unknown as Record<string, string>)['Cookie'] ?? '');
+    expect(cookieHeader).toContain('qqmusic_key=');
+    expect(cookieHeader).toContain('tmeLoginType=');
+
+    const likesAdapter = new QqMusicSourceAdapter({
+      fetchImpl: vi.fn(() => Promise.resolve(makeRealisticDissResponse([], 0))) as unknown as typeof fetch
+    });
+    const baseline = await likesAdapter.fetchLikesSince(makeAccount(wxCredentials), null);
+    expect(baseline.items).toEqual([]);
   });
 });
 
