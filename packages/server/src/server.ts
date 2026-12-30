@@ -51,13 +51,14 @@ import {
   type QqQrLoginSession
 } from '../../adapters/qq/src/index.js';
 import {
-  DEFAULT_NETEASE_BRIDGE_URL,
   NeteaseQrLoginClient,
   NeteaseSourceAdapter,
+  NeteaseWebLoginManager,
   normalizeBridgeBaseUrl,
   parseNeteaseCredentials,
   serializeNeteaseCredentials,
-  type NeteaseQrLoginSession
+  type NeteaseQrLoginSession,
+  type NeteaseWebLoginIdentity
 } from '../../adapters/netease/src/index.js';
 import {
   AppleMusicWebLoginManager,
@@ -128,6 +129,7 @@ export interface ServerDependencies {
   qqWebLoginManager?: QqMusicWebLoginManager;
   neteaseQrClient?: NeteaseQrLoginClient;
   neteaseSourceAdapter?: NeteaseSourceAdapter;
+  neteaseWebLoginManager?: NeteaseWebLoginManager;
   spotifyOauthFetch?: SpotifyFetch;
   /** 可选注入 Spotify 一键网页登录管理器（单测/自定义 dataDir 时使用）。 */
   spotifyWebLoginManager?: SpotifyWebLoginManager;
@@ -701,6 +703,89 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       : new NeteaseSourceAdapter());
   const neteaseQrSessions = new Map<string, { userId: string; session: NeteaseQrLoginSession }>();
   const neteaseQrPollInFlight = new Map<string, Promise<unknown>>();
+  const neteaseWebLoginManager =
+    deps.neteaseWebLoginManager ??
+    new NeteaseWebLoginManager({
+      dataDir: deps.dataDir,
+      sourceAdapter: neteaseSourceAdapter,
+      getAccountSnapshot: (userId) => {
+        const existing = deps.vaultStore.getAccount(userId, 'netease');
+        if (!existing) {
+          return null;
+        }
+        return {
+          id: existing.id,
+          updatedAt: existing.updatedAt,
+          credentials: existing.credentials
+        };
+      },
+      onConfirmed: async (userId, identity: NeteaseWebLoginIdentity, context) => {
+        if (!context.isStillActive()) {
+          return false;
+        }
+        const startEpoch = getPlatformEpoch(userId, 'netease');
+        const latest = deps.vaultStore.getAccount(userId, 'netease');
+        const initial = context.initialSnapshot;
+        const unchanged =
+          initial === null
+            ? latest === null
+            : latest !== null &&
+              latest.id === initial.id &&
+              latest.updatedAt === initial.updatedAt &&
+              latest.credentials === initial.credentials;
+        if (!unchanged) {
+          return false;
+        }
+        const now = Date.now();
+        const existingCreds = latest ? parseNeteaseCredentials(latest.credentials) : null;
+        const uidChanged = existingCreds !== null && existingCreds.uid !== identity.uid;
+        const preserveCursor =
+          !uidChanged && latest?.cursor !== null && latest?.cursor !== undefined;
+        let cursorToSave: string | null = preserveCursor ? latest.cursor : null;
+        const plaintextCredentials = serializeNeteaseCredentials({
+          cookie: identity.cookie,
+          uid: identity.uid,
+          bridgeBaseUrl: identity.bridgeBaseUrl,
+          nickname: identity.nickname || undefined,
+          expiresAt: null
+        });
+        if (!preserveCursor) {
+          const probeAccount: DecryptedPlatformAccount = {
+            id: latest?.id ?? 'probe',
+            userId,
+            platform: 'netease',
+            status: 'connected',
+            credentials: plaintextCredentials,
+            cursor: null,
+            lastVerifiedAt: now,
+            createdAt: latest?.createdAt ?? now,
+            updatedAt: now
+          };
+          try {
+            const baseline = await neteaseSourceAdapter.fetchLikesSince(probeAccount, null);
+            cursorToSave = baseline.nextCursor;
+          } catch {
+            // 基线拉取失败不影响已校验通过的加密连接
+          }
+        }
+        if (!context.isStillActive() || !isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+          return false;
+        }
+        deps.vaultStore.saveAccount({
+          id: latest?.id,
+          userId,
+          platform: 'netease',
+          status: 'connected',
+          plaintextCredentials,
+          cursor: cursorToSave,
+          lastVerifiedAt: now,
+          now
+        });
+        bumpPlatformEpoch(userId, 'netease');
+        deps.syncScheduler?.resumeSource('netease');
+        return true;
+      }
+    });
   const spotifyOauthStates = new Map<string, SpotifyOauthStateEntry>();
   const llmGatewayController =
     deps.llmGatewayController ??
@@ -861,6 +946,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     await Promise.all([
       appleMusicWebLoginManager.closeAll(),
       qqWebLoginManager.closeAll(),
+      neteaseWebLoginManager.closeAll(),
       spotifyWebLoginManager.closeAll()
     ]);
   });
@@ -1162,12 +1248,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const fromEnv = process.env['SPOTIFY_CLIENT_ID']?.trim();
     return fromEnv ? fromEnv : null;
   };
-  const resolveEffectiveNeteaseBridgeUrl = (userId: string): string => {
+  const resolveEffectiveNeteaseBridgeUrl = (userId: string): string | null => {
     const saved = deps.vaultStore.getUserSettings(userId).neteaseBridgeUrl?.trim();
-    if (saved) {
-      return saved;
-    }
-    return DEFAULT_NETEASE_BRIDGE_URL;
+    return saved ? saved : null;
   };
   const filterHistoryItems = <T extends { collectedAt?: number | null }>(
     items: T[],
@@ -1293,6 +1376,30 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             ? null
             : normalizeBridgeBaseUrl(body.neteaseBridgeUrl.trim())
     });
+    // 若用户显式更新/清空了网易云桥地址，同步更新已保存账号凭据中的 bridgeBaseUrl，
+    // 确保 verify、扫码启动与后续同步拉取全部即时切回内置直连（null）或新桥地址。
+    if (body.neteaseBridgeUrl !== undefined) {
+      const existingNetease = deps.vaultStore.getAccount(userId, 'netease');
+      if (existingNetease) {
+        const parsedNetease = parseNeteaseCredentials(existingNetease.credentials);
+        if (parsedNetease && (parsedNetease.bridgeBaseUrl ?? null) !== (updated.neteaseBridgeUrl ?? null)) {
+          const nextPlaintext = serializeNeteaseCredentials({
+            ...parsedNetease,
+            bridgeBaseUrl: updated.neteaseBridgeUrl ?? null
+          });
+          deps.vaultStore.saveAccount({
+            id: existingNetease.id,
+            userId: existingNetease.userId,
+            platform: existingNetease.platform,
+            status: existingNetease.status,
+            plaintextCredentials: nextPlaintext,
+            cursor: existingNetease.cursor,
+            lastVerifiedAt: existingNetease.lastVerifiedAt,
+            now: Date.now()
+          });
+        }
+      }
+    }
     const llmConfig = llmGatewayController.getPublicConfig(userId);
     const aiConfigured = resolveAiConfigured(userId, llmConfig.source);
     return reply.send({
@@ -3035,13 +3142,15 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
   app.post('/v1/connections/netease/qr/start', async (request, reply) => {
     const userId = resolveUserId(request, defaultUserId);
     const body = parseOrThrow(neteaseQrStartRequestSchema.safeParse(request.body ?? {}));
-    const existing = deps.vaultStore.getAccount(userId, 'netease');
-    const existingBridgeUrl = existing
-      ? parseNeteaseCredentials(existing.credentials)?.bridgeBaseUrl
-      : undefined;
-    const savedBridgeUrl = deps.vaultStore.getUserSettings(userId).neteaseBridgeUrl?.trim() || undefined;
-    const bridgeBaseUrl =
-      body.bridgeBaseUrl ?? savedBridgeUrl ?? existingBridgeUrl ?? DEFAULT_NETEASE_BRIDGE_URL;
+    const savedBridgeUrl = deps.vaultStore.getUserSettings(userId).neteaseBridgeUrl?.trim() || null;
+    const rawExplicitBody =
+      body.bridgeBaseUrl === undefined
+        ? undefined
+        : body.bridgeBaseUrl === null || body.bridgeBaseUrl.trim() === ''
+          ? null
+          : body.bridgeBaseUrl.trim();
+    // 仅以请求显式传入值或当前平台设置为准；平台设置已清空为 null 时绝不回退到旧账号凭据里的旧桥地址
+    const bridgeBaseUrl = rawExplicitBody !== undefined ? rawExplicitBody : savedBridgeUrl;
 
     // 首次 await 之前捕获连接代次
     const startEpoch = getPlatformEpoch(userId, 'netease');
@@ -3051,11 +3160,19 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       session = await neteaseQrClient.startQrLogin(bridgeBaseUrl);
     } catch (error) {
       if (isBridgeNetworkError(error)) {
+        if (bridgeBaseUrl) {
+          return sendError(
+            reply,
+            502,
+            'BRIDGE_UNAVAILABLE',
+            '无法连上你填写的自定义连接桥，请检查地址是否正确，或清空地址切回内置直连'
+          );
+        }
         return sendError(
           reply,
           502,
-          'BRIDGE_UNAVAILABLE',
-          '网易云音乐本地桥接服务暂不可达，请确认服务已启动或检查地址配置'
+          'UPSTREAM_ERROR',
+          '网易云音乐登录服务暂时繁忙，请稍后重试或切换一键网页登录'
         );
       }
       throw error;
@@ -3129,7 +3246,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       const snapshotUpdatedAt = snapshot?.updatedAt ?? null;
       const snapshotCredentials = snapshot?.credentials ?? null;
 
-      let identity: { uid: string; nickname: string; bridgeBaseUrl: string };
+      let identity: { uid: string; nickname: string; bridgeBaseUrl: string | null };
       let plaintextCredentials: string;
       let baselineCursor: string | null = null;
       let baselineEstablished = false;
@@ -3234,7 +3351,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     // 首次 await 之前捕获连接代次
     const startEpoch = getPlatformEpoch(userId, 'netease');
     const body = parseOrThrow(neteaseConnectRequestSchema.safeParse(request.body));
-    const bridgeBaseUrl = normalizeBridgeBaseUrl(body.bridgeBaseUrl ?? DEFAULT_NETEASE_BRIDGE_URL);
+    const rawBridge = body.bridgeBaseUrl?.trim();
+    const bridgeBaseUrl = rawBridge ? normalizeBridgeBaseUrl(rawBridge) : null;
     const identity = await neteaseSourceAdapter.verifyCookie(body.cookie, bridgeBaseUrl);
     if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
       return sendError(
@@ -3336,10 +3454,25 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const snapshotCredentials = account.credentials;
     const startEpoch = getPlatformEpoch(userId, 'netease');
 
+    // 以当前平台设置为准：若用户已清空自定义桥地址，探测时即时切回内置直连（null）
+    const effectiveBridgeUrl = resolveEffectiveNeteaseBridgeUrl(userId);
+    const parsedAccountCreds = parseNeteaseCredentials(account.credentials);
+    const probeCredentials =
+      parsedAccountCreds && (parsedAccountCreds.bridgeBaseUrl ?? null) !== effectiveBridgeUrl
+        ? serializeNeteaseCredentials({
+            ...parsedAccountCreds,
+            bridgeBaseUrl: effectiveBridgeUrl
+          })
+        : account.credentials;
+    const probeAccount =
+      probeCredentials === account.credentials
+        ? account
+        : { ...account, credentials: probeCredentials };
+
     let valid = false;
     let accountLabel: string | null = null;
     try {
-      const checkResult = await neteaseSourceAdapter.checkAuth(account);
+      const checkResult = await neteaseSourceAdapter.checkAuth(probeAccount);
       valid = checkResult.valid;
       accountLabel = checkResult.accountLabel;
     } catch (error) {
@@ -3393,12 +3526,20 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const now = Date.now();
+    const latestParsedCreds = parseNeteaseCredentials(latest.credentials);
+    const credentialsToPersist =
+      latestParsedCreds && (latestParsedCreds.bridgeBaseUrl ?? null) !== effectiveBridgeUrl
+        ? serializeNeteaseCredentials({
+            ...latestParsedCreds,
+            bridgeBaseUrl: effectiveBridgeUrl
+          })
+        : latest.credentials;
     const updated = deps.vaultStore.saveAccount({
       id: latest.id,
       userId: latest.userId,
       platform: latest.platform,
       status: valid ? 'connected' : 'expired',
-      plaintextCredentials: latest.credentials,
+      plaintextCredentials: credentialsToPersist,
       cursor: latest.cursor,
       lastVerifiedAt: valid ? now : latest.lastVerifiedAt,
       now
@@ -3438,6 +3579,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         return sendError(reply, 501, 'NOT_SUPPORTED', '当前存储后端不支持断开平台连接');
       }
       clearNeteaseUserMemorySessions(userId);
+      await neteaseWebLoginManager.cancelUserSessions(userId);
       return reply.send({
         ok: true,
         disconnected: false,
@@ -3447,10 +3589,59 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const disconnected = deps.vaultStore.deleteAccount(userId, 'netease');
     clearNeteaseUserMemorySessions(userId);
+    await neteaseWebLoginManager.cancelUserSessions(userId);
     return reply.send({
       ok: true,
       disconnected,
       platform: 'netease'
+    });
+  });
+
+  // 启动网易云音乐桌面端一键网页登录（自动拉起持久化浏览器并监听 CDP 捕获 MUSIC_U）
+  app.post('/v1/connections/netease/web-login/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const savedBridgeUrl = deps.vaultStore.getUserSettings(userId).neteaseBridgeUrl?.trim() || null;
+    // 首次 await 之前捕获代次；启动途中若发生 DELETE，启动完成后立即关闭句柄并返回取消态
+    const startEpoch = getPlatformEpoch(userId, 'netease');
+    const state = await neteaseWebLoginManager.startSession(userId, {
+      bridgeBaseUrl: savedBridgeUrl
+    });
+    if (!isPlatformEpochUnchanged(userId, 'netease', startEpoch)) {
+      const cancelled = await neteaseWebLoginManager.cancelSession(userId, state.sessionId);
+      return reply.send(cancelled ?? { ...state, status: 'expired', stage: 'expired' });
+    }
+    return reply.send(state);
+  });
+
+  // 查询网易云音乐一键网页登录状态（绝不回传任何 Cookie / MUSIC_U 原文）
+  app.get('/v1/connections/netease/web-login/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = neteaseWebLoginManager.getSession(userId, params.sessionId);
+    if (!state) {
+      throw new NotFoundError('网易云音乐网页登录会话不存在或已失效');
+    }
+    const account =
+      state.status === 'confirmed'
+        ? deps.vaultStore.getAccount(userId, 'netease')
+        : null;
+    return reply.send({
+      ...state,
+      account: account ? toPublicConnection(account) : null
+    });
+  });
+
+  // 取消并关闭网易云音乐一键网页登录窗口
+  app.delete('/v1/connections/netease/web-login/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = await neteaseWebLoginManager.cancelSession(userId, params.sessionId);
+    if (!state) {
+      throw new NotFoundError('网易云音乐网页登录会话不存在或已失效');
+    }
+    return reply.send({
+      ok: true,
+      ...state
     });
   });
 

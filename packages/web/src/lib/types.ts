@@ -123,6 +123,7 @@ export interface UserSettingsView {
 export interface WebLoginResponse {
   sessionId: string;
   status: 'waiting' | 'confirmed' | 'expired' | 'failed';
+  stage?: string;
   message: string;
   storefront?: string | null;
   accountLabel?: string | null;

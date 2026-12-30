@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { DomainError } from '../../../core/src/index.js';
 
-/** 默认网易云本地 api-enhanced 桥地址 */
+/**
+ * 兼容用：旧版本默认网易云本地 api-enhanced 桥地址。
+ * v2 起默认使用进程内内置传输层直连官方接口，普通用户无需任何外部桥；
+ * 该常量仅在「显式配置了自定义桥地址但未给出值」或「测试注入 fetchImpl」时作为回退。
+ */
 export const DEFAULT_NETEASE_BRIDGE_URL = 'http://127.0.0.1:3000';
 
 /** 滚动锚点窗口大小：保留最近 Top 20 首曲目 ID，取消最新首曲仍可命中后续锚点而不倒灌历史 */
@@ -38,7 +42,11 @@ export const neteaseBridgeBaseUrlSchema = z
 export const neteaseCredentialsSchema = z.object({
   cookie: z.string().trim().min(1),
   uid: z.string().trim().min(1),
-  bridgeBaseUrl: neteaseBridgeBaseUrlSchema.default(DEFAULT_NETEASE_BRIDGE_URL),
+  /**
+   * 显式配置的自定义外部连接桥地址；缺省 / null 表示使用进程内内置直连（默认路径）。
+   * 历史落库数据仍可能携带旧默认地址，按「显式自定义桥」向后兼容处理。
+   */
+  bridgeBaseUrl: neteaseBridgeBaseUrlSchema.nullish(),
   likedPlaylistId: z.string().trim().min(1).nullable().optional(),
   nickname: z.string().trim().optional(),
   expiresAt: z.number().int().positive().nullable().optional()

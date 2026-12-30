@@ -448,7 +448,29 @@ export class MusicPilotApi {
     });
   }
 
-  startNeteaseQr(payload: { bridgeBaseUrl?: string } = {}): Promise<QrStartResponse> {
+  startNeteaseWebLogin(): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>('/v1/connections/netease/web-login/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollNeteaseWebLogin(sessionId: string): Promise<WebLoginResponse> {
+    return this.request<WebLoginResponse>(
+      `/v1/connections/netease/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelNeteaseWebLogin(sessionId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/v1/connections/netease/web-login/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE'
+      }
+    );
+  }
+
+  startNeteaseQr(payload: { bridgeBaseUrl?: string | null } = {}): Promise<QrStartResponse> {
     return this.request<QrStartResponse>('/v1/connections/netease/qr/start', {
       method: 'POST',
       body: JSON.stringify(payload)
@@ -463,7 +485,7 @@ export class MusicPilotApi {
 
   connectNetease(payload: {
     cookie: string;
-    bridgeBaseUrl?: string;
+    bridgeBaseUrl?: string | null;
   }): Promise<{
     connection: PublicConnectionView;
     accountLabel?: string | null;
