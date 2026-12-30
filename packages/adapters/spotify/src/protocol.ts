@@ -16,6 +16,8 @@ import type {
 } from './credentials.js';
 import {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
+  SPOTIFY_ACCEPT_LANGUAGE,
+  SPOTIFY_DESKTOP_USER_AGENT,
   parseRetryAfterMs,
   type SpotifyFetch
 } from './oauth.js';
@@ -69,10 +71,16 @@ function buildHeaders(
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${ctx.accessToken}`,
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+    'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE
   };
-  if (ctx.authMode === 'web_session' && ctx.clientToken) {
-    headers['client-token'] = ctx.clientToken;
+  if (ctx.authMode === 'web_session') {
+    headers['Origin'] = 'https://open.spotify.com';
+    headers['Referer'] = 'https://open.spotify.com/';
+    if (ctx.clientToken) {
+      headers['client-token'] = ctx.clientToken;
+    }
   }
   if (hasJsonBody) {
     headers['Content-Type'] = 'application/json';
@@ -228,6 +236,7 @@ export interface QueryPathfinderProfileInput {
   pathfinderUrl?: string;
   fetchImpl?: SpotifyFetch;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -243,6 +252,9 @@ export async function querySpotifyPathfinderProfile(
   profile: SpotifyPathfinderProfile;
 } | {
   status: 'unauthorized';
+} | {
+  status: 'rate_limited';
+  retryAfterMs: number;
 } | {
   status: 'hash_mismatch';
 } | {
@@ -272,6 +284,16 @@ export async function querySpotifyPathfinderProfile(
 
   try {
     const controller = new AbortController();
+    const onExternalAbort = (): void => {
+      controller.abort(input.signal?.reason);
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onExternalAbort();
+      } else {
+        input.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     let profileRes: Response;
@@ -293,10 +315,19 @@ export async function querySpotifyPathfinderProfile(
       });
     } finally {
       clearTimeout(timer);
+      if (input.signal) {
+        input.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
 
     if (profileRes.status === 401 || profileRes.status === 403) {
       return { status: 'unauthorized' };
+    }
+    if (profileRes.status === 429) {
+      return {
+        status: 'rate_limited',
+        retryAfterMs: parseRetryAfterMs(profileRes.headers.get('retry-after'))
+      };
     }
     if (!profileRes.ok) {
       return { status: 'unavailable' };
@@ -396,7 +427,11 @@ function buildPathfinderHeaders(input: {
     'client-token': input.clientToken,
     'app-platform': input.appPlatform ?? 'WebPlayer',
     'Content-Type': 'application/json',
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+    'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE,
+    Origin: 'https://open.spotify.com',
+    Referer: 'https://open.spotify.com/'
   };
   if (input.spotifyAppVersion) {
     headers['spotify-app-version'] = input.spotifyAppVersion;

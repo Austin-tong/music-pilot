@@ -12,6 +12,9 @@ export const DEFAULT_QQ_QR_BASE_URL = 'https://ssl.ptlogin2.qq.com';
 export const DEFAULT_QQ_QR_MIN_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_QQ_QR_TTL_MS = 2 * 60_000;
 export const DEFAULT_QQ_QR_TIMEOUT_MS = 10_000;
+const QQ_QR_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+const QQ_QR_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9';
 
 export interface QqQrLoginSession {
   sessionId: string;
@@ -130,6 +133,11 @@ export class QqQrLoginClient {
     try {
       const response = await this.fetchImpl(url.toString(), {
         method: 'GET',
+        headers: {
+          Referer: 'https://y.qq.com/',
+          'User-Agent': QQ_QR_DESKTOP_USER_AGENT,
+          'Accept-Language': QQ_QR_ACCEPT_LANGUAGE
+        },
         signal: controller.signal
       });
       applyQqSetCookieHeaders(jar, readSetCookieHeaders(response.headers), url, this.baseHost);
@@ -251,7 +259,10 @@ export class QqQrLoginClient {
         method: 'GET',
         headers: {
           Accept: 'application/json, text/plain',
-          Cookie: formatCookieJar(session.jar)
+          Cookie: formatCookieJar(session.jar),
+          Referer: 'https://y.qq.com/',
+          'User-Agent': QQ_QR_DESKTOP_USER_AGENT,
+          'Accept-Language': QQ_QR_ACCEPT_LANGUAGE
         },
         signal: controller.signal
       });

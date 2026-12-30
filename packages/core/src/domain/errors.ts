@@ -30,6 +30,24 @@ export class ConflictError extends DomainError {
   }
 }
 
+export const DEFAULT_RETRY_AFTER_FALLBACK_MS = 60_000;
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+
+/**
+ * 统一校验并钳制限流等待时长（毫秒），防止畸形超大 Retry-After / Infinity / NaN 导致永久熔断。
+ */
+export function clampRetryAfterMs(
+  retryAfterMs: number,
+  fallbackMs = DEFAULT_RETRY_AFTER_FALLBACK_MS,
+  maxMs = MAX_RETRY_AFTER_MS
+): number {
+  const safeFallback = Math.min(maxMs, Math.max(1, Math.trunc(fallbackMs)));
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) {
+    return safeFallback;
+  }
+  return Math.min(maxMs, Math.max(1, Math.trunc(retryAfterMs)));
+}
+
 export class RateLimitedError extends DomainError {
   readonly retryAfterMs: number;
 
