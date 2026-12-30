@@ -4,10 +4,10 @@
 
 ## Sub-features
 
-- `vault-list` 桌面端与移动端展示全部红心收藏与最近红心入库卡片。
+- `vault-list` 桌面端与移动端展示全部红心收藏与最近红心入库卡片（按最新活动稳定排序）。
 - `vault-search` 按歌名/歌手/专辑实时过滤并支持一键清空。
-- `vault-attention-filter` 通过 `需留意 (N)` 胶囊仅展示 `failed` 与 `unavailable` 曲目。
-- `vault-sheet-rebind` 打开详情 Sheet、检索 Apple Music 候选并点击 `选这首` 完成换绑写入。
+- `vault-attention-filter` 通过 `需留意 (N)` 胶囊筛选；多目标场景下按**每个目标平台的最新同步事件**判定是否仍需留意（任一目标最新事件为 `failed` / `unavailable` 则保留在需留意列表，已修复的目标不再误留）。
+- `vault-sheet-rebind` 打开详情 Sheet、检索目标平台候选并点击 `选这首`，展示加载中反馈（`正在写入 <平台>...` / `同步中...`）并在完成后弹出「已同步到 `<平台>`」Toast、写入 SQLite 且最近红心横条保持入库时间稳定排序（换绑不插队重排）。
 
 ## How to get to it (user POV)
 

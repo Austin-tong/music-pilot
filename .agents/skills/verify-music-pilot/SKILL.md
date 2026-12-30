@@ -43,24 +43,27 @@ npm run test:e2e -- --chromium "/Applications/Google Chrome.app/Contents/MacOS/G
 
 ### 场景覆盖范围
 
-共 4 个阶段、18 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `scan` 2）。
+共 6 个阶段、28 个断言步骤（`main` 8 / `persist` 3 / `auth` 5 / `v21` 5 / `antiban` 5 / `scan` 2）。
 
 | 场景 | 覆盖内容 | 关键断言 |
 | --- | --- | --- |
 | 1. 三页双端布局与触控健康 | `main` 阶段 1280×800 与 390×844 走查音乐库 / 同步动态 / 平台连接 | 每页 `scrollWidth <= innerWidth`；阶段首步与末步各断言一次零 `pageerror`、零 console error、零非预期 4xx/5xx（末步覆盖场景 2、3 全程） |
-| 2. 音乐库筛选、换绑与横条复位 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑写入 SQLite 且状态切为 `synced`；最近红心横条在 `updatedAt` 重排后复位到最左 |
+| 2. 音乐库筛选、换绑与横条排序稳定 | 搜索、「需留意」筛选、详情抽屉手动换绑 | 换绑弹出「已同步到 Apple Music」、写入 SQLite 且状态切为 `synced`；最近红心横条按入库时间稳定排序（换绑不插队重排） |
 | 3. AI 开关持久化 + 同步幂等 | 平台连接页点击 AI 开关、触发同步两次 | 开关落盘且刷新后保持；首轮新增写入、次轮命中缓存并「跳过写入」且零重复行 |
 | 4. 管理员口令鉴权闭环 | 独立 `--with-auth` 实例（`auth` 阶段） | 未登录 401 且控制台锁定；错口令拒登；正确口令在浏览器浮层解锁；登出后恢复拦截；末步断言零 `pageerror` 且除白名单路径的预期 401 外零失败响应（**本阶段不检查 console error**） |
-| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite（`persist` + `scan` 阶段） | 曲目标题、两次换绑选定的目标条目 ID（`platform_items.platform_track_id`）与 `sync_status='synced'`、以及 `aiFallbackEnabled` 设置完整保留；末步断言零 `pageerror` 与零非预期 4xx/5xx（**本阶段不检查 console error**）；服务端日志与 SQLite 明文列零模拟凭据/口令泄露——任一预期 `server.log` 或 SQLite 文件缺失即判 FAIL，**不按空文件静默跳过** |
+| 5. 重启持久化与敏感扫描 | 停止 PID 后重启连接同一临时 SQLite（`persist` + `scan` 阶段） | 曲目标题、两次换绑选定的目标条目 ID（`platform_items.platform_track_id`）与 `sync_status='synced'`、以及 `aiFallbackEnabled` 设置完整保留；末步断言零 `pageerror` 与零非预期 4xx/5xx（**本阶段不检查 console error**）；全部实例的服务端日志与 SQLite 明文列零模拟凭据/口令泄露——任一预期 `server.log` 或 SQLite 文件缺失即判 FAIL，**不按空文件静默跳过** |
+| 6. 五平台连接与按平台历史导入配置持久化 + 断开保曲库 | 独立 `--multi-platform` 实例（`v21` 阶段） | 桌面与移动双端完整展示汽水/网易云/QQ/Apple Music/Spotify 5 张已连接卡片且零横向溢出；按平台独立维护历史起点与 `起始日期` 并在刷新后保持；`DELETE /v1/connections/qq` 仅标记未连接且 Vault 曲库零删除 |
+| 7. 多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 | 独立 `--antiban-demo` 实例（`antiban` 阶段） | 编译产物 `buildCatalogHeaders` 不含 `Media-User-Token` / `Music-User-Token`；Apple 429 时健康 Spotify 仍成功写入、源游标冻结、单曲 400 不阻塞后续正常曲目；冷却期内 `GET /v1/targets/apple-music/search` 直接返回 429 且零新增上游调用；三页界面零恐吓文案且同步动态展示真实歌名 |
 
 ### 覆盖边界（不夸大）
 
-- 仅在 `SourceAdapter` / `TargetAdapter` Seam 边界使用回环确定性 mock（`verify-server.mjs`），不触达任何真实音乐平台或外网接口。
-- 敏感扫描只覆盖本次各实例的 `server.log` 与对应 SQLite 的文本列，不扫描系统其他位置。
+- 仅在 `SourceAdapter` / `TargetAdapter` Seam 边界使用回环确定性 mock（`verify-server.mjs`），不触达任何真实音乐平台、扫码网关或外网网页登录弹窗。
+- 敏感扫描只覆盖本次各实例（`main`、`main-restarted`、`auth`、`v21`、`antiban`）的 `server.log` 与对应 SQLite 的文本列，不扫描系统其他位置。
 - 实例以 `aiConfigured: false` 启动，**不覆盖真实 LLM 调用**；AI 兜底识别路径在本套件中不触发。
-- 鉴权（场景 4）与重启持久化（场景 5）阶段只断言 `pageerror` 与失败响应，不检查 console error。
+- 鉴权（场景 4）、重启持久化（场景 5）与防封号（场景 7）阶段只断言 `pageerror` 与失败响应，不检查 console error。
+- 历史导入串行排队动画依赖多页慢速上游，目前通过组件单测覆盖，本回归套件重点覆盖按平台独立配置持久化与断开保曲库。
 
-截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`。
+截图命名：`s1-{desktop,mobile}-{vault,activity,connections}.png`、`s2-{search,attention,rebind-qilixiang,after-rebind,strip-scrolled,strip-reset}.png`、`s3-{ai-off,ai-off-after-reload,after-first-sync,after-second-sync}.png`、`s4-{locked,wrong-password,unlocked,logged-out}.png`、`s5-{tracks,settings}-after-restart.png`、`s6-{five-platforms-desktop,five-platforms-mobile,per-platform-import-persisted,after-disconnect-vault-preserved}.png`、`s7-antiban-{vault,activity}.png`。
 
 后续的 Launch / Doctor / Drive / Evidence / Cleanup 章节用于**单步排查与自定义取证**，日常回归请直接用 `npm run test:e2e`。
 

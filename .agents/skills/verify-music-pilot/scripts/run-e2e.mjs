@@ -2,13 +2,15 @@
 /**
  * music-pilot v2 一条命令可重复执行的确定性浏览器 E2E 回归套件。
  *
- * 覆盖 5 个真实用户路径场景（编译后的真实 Fastify + 真实 packages/web/dist +
+ * 覆盖 7 个真实用户路径场景（编译后的真实 Fastify + 真实 packages/web/dist +
  * 真实临时 SQLite + 回环确定性 mock）：
  *   1. 1280x800 / 390x844 双端三页布局与触控健康
  *   2. 音乐库筛选、详情抽屉换绑与最近红心横条复位
  *   3. 平台连接 AI 开关持久化 + 同步触发与幂等
  *   4. 管理员口令鉴权闭环（独立 --with-auth 实例）
- *   5. 真实 OS 进程重启持久化与服务端日志 / SQLite 敏感扫描
+ *   5. 真实 OS 进程重启持久化与全部实例服务端日志 / SQLite 敏感扫描
+ *   6. 五平台连接卡片与按平台独立历史导入配置持久化 + 断开保曲库（独立 --multi-platform 实例）
+ *   7. 多目标 429 冷却跨路由隔离 + Apple 搜歌零个人头 + 单曲 400 不阻塞 + 零恐吓文案（独立 --antiban-demo 实例）
  *
  * 用法：
  *   node .agents/skills/verify-music-pilot/scripts/run-e2e.mjs [选项]
@@ -49,7 +51,7 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '../../../..');
 const LAUNCH = join(SCRIPT_DIR, 'launch.mjs');
 const CLEANUP = join(SCRIPT_DIR, 'cleanup.mjs');
 const DRIVER = join(SCRIPT_DIR, 'e2e-driver.py');
-const EXPECTED_PHASES = ['main', 'persist', 'auth', 'scan'];
+const EXPECTED_PHASES = ['main', 'persist', 'auth', 'v21', 'antiban', 'scan'];
 
 /** 证据目录内会被本脚本或驱动写入的全部产物基名。 */
 const ARTIFACT_BASENAMES = [
@@ -351,6 +353,8 @@ console.log(`[e2e] runId：${runId}`);
 const tempRoot = mkdtempSync(join(tmpdir(), 'verify-music-pilot-e2e-'));
 const mainDataDir = join(tempRoot, 'main');
 const authDataDir = join(tempRoot, 'auth');
+const v21DataDir = join(tempRoot, 'v21');
+const antibanDataDir = join(tempRoot, 'antiban');
 const evidenceDir = requestedEvidenceDir || join(tempRoot, 'evidence');
 const evidenceIsTemp = !requestedEvidenceDir;
 const keepEvidence = Boolean(requestedEvidenceDir) || opts.keepEvidence;
@@ -358,7 +362,9 @@ const keepEvidence = Boolean(requestedEvidenceDir) || opts.keepEvidence;
 if (requestedEvidenceDir) {
   for (const [label, dir] of [
     ['main', mainDataDir],
-    ['auth', authDataDir]
+    ['auth', authDataDir],
+    ['v21', v21DataDir],
+    ['antiban', antibanDataDir]
   ]) {
     const overlapReason = getOverlapReason(canonicalizePath(dir), requestedEvidenceDir);
     if (overlapReason) {
@@ -375,6 +381,10 @@ const authPassword = `e2e-admin-${randomBytes(8).toString('hex')}`;
 
 const SECRETS = [
   'verify-mock-qishui',
+  'verify-mock-netease',
+  'verify-mock-qq',
+  'verify-mock-spotify',
+  'verify-mock-spotify-refresh',
   'verify-mock-dev-token',
   'verify-mock-user-token',
   'verify-pass-123',
@@ -817,6 +827,54 @@ try {
   await runPhase('auth', {
     url: authInstance.url,
     authPassword,
+    chromiumPath: opts.chromium || null
+  });
+
+  const v21Instance = await launchInstance(
+    'v21',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      v21DataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(v21DataDir, 'master.key'),
+      '--multi-platform',
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    v21DataDir
+  );
+
+  await runPhase('v21', {
+    url: v21Instance.url,
+    dbPath: v21Instance.dbPath,
+    chromiumPath: opts.chromium || null
+  });
+
+  const antibanInstance = await launchInstance(
+    'antiban',
+    [
+      '--port',
+      '0',
+      '--data-dir',
+      antibanDataDir,
+      '--evidence-dir',
+      evidenceDir,
+      '--master-key-file',
+      join(antibanDataDir, 'master.key'),
+      '--antiban-demo',
+      '--timeout-ms',
+      String(opts.launchTimeoutMs)
+    ],
+    antibanDataDir
+  );
+
+  await runPhase('antiban', {
+    url: antibanInstance.url,
+    dbPath: antibanInstance.dbPath,
     chromiumPath: opts.chromium || null
   });
 

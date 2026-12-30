@@ -15,6 +15,8 @@ function parseArgs(argv) {
     withAuth: false,
     password: '',
     seedDemo: true,
+    multiPlatform: false,
+    antibanDemo: false,
     masterKeyFile: '',
     logRequests: true
   };
@@ -29,6 +31,8 @@ function parseArgs(argv) {
     else if (arg === '--with-auth') opts.withAuth = true;
     else if (arg === '--password') opts.password = argv[++i] ?? '';
     else if (arg === '--no-seed') opts.seedDemo = false;
+    else if (arg === '--multi-platform') opts.multiPlatform = true;
+    else if (arg === '--antiban-demo') opts.antibanDemo = true;
     else if (arg === '--no-log') opts.logRequests = false;
   }
   return opts;
@@ -38,15 +42,21 @@ const opts = parseArgs(process.argv.slice(2));
 const repoRoot = process.cwd();
 const coreUrl = pathToFileURL(resolve(repoRoot, 'dist/packages/core/src/index.js')).href;
 const serverUrl = pathToFileURL(resolve(repoRoot, 'dist/packages/server/src/server.js')).href;
+const appleProtocolUrl = pathToFileURL(
+  resolve(repoRoot, 'dist/packages/adapters/apple-music/src/protocol.js')
+).href;
 
 const {
   AesGcmSecretCipher,
   DefaultTrackResolver,
   OpenSourceEntitlementGate,
+  RateLimitedError,
   SqliteVaultStore,
-  SyncPipeline
+  SyncPipeline,
+  ValidationError
 } = await import(coreUrl);
 const { createServer } = await import(serverUrl);
+const { buildCatalogHeaders, buildHeaders } = await import(appleProtocolUrl);
 
 const dataDir = resolve(opts.dataDir);
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -145,6 +155,26 @@ const mockCatalog = [
 
 // Seam 5 要求每条目录候选都带 platform 字段。
 const toCatalogTrack = (item) => ({ platform: 'apple_music', ...item });
+const antibanStats = {
+  appleSearchCalls: 0,
+  spotifySearchCalls: 0,
+  spotifyAddedIds: [],
+  catalogHeaderKeys: Object.keys(
+    buildCatalogHeaders({
+      developerToken: 'verify-mock-dev-token',
+      origin: 'https://music.apple.com'
+    })
+  ),
+  personalHeaderKeys: Object.keys(
+    buildHeaders({
+      developerToken: 'verify-mock-dev-token',
+      mediaUserToken: 'verify-mock-user-token',
+      storefront: 'cn',
+      origin: 'https://music.apple.com',
+      apiBaseUrl: 'https://amp-api.music.apple.com'
+    })
+  )
+};
 
 const mockAppleMusicAdapter = {
   id: 'apple_music',
@@ -152,6 +182,10 @@ const mockAppleMusicAdapter = {
     return { valid: true, accountLabel: 'Apple Music 验证账号', expiresAt: null };
   },
   async searchCatalog(_account, query) {
+    antibanStats.appleSearchCalls += 1;
+    if (opts.antibanDemo) {
+      throw new RateLimitedError(60_000, 'apple 429 cooldown');
+    }
     const q = String(query ?? '').trim().toLowerCase();
     if (!q) return mockCatalog.slice(0, 3).map(toCatalogTrack);
     const tokens = q.split(/\s+/).filter(Boolean);
@@ -172,6 +206,73 @@ const mockAppleMusicAdapter = {
   async addToLibrary(_account, catalogTrackId) {
     const alreadyPresent = savedLibraryIds.has(catalogTrackId);
     savedLibraryIds.add(catalogTrackId);
+    return { added: !alreadyPresent, alreadyPresent, catalogTrackId };
+  }
+};
+
+const mockSpotifySavedIds = new Set();
+const mockSpotifyCatalog = [
+  {
+    platform: 'spotify',
+    catalogTrackId: 'sp-1001',
+    title: '晴天',
+    artist: '周杰伦',
+    album: '叶惠美',
+    releaseYear: 2003,
+    isrc: 'TWK970300101',
+    artworkUrl: null,
+    url: 'https://open.spotify.com/track/sp-1001',
+    variantKind: 'original'
+  },
+  {
+    platform: 'spotify',
+    catalogTrackId: 'sp-bad-400',
+    title: '单曲异常测试',
+    artist: '测试歌手',
+    album: '测试专辑',
+    releaseYear: 2024,
+    isrc: 'XXBAD2400400',
+    artworkUrl: null,
+    url: 'https://open.spotify.com/track/sp-bad-400',
+    variantKind: 'original'
+  },
+  {
+    platform: 'spotify',
+    catalogTrackId: 'sp-1002',
+    title: '稻香',
+    artist: '周杰伦',
+    album: '魔杰座',
+    releaseYear: 2008,
+    isrc: 'TWK970800102',
+    artworkUrl: null,
+    url: 'https://open.spotify.com/track/sp-1002',
+    variantKind: 'original'
+  }
+];
+
+const mockSpotifyAdapter = {
+  id: 'spotify',
+  async checkAuth() {
+    return { valid: true, accountLabel: 'Spotify 验证账号', expiresAt: null };
+  },
+  async searchCatalog(_account, query) {
+    antibanStats.spotifySearchCalls += 1;
+    const q = String(query ?? '').trim().toLowerCase();
+    if (!q) return mockSpotifyCatalog.map((item) => ({ ...item }));
+    const matches = mockSpotifyCatalog.filter((item) =>
+      `${item.title} ${item.artist} ${item.album ?? ''}`.toLowerCase().includes(q)
+    );
+    return (matches.length > 0 ? matches : mockSpotifyCatalog).map((item) => ({ ...item }));
+  },
+  async addToLibrary(_account, catalogTrackId) {
+    if (opts.antibanDemo && catalogTrackId === 'sp-bad-400') {
+      throw new ValidationError('目标平台暂时无法收录该曲目 (400)');
+    }
+    const alreadyPresent = mockSpotifySavedIds.has(catalogTrackId);
+    mockSpotifySavedIds.add(catalogTrackId);
+    if (!alreadyPresent) {
+      antibanStats.spotifyAddedIds.push(catalogTrackId);
+    }
     return { added: !alreadyPresent, alreadyPresent, catalogTrackId };
   }
 };
@@ -209,12 +310,64 @@ const MOCK_LIKED_ITEMS = [
   }
 ];
 
+const ANTIBAN_MOCK_LIKED_ITEMS = [
+  {
+    platform: 'qishui',
+    platformTrackId: 'qs-ab-1001',
+    title: '晴天',
+    artist: '周杰伦',
+    album: '叶惠美',
+    isrc: 'TWK970300101',
+    durationMs: 269_000,
+    url: 'https://qishui.example/track/ab-qingtian',
+    artworkUrl: null,
+    collectedAt: null,
+    releaseYear: 2003,
+    hintVariantKind: 'original'
+  },
+  {
+    platform: 'qishui',
+    platformTrackId: 'qs-ab-bad-400',
+    title: '单曲异常测试',
+    artist: '测试歌手',
+    album: '测试专辑',
+    isrc: 'XXBAD2400400',
+    durationMs: 180_000,
+    url: 'https://qishui.example/track/ab-bad-400',
+    artworkUrl: null,
+    collectedAt: null,
+    releaseYear: 2024,
+    hintVariantKind: 'original'
+  },
+  {
+    platform: 'qishui',
+    platformTrackId: 'qs-ab-1002',
+    title: '稻香',
+    artist: '周杰伦',
+    album: '魔杰座',
+    isrc: 'TWK970800102',
+    durationMs: 223_000,
+    url: 'https://qishui.example/track/ab-daoxiang',
+    artworkUrl: null,
+    collectedAt: null,
+    releaseYear: 2008,
+    hintVariantKind: 'original'
+  }
+];
+
 const mockQishuiAdapter = {
   id: 'qishui',
   async checkAuth() {
     return { valid: true, accountLabel: '汽水验证账号', expiresAt: null };
   },
   async fetchLikesSince() {
+    if (opts.antibanDemo) {
+      return {
+        items: ANTIBAN_MOCK_LIKED_ITEMS.map((item) => ({ ...item })),
+        nextCursor: 'antiban-cursor-after',
+        hasMore: false
+      };
+    }
     return { items: MOCK_LIKED_ITEMS.map((item) => ({ ...item })), nextCursor: null, hasMore: false };
   },
   async fetchAllLikesPaged(_account, page) {
@@ -225,6 +378,22 @@ const mockQishuiAdapter = {
   }
 };
 
+const createEmptySourceAdapter = (id, label) => ({
+  id,
+  async checkAuth() {
+    return { valid: true, accountLabel: label, expiresAt: null };
+  },
+  async fetchLikesSince() {
+    return { items: [], nextCursor: null, hasMore: false };
+  },
+  async fetchAllLikesPaged() {
+    return { items: [], nextCursor: null, hasMore: false };
+  }
+});
+
+const mockNeteaseAdapter = createEmptySourceAdapter('netease', '网易云验证账号');
+const mockQqAdapter = createEmptySourceAdapter('qq', 'QQ 音乐验证账号');
+
 function seedDemoData() {
   const now = Date.now();
   vaultStore.saveAccount({
@@ -232,7 +401,7 @@ function seedDemoData() {
     platform: 'qishui',
     status: 'connected',
     plaintextCredentials: JSON.stringify({ sessionId: 'verify-mock-qishui' }),
-    cursor: 'demo-cursor-1',
+    cursor: opts.antibanDemo ? 'antiban-cursor-before' : 'demo-cursor-1',
     lastVerifiedAt: now,
     now
   });
@@ -249,6 +418,40 @@ function seedDemoData() {
     lastVerifiedAt: now,
     now
   });
+  if (opts.multiPlatform || opts.antibanDemo) {
+    vaultStore.saveAccount({
+      userId: defaultUserId,
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({
+        accessToken: 'verify-mock-spotify',
+        refreshToken: 'verify-mock-spotify-refresh'
+      }),
+      cursor: null,
+      lastVerifiedAt: now,
+      now
+    });
+  }
+  if (opts.multiPlatform) {
+    vaultStore.saveAccount({
+      userId: defaultUserId,
+      platform: 'netease',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ cookie: 'verify-mock-netease' }),
+      cursor: 'netease-cursor-1',
+      lastVerifiedAt: now,
+      now
+    });
+    vaultStore.saveAccount({
+      userId: defaultUserId,
+      platform: 'qq',
+      status: 'connected',
+      plaintextCredentials: JSON.stringify({ cookie: 'verify-mock-qq' }),
+      cursor: 'qq-cursor-1',
+      lastVerifiedAt: now,
+      now
+    });
+  }
 
   const tracks = [
     {
@@ -374,12 +577,24 @@ const seedIds = opts.seedDemo ? seedDemoData() : {};
 
 const trackResolver = new DefaultTrackResolver({ vaultStore });
 const entitlementGate = new OpenSourceEntitlementGate();
-const targetAdapters = {
-  apple_music: mockAppleMusicAdapter
-};
-const sourceAdapters = {
-  qishui: mockQishuiAdapter
-};
+const targetAdapters =
+  opts.multiPlatform || opts.antibanDemo
+    ? {
+        apple_music: mockAppleMusicAdapter,
+        spotify: mockSpotifyAdapter
+      }
+    : {
+        apple_music: mockAppleMusicAdapter
+      };
+const sourceAdapters = opts.multiPlatform
+  ? {
+      qishui: mockQishuiAdapter,
+      netease: mockNeteaseAdapter,
+      qq: mockQqAdapter
+    }
+  : {
+      qishui: mockQishuiAdapter
+    };
 const syncPipeline = new SyncPipeline({
   vaultStore,
   trackResolver,
@@ -404,6 +619,11 @@ const app = createServer({
     cookieSecure: false
   }
 });
+
+if (opts.antibanDemo) {
+  // 仅在隔离 mock 边界暴露非敏感计数与请求头键名，供 E2E 验证防封号契约。
+  app.get('/__verify/antiban-stats', async () => antibanStats);
+}
 
 const shutdown = async () => {
   try {
