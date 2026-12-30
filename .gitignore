@@ -9,4 +9,7 @@ selftest-report.json
 *.log
 *.jar
 formal/states/
+reports/mutation/
+.stryker-tmp/
+stryker-incremental.json
 .DS_Store

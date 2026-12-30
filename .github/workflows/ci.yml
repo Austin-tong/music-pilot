@@ -37,8 +37,50 @@ jobs:
       - name: 编译构建
         run: npm run build
 
-      - name: Vitest 单元、持久化与性能基准测试
-        run: npm test -- --no-file-parallelism
+      - name: Vitest 单元、持久化与性能基准测试（含防静默空跑校验）
+        run: |
+          set -euo pipefail
+          REPORT_FILE="$(mktemp)"
+          trap 'rm -f "$REPORT_FILE"' EXIT
+          npm test -- --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$REPORT_FILE"
+          node -e "
+            const fs = require('node:fs');
+            const reportPath = process.argv[1];
+            const minPassed = 400;
+            if (!fs.existsSync(reportPath)) {
+              console.error('FAIL [vitest guard]: 未产出 JSON 测试报告');
+              process.exit(1);
+            }
+            const raw = fs.readFileSync(reportPath, 'utf8');
+            if (!raw.trim()) {
+              console.error('FAIL [vitest guard]: JSON 测试报告为空');
+              process.exit(1);
+            }
+            const report = JSON.parse(raw);
+            const passed = Number(report.numPassedTests ?? 0);
+            const failed = Number(report.numFailedTests ?? 0);
+            const failedSuites = Number(report.numFailedTestSuites ?? 0);
+            const pending = Number(report.numPendingTests ?? 0);
+            const todo = Number(report.numTodoTests ?? 0);
+            const total = Number(report.numTotalTests ?? 0);
+            if (report.success !== true) {
+              console.error('FAIL [vitest guard]: report.success !== true');
+              process.exit(1);
+            }
+            if (passed < minPassed || total === 0) {
+              console.error(\`FAIL [vitest guard]: 实际通过测试数 \${passed} < \${minPassed}（总计 \${total}）\`);
+              process.exit(1);
+            }
+            if (failed !== 0 || failedSuites !== 0) {
+              console.error(\`FAIL [vitest guard]: 存在失败测试（failed=\${failed}, failedSuites=\${failedSuites}）\`);
+              process.exit(1);
+            }
+            if (pending !== 0 || todo !== 0) {
+              console.error(\`FAIL [vitest guard]: 存在非预期跳过/待办测试（pending=\${pending}, todo=\${todo}）\`);
+              process.exit(1);
+            }
+            console.log(\`OK [vitest guard]: passed=\${passed}, total=\${total}, failed=\${failed}, skipped=\${pending}, todo=\${todo}\`);
+          " "$REPORT_FILE"
 
   docker-smoke:
     name: docker-smoke（单容器构建 / 鉴权 / 重启持久化冒烟）
