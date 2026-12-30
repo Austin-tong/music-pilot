@@ -15,6 +15,7 @@ import type {
   SourcePlatformId,
   SpotifyOAuthCallbackResponse,
   SpotifyOAuthStartResponse,
+  SpotifyWebLoginResponse,
   SyncEvent,
   SyncStatus,
   TargetPlatformAlias,
@@ -370,6 +371,29 @@ export class MusicPilotApi {
       method: 'POST',
       body: JSON.stringify({})
     });
+  }
+
+  /** 启动 Spotify 一键网页登录（拉起本机持久化浏览器，响应绝不回传任何 Token）。 */
+  startSpotifyWebLogin(): Promise<SpotifyWebLoginResponse> {
+    return this.request<SpotifyWebLoginResponse>('/v1/connections/spotify/web-login/start', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+  }
+
+  pollSpotifyWebLogin(sessionId: string): Promise<SpotifyWebLoginResponse> {
+    return this.request<SpotifyWebLoginResponse>(
+      `/v1/connections/spotify/web-login/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  cancelSpotifyWebLogin(sessionId: string): Promise<SpotifyWebLoginResponse & { ok: boolean }> {
+    return this.request<SpotifyWebLoginResponse & { ok: boolean }>(
+      `/v1/connections/spotify/web-login/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE'
+      }
+    );
   }
 
   startQqWebLogin(): Promise<WebLoginResponse> {

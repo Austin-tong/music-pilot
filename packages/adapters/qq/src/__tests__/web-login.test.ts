@@ -203,7 +203,7 @@ describe('QqMusicWebLoginManager', () => {
     expect(onConfirmed).not.toHaveBeenCalled();
   });
 
-  it('checkAuth 抛错时对外消息严格脱敏，不泄露 Cookie 或原始错误', async () => {
+  it('checkAuth 抛错时不早退、不关闭浏览器，且对外消息严格脱敏', async () => {
     const ws = new FakeCdpWebSocket();
     const browser = createFakeBrowserHandle();
 
@@ -230,9 +230,210 @@ describe('QqMusicWebLoginManager', () => {
     });
 
     await vi.waitFor(() => {
-      expect(manager.getSession('u1', started.sessionId)?.status).toBe('failed');
+      const state = manager.getSession('u1', started.sessionId);
+      expect(state?.status).toBe('waiting');
+      expect(state?.message).toContain('暂未通过');
     });
     const state = manager.getSession('u1', started.sessionId);
     expect(JSON.stringify(state)).not.toContain('LEAKED_QQ_KEY_123');
+    expect(browser.closeCalls).toBe(0);
+  });
+
+  it('先捕获失效旧 Cookie 不早退、同凭证不重复校验，Cookie 更新后自动重校并连接', async () => {
+    const ws = new FakeCdpWebSocket();
+    const browser = createFakeBrowserHandle();
+    const onConfirmed = vi.fn(() => Promise.resolve(true));
+    const checkAuth = vi.fn((creds: { uin: string; qmKeyst: string }) =>
+      Promise.resolve(
+        creds.qmKeyst === 'STALE_KEY'
+          ? {
+              valid: false,
+              accountLabel: null,
+              expiresAt: null,
+              reason: 'QQ 音乐授权已失效，请重新连接'
+            }
+          : { valid: true, accountLabel: 'QQ测试用户', expiresAt: null }
+      )
+    );
+
+    const manager = new QqMusicWebLoginManager({
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () => Promise.resolve(browser),
+      createWebSocket: () => ws,
+      checkAuth,
+      onConfirmed
+    });
+
+    const started = await manager.startSession('u1');
+    ws.emitOpen();
+
+    const emitCookie = (requestId: string, cookie: string): void => {
+      ws.emitMessage({
+        method: 'Network.requestWillBeSent',
+        params: {
+          requestId,
+          request: {
+            url: 'https://u.y.qq.com/cgi-bin/musicu.fcg',
+            headers: { Cookie: cookie }
+          }
+        }
+      });
+    };
+
+    emitCookie('r1', 'uin=o0012345; qm_keyst=STALE_KEY');
+
+    await vi.waitFor(() => {
+      expect(checkAuth).toHaveBeenCalledTimes(1);
+    });
+    const waitingState = manager.getSession('u1', started.sessionId);
+    expect(waitingState?.status).toBe('waiting');
+    expect(waitingState?.message).toContain('QQ 音乐授权已失效，请重新连接');
+    expect(browser.closeCalls).toBe(0);
+    expect(onConfirmed).not.toHaveBeenCalled();
+
+    // 同一份失效凭证再次出现：不得重复校验
+    emitCookie('r2', 'uin=o0012345; qm_keyst=STALE_KEY');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(checkAuth).toHaveBeenCalledTimes(1);
+
+    // 用户完成登录后 Cookie 变化：自动重新校验并连接
+    emitCookie('r3', 'uin=o0012345; qm_keyst=FRESH_KEY');
+    await vi.waitFor(() => {
+      expect(manager.getSession('u1', started.sessionId)?.status).toBe('confirmed');
+    });
+    expect(checkAuth).toHaveBeenCalledTimes(2);
+    expect(onConfirmed).toHaveBeenCalledTimes(1);
+    const confirmedState = manager.getSession('u1', started.sessionId);
+    expect(JSON.stringify(confirmedState)).not.toContain('FRESH_KEY');
+    expect(JSON.stringify(confirmedState)).not.toContain('STALE_KEY');
+    expect(browser.closeCalls).toBe(1);
+  });
+
+  it('checkAuth 校验期间浏览器窗口关闭且最终校验无效时，立即收敛 expired 并清理资源', async () => {
+    const ws = new FakeCdpWebSocket();
+    const browser = createFakeBrowserHandle();
+    const onConfirmed = vi.fn(() => Promise.resolve(true));
+    let enteredCheck!: () => void;
+    let releaseCheck!: () => void;
+    const checkEntered = new Promise<void>((resolveEnter) => {
+      enteredCheck = resolveEnter;
+    });
+    const checkGate = new Promise<void>((resolveRelease) => {
+      releaseCheck = resolveRelease;
+    });
+
+    const manager = new QqMusicWebLoginManager({
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () => Promise.resolve(browser),
+      createWebSocket: () => ws,
+      checkAuth: async () => {
+        enteredCheck();
+        await checkGate;
+        return {
+          valid: false,
+          accountLabel: null,
+          expiresAt: null,
+          reason: 'QQ 音乐授权已失效，请重新连接'
+        };
+      },
+      onConfirmed
+    });
+
+    const started = await manager.startSession('u1');
+    ws.emitOpen();
+    ws.emitMessage({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r1',
+        request: {
+          url: 'https://u.y.qq.com/cgi-bin/musicu.fcg',
+          headers: { Cookie: 'uin=o0012345; qm_keyst=INVALID_WHILE_CLOSING' }
+        }
+      }
+    });
+
+    await checkEntered;
+    // 校验尚未结束时用户关闭浏览器窗口
+    ws.close();
+    releaseCheck();
+
+    await vi.waitFor(() => {
+      expect(manager.getSession('u1', started.sessionId)?.status).toBe('expired');
+    });
+    const state = manager.getSession('u1', started.sessionId);
+    expect(state?.message).toContain('浏览器窗口已关闭，登录尚未完成');
+    expect(state?.message).toContain('QQ 音乐授权已失效，请重新连接');
+    expect(onConfirmed).not.toHaveBeenCalled();
+    expect(browser.closeCalls).toBe(1);
+  });
+
+  it('checkAuth 上游临时抛错不永久拉黑指纹，退避冷却后上游恢复可自动重校并连接', async () => {
+    let nowMs = 10_000;
+    let shouldFail = true;
+    const ws = new FakeCdpWebSocket();
+    const browser = createFakeBrowserHandle();
+    const onConfirmed = vi.fn(() => Promise.resolve(true));
+    const checkAuth = vi.fn(() => {
+      if (shouldFail) {
+        return Promise.reject(new Error('HTTP 503 temporary upstream failure'));
+      }
+      return Promise.resolve({
+        valid: true,
+        accountLabel: 'RecoveredUser',
+        expiresAt: null
+      });
+    });
+
+    const manager = new QqMusicWebLoginManager({
+      detectBrowser: () => '/fake/chrome',
+      launchBrowser: () => Promise.resolve(browser),
+      createWebSocket: () => ws,
+      now: () => nowMs,
+      checkAuth,
+      onConfirmed
+    });
+
+    const started = await manager.startSession('u1');
+    ws.emitOpen();
+
+    const emitCookie = (requestId: string): void => {
+      ws.emitMessage({
+        method: 'Network.requestWillBeSent',
+        params: {
+          requestId,
+          request: {
+            url: 'https://u.y.qq.com/cgi-bin/musicu.fcg',
+            headers: { Cookie: 'uin=o0012345; qm_keyst=VALID_TEMP_ERR_KEY' }
+          }
+        }
+      });
+    };
+
+    emitCookie('r1');
+    await vi.waitFor(() => {
+      expect(checkAuth).toHaveBeenCalledTimes(1);
+      expect(manager.getSession('u1', started.sessionId)?.status).toBe('waiting');
+    });
+    expect(browser.closeCalls).toBe(0);
+
+    // 退避冷却期内重复出现同一 Cookie，不立即重打上游
+    nowMs += 1_000;
+    emitCookie('r2');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(checkAuth).toHaveBeenCalledTimes(1);
+
+    // 冷却期过后且上游恢复，同一份有效 Cookie 自动重校成功
+    shouldFail = false;
+    nowMs += 3_000;
+    emitCookie('r3');
+    await vi.waitFor(() => {
+      expect(manager.getSession('u1', started.sessionId)?.status).toBe('confirmed');
+    });
+    expect(checkAuth).toHaveBeenCalledTimes(2);
+    expect(onConfirmed).toHaveBeenCalledTimes(1);
+    const state = manager.getSession('u1', started.sessionId);
+    expect(state?.accountLabel).toBe('RecoveredUser');
+    expect(JSON.stringify(state)).not.toContain('VALID_TEMP_ERR_KEY');
+    expect(browser.closeCalls).toBe(1);
   });
 });

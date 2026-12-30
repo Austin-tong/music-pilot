@@ -80,6 +80,8 @@ export interface SyncEvent {
   id: string;
   userId: string;
   canonicalTrackId: string | null;
+  trackTitle?: string | null;
+  trackArtist?: string | null;
   sourcePlatform: PlatformId;
   targetPlatform: PlatformId | null;
   resolutionStage: ResolutionStage;

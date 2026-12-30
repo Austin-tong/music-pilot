@@ -9,10 +9,13 @@ import {
 } from '../../../core/src/index.js';
 import {
   DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
+  SPOTIFY_AUTH_MODE_WEB_SESSION,
+  isSpotifyWebSessionContext,
   parseSpotifyCredentials,
   serializeSpotifyCredentials,
+  type SpotifyAnyRequestContext,
   type SpotifyCredentials,
-  type SpotifyRequestContext
+  type SpotifyWebSessionCredentials
 } from './credentials.js';
 import { refreshSpotifyToken } from './oauth.js';
 import {
@@ -21,6 +24,10 @@ import {
   searchSpotifyCatalog,
   type SpotifyProtocolOptions
 } from './protocol.js';
+import {
+  SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE,
+  type SpotifyWebSessionRefresher
+} from './web-login.js';
 
 /**
  * 令牌自动刷新成功后的持久化回调。
@@ -46,22 +53,37 @@ export interface SpotifyTargetAdapterOptions extends SpotifyProtocolOptions {
   refreshLeewayMs?: number;
   /** 令牌自动刷新成功后的持久化回调。 */
   onCredentialsRefreshed?: SpotifyCredentialsRefreshedCallback;
+  /**
+   * 网页登录会话（`authMode: "web_session"`）的无头续期器。
+   * 未注入时，web_session 凭据到期即视为登录态失效并抛 AuthExpiredError，
+   * 绝不静默降级为 OAuth2 刷新（web_session 没有 refreshToken）。
+   */
+  webSessionRefresher?: SpotifyWebSessionRefresher;
   /** 可注入时钟函数（毫秒），便于确定性单测。 */
   now?: () => number;
 }
 
 interface RefreshedResult {
-  ctx: SpotifyRequestContext;
+  ctx: SpotifyAnyRequestContext;
   serialized: string;
   persisted: boolean;
 }
 
 /**
- * Spotify 官方 OAuth2 目标平台适配器。
+ * Spotify 官方目标平台适配器（双鉴权模式）。
+ *
+ * OAuth2 模式（默认，100% 向后兼容）：
  * - 支持 accessToken 临近过期主动刷新与 401 被动刷新（单次重试）。
- * - 同账户并发刷新互斥防抖，并在内存缓存已落盘的新上下文，防止错峰 401 或同批旧快照重复消费 refreshToken。
- * - 并发重连时拒绝旧刷新结果写入缓存，并支持显式 invalidateAccountCache。
- * - 严格只增不删、幂等写入，所有异常与日志绝不泄露任何凭据。
+ * - 同账户并发刷新互斥防抖，并在内存缓存已落盘的新上下文。
+ *
+ * 网页登录会话模式（`authMode: "web_session"`）：
+ * - 令牌由官方 Web Player 签发，没有 refreshToken；续期完全交给注入的
+ *   `webSessionRefresher`（无头持久化浏览器，免疫 TOTP 密钥轮换）。
+ * - 续期失败（sp_dc 失效 / 仅匿名 token / 超时）统一抛
+ *   `AuthExpiredError('spotify', 'Spotify 网页登录态已过期，请点击重新登录')`，
+ *   触发既有游标冻结与掉线提醒机制。
+ *
+ * 严格只增不删、幂等写入，所有异常与日志绝不泄露任何凭据。
  */
 export class SpotifyTargetAdapter implements TargetAdapter {
   readonly id: PlatformId = 'spotify';
@@ -69,7 +91,7 @@ export class SpotifyTargetAdapter implements TargetAdapter {
   private readonly refreshLeewayMs: number;
   private readonly now: () => number;
   private readonly inFlightRefreshes = new Map<string, Promise<RefreshedResult>>();
-  /** 键为 `${userId}:${accountId}:${refreshToken}:${accessToken}`，确保同 refreshToken 重连不会命中旧缓存。 */
+  /** 键为 `${userId}:${accountId}:<模式判别>:<accessToken>`，确保同快照重连不会命中旧缓存。 */
   private readonly refreshedContexts = new Map<string, RefreshedResult>();
 
   constructor(options: SpotifyTargetAdapterOptions = {}) {
@@ -94,24 +116,134 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     }
   }
 
-  private resolveContext(account: DecryptedPlatformAccount): SpotifyRequestContext {
+  private resolveContext(
+    account: DecryptedPlatformAccount
+  ): SpotifyAnyRequestContext {
     return parseSpotifyCredentials(account.credentials, {
       apiBaseUrl: this.options.defaultApiBaseUrl,
       accountsBaseUrl: this.options.defaultAccountsBaseUrl
     });
   }
 
-  private contextKey(account: DecryptedPlatformAccount, ctx: SpotifyRequestContext): string {
-    return `${account.userId}:${account.id}:${ctx.refreshToken}:${ctx.accessToken}`;
+  private contextKey(
+    account: DecryptedPlatformAccount,
+    ctx: SpotifyAnyRequestContext
+  ): string {
+    const discriminator = isSpotifyWebSessionContext(ctx)
+      ? `web:${ctx.clientToken ?? ''}:${ctx.spDc ?? ''}`
+      : `oauth:${ctx.refreshToken}`;
+    return `${account.userId}:${account.id}:${discriminator}:${ctx.accessToken}`;
   }
 
-  private isContextFresh(ctx: SpotifyRequestContext): boolean {
+  private isContextFresh(ctx: SpotifyAnyRequestContext): boolean {
     return ctx.expiresAt > this.now() + this.refreshLeewayMs;
+  }
+
+  private webSessionExpiredError(): AuthExpiredError {
+    return new AuthExpiredError('spotify', SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE);
+  }
+
+  private async refreshWebSessionContext(
+    account: DecryptedPlatformAccount,
+    currentCtx: Extract<SpotifyAnyRequestContext, { authMode: 'web_session' }>
+  ): Promise<RefreshedResult> {
+    const refresher = this.options.webSessionRefresher;
+    if (!refresher) {
+      throw this.webSessionExpiredError();
+    }
+
+    const refreshInput: Parameters<SpotifyWebSessionRefresher>[0] = {
+      userId: account.userId
+    };
+    if (currentCtx.spDc !== undefined) {
+      refreshInput.spDc = currentCtx.spDc;
+    }
+    if (currentCtx.market !== undefined) {
+      refreshInput.market = currentCtx.market;
+    }
+
+    const refreshed = await refresher(refreshInput);
+
+    const nextCtx: Extract<SpotifyAnyRequestContext, { authMode: 'web_session' }> =
+      {
+        authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+        accessToken: refreshed.accessToken,
+        expiresAt: refreshed.expiresAt,
+        apiBaseUrl: refreshed.apiBaseUrl
+      };
+    if (refreshed.clientToken !== undefined) {
+      nextCtx.clientToken = refreshed.clientToken;
+    }
+    if (refreshed.spDc !== undefined) {
+      nextCtx.spDc = refreshed.spDc;
+    }
+    const nextAppPlatform = refreshed.appPlatform ?? currentCtx.appPlatform;
+    if (nextAppPlatform !== undefined) {
+      nextCtx.appPlatform = nextAppPlatform;
+    }
+    const nextSpotifyAppVersion =
+      refreshed.spotifyAppVersion ?? currentCtx.spotifyAppVersion;
+    if (nextSpotifyAppVersion !== undefined) {
+      nextCtx.spotifyAppVersion = nextSpotifyAppVersion;
+    }
+    const nextPathfinderHashes =
+      refreshed.pathfinderHashes ?? currentCtx.pathfinderHashes;
+    if (nextPathfinderHashes !== undefined) {
+      nextCtx.pathfinderHashes = nextPathfinderHashes;
+    }
+    const nextMarket = refreshed.market ?? currentCtx.market;
+    if (nextMarket !== undefined) {
+      nextCtx.market = nextMarket;
+    }
+    if (currentCtx.platformAccountIdentity !== undefined) {
+      nextCtx.platformAccountIdentity = currentCtx.platformAccountIdentity;
+    }
+
+    const persistedPayload: SpotifyWebSessionCredentials = {
+      authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+      accessToken: nextCtx.accessToken,
+      expiresAt: nextCtx.expiresAt
+    };
+    if (nextCtx.clientToken !== undefined) {
+      persistedPayload.clientToken = nextCtx.clientToken;
+    }
+    if (nextCtx.spDc !== undefined) {
+      persistedPayload.spDc = nextCtx.spDc;
+    }
+    if (nextCtx.market !== undefined) {
+      persistedPayload.market = nextCtx.market;
+    }
+    if (nextCtx.appPlatform !== undefined) {
+      persistedPayload.appPlatform = nextCtx.appPlatform;
+    }
+    if (nextCtx.spotifyAppVersion !== undefined) {
+      persistedPayload.spotifyAppVersion = nextCtx.spotifyAppVersion;
+    }
+    if (nextCtx.pathfinderHashes !== undefined) {
+      persistedPayload.pathfinderHashes = nextCtx.pathfinderHashes;
+    }
+    persistedPayload.apiBaseUrl = nextCtx.apiBaseUrl;
+    // 令牌轮换属于同账号续期，必须透传身份摘要以免后续换绑误判为「换账号」
+    if (nextCtx.platformAccountIdentity !== undefined) {
+      persistedPayload.platformAccountIdentity = nextCtx.platformAccountIdentity;
+    }
+
+    const serialized = serializeSpotifyCredentials(persistedPayload);
+    const callbackResult = await this.options.onCredentialsRefreshed?.(
+      account,
+      serialized,
+      nextCtx.expiresAt
+    );
+    return {
+      ctx: nextCtx,
+      serialized,
+      persisted: callbackResult !== false
+    };
   }
 
   private async refreshContext(
     account: DecryptedPlatformAccount,
-    currentCtx: SpotifyRequestContext,
+    currentCtx: SpotifyAnyRequestContext,
     cacheKey: string
   ): Promise<RefreshedResult> {
     const cached = this.refreshedContexts.get(cacheKey);
@@ -129,6 +261,17 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     }
 
     const work = (async (): Promise<RefreshedResult> => {
+      if (isSpotifyWebSessionContext(currentCtx)) {
+        const webResult = await this.refreshWebSessionContext(
+          account,
+          currentCtx
+        );
+        if (webResult.persisted) {
+          this.refreshedContexts.set(cacheKey, webResult);
+        }
+        return webResult;
+      }
+
       const tokenResult = await refreshSpotifyToken({
         clientId: currentCtx.clientId,
         clientSecret: currentCtx.clientSecret,
@@ -140,7 +283,7 @@ export class SpotifyTargetAdapter implements TargetAdapter {
       });
 
       const nextRefreshToken = tokenResult.refreshToken ?? currentCtx.refreshToken;
-      const nextCtx: SpotifyRequestContext = {
+      const nextCtx = {
         ...currentCtx,
         accessToken: tokenResult.accessToken,
         refreshToken: nextRefreshToken,
@@ -184,11 +327,9 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     }
   }
 
-  private async ensureFreshContext(
-    account: DecryptedPlatformAccount
-  ): Promise<{
+  private async ensureFreshContext(account: DecryptedPlatformAccount): Promise<{
     baseKey: string;
-    ctx: SpotifyRequestContext;
+    ctx: SpotifyAnyRequestContext;
     refreshed: boolean;
     updatedCredentials?: string;
   }> {
@@ -218,7 +359,7 @@ export class SpotifyTargetAdapter implements TargetAdapter {
 
   private async withAutoRefresh<T>(
     account: DecryptedPlatformAccount,
-    operation: (ctx: SpotifyRequestContext) => Promise<T>
+    operation: (ctx: SpotifyAnyRequestContext) => Promise<T>
   ): Promise<T> {
     const { baseKey, ctx, refreshed } = await this.ensureFreshContext(account);
     try {
@@ -238,7 +379,7 @@ export class SpotifyTargetAdapter implements TargetAdapter {
         return operation(cached.ctx);
       }
 
-      // 若之前使用的正是缓存令牌却仍 401，清除过期缓存并基于其最新 refreshToken 刷新一次
+      // 若之前使用的正是缓存令牌却仍 401，清除过期缓存并基于其最新凭据刷新一次
       if (cached && cached.ctx.accessToken === ctx.accessToken) {
         this.refreshedContexts.delete(baseKey);
       }
@@ -256,7 +397,7 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     account: DecryptedPlatformAccount
   ): Promise<SpotifyAuthCheckWithRefreshResult> {
     let baseKey: string;
-    let currentCtx: SpotifyRequestContext;
+    let currentCtx: SpotifyAnyRequestContext;
     let refreshed: boolean;
     let updatedCredentials: string | undefined;
 
@@ -272,7 +413,9 @@ export class SpotifyTargetAdapter implements TargetAdapter {
           valid: false,
           accountLabel: null,
           expiresAt: null,
-          reason: 'Spotify 刷新令牌已失效，请重新授权连接'
+          reason: isSpotifyWebSessionContext(this.resolveContextSafely(account))
+            ? SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE
+            : 'Spotify 刷新令牌已失效，请重新授权连接'
         };
       }
       throw error;
@@ -311,7 +454,9 @@ export class SpotifyTargetAdapter implements TargetAdapter {
           valid: false,
           accountLabel: null,
           expiresAt: null,
-          reason: 'Spotify 刷新令牌已失效，请重新授权连接'
+          reason: isSpotifyWebSessionContext(currentCtx)
+            ? SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE
+            : 'Spotify 刷新令牌已失效，请重新授权连接'
         };
       }
       throw error;
@@ -323,6 +468,13 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     return shouldReturnUpdated
       ? { ...retryCheck, updatedCredentials: nextResult.serialized }
       : retryCheck;
+  }
+
+  /** 解析失败时返回 null（避免在错误处理路径上二次抛出）。 */
+  private resolveContextSafely(
+    account: DecryptedPlatformAccount
+  ): SpotifyAnyRequestContext {
+    return this.resolveContext(account);
   }
 
   async checkAuth(account: DecryptedPlatformAccount): Promise<AuthCheckResult> {

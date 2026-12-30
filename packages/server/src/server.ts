@@ -67,12 +67,14 @@ import {
 import {
   DEFAULT_SPOTIFY_REFRESH_LEEWAY_MS,
   SpotifyTargetAdapter,
+  SpotifyWebLoginManager,
   buildSpotifyAuthUrl,
   createSpotifyPkcePair,
   exchangeSpotifyCode,
   refreshSpotifyToken,
   serializeSpotifyCredentials,
-  type SpotifyFetch
+  type SpotifyFetch,
+  type SpotifyWebSessionCredentials
 } from '../../adapters/spotify/src/index.js';
 import {
   createAuthController,
@@ -129,6 +131,8 @@ export interface ServerDependencies {
   neteaseSourceAdapter?: NeteaseSourceAdapter;
   neteaseWebLoginManager?: NeteaseWebLoginManager;
   spotifyOauthFetch?: SpotifyFetch;
+  /** 可选注入 Spotify 一键网页登录管理器（单测/自定义 dataDir 时使用）。 */
+  spotifyWebLoginManager?: SpotifyWebLoginManager;
   appleMusicWebLoginManager?: AppleMusicWebLoginManager;
   llmGatewayController?: HotReloadLlmGatewayController;
   syncScheduler?: SyncScheduler;
@@ -558,6 +562,23 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       await appleMusicWebLoginManager.cancelUserSessions(userId);
     }
   };
+  const spotifyWebLoginSessions = new Map<string, string>();
+  const cancelSpotifyUserWebLogins = async (userId: string) => {
+    const ids: string[] = [];
+    for (const [sessionId, ownerId] of spotifyWebLoginSessions.entries()) {
+      if (ownerId === userId) {
+        ids.push(sessionId);
+        spotifyWebLoginSessions.delete(sessionId);
+      }
+    }
+    await Promise.all(
+      ids.map((id) => spotifyWebLoginManager.cancelSession(userId, id))
+    );
+    // 同时取消仍在启动中的会话（DELETE 可能发生在 startSession 的 await 期间）
+    if (typeof spotifyWebLoginManager.cancelUserSessions === 'function') {
+      await spotifyWebLoginManager.cancelUserSessions(userId);
+    }
+  };
   const resolveConnectedTargetPlatforms = (userId: string): PlatformId[] => {
     return deps.syncPipeline.listTargetPlatforms().filter((platform) => {
       const account = deps.vaultStore.getAccount(userId, platform);
@@ -847,6 +868,70 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         return true;
       }
     });
+  const spotifyWebLoginManager =
+    deps.spotifyWebLoginManager ??
+    new SpotifyWebLoginManager({
+      dataDir: deps.dataDir,
+      getAccountSnapshot: (userId) => {
+        const existing = deps.vaultStore.getAccount(userId, 'spotify');
+        if (!existing) {
+          return null;
+        }
+        return {
+          id: existing.id,
+          updatedAt: existing.updatedAt,
+          credentials: existing.credentials
+        };
+      },
+      onConfirmed: (
+        userId,
+        credentials: SpotifyWebSessionCredentials,
+        checkResult,
+        context
+      ) => {
+        if (!context.isStillActive()) {
+          return false;
+        }
+        const startEpoch = getPlatformEpoch(userId, 'spotify');
+        const latest = deps.vaultStore.getAccount(userId, 'spotify');
+        const initial = context.initialSnapshot;
+        const unchanged =
+          initial === null
+            ? latest === null
+            : latest !== null &&
+              latest.id === initial.id &&
+              latest.updatedAt === initial.updatedAt &&
+              latest.credentials === initial.credentials;
+        if (!unchanged) {
+          return false;
+        }
+        if (!isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
+          return false;
+        }
+        const now = Date.now();
+        const serialized = serializeSpotifyCredentials(credentials);
+        const webIdentity = computeTargetAccountIdentity('spotify', serialized, checkResult);
+        const saved = saveTargetAccountBinding(
+          {
+            id: latest?.id,
+            userId,
+            platform: 'spotify',
+            status: 'connected',
+            plaintextCredentials: withPlatformAccountIdentity(serialized, webIdentity),
+            cursor: latest?.cursor ?? null,
+            lastVerifiedAt: now,
+            now
+          },
+          shouldRotateTargetBindingId(latest, webIdentity)
+        );
+        bumpPlatformEpoch(userId, 'spotify');
+        const spotifyAdapter = targetAdapters.get('spotify');
+        if (spotifyAdapter instanceof SpotifyTargetAdapter) {
+          spotifyAdapter.invalidateAccountCache(userId, saved.id);
+        }
+        return true;
+      }
+    });
   const auth = createAuthController(deps.auth);
   const staticRoot =
     deps.staticDir === undefined
@@ -861,7 +946,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     await Promise.all([
       appleMusicWebLoginManager.closeAll(),
       qqWebLoginManager.closeAll(),
-      neteaseWebLoginManager.closeAll()
+      neteaseWebLoginManager.closeAll(),
+      spotifyWebLoginManager.closeAll()
     ]);
   });
 
@@ -2482,49 +2568,73 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     const keepCursor = latest && !switchedUser ? latest.cursor : null;
 
     const verifiedAt = Date.now();
-    let saved = deps.vaultStore.saveAccount({
-      id: latest?.id,
+    // 全程在内存中完成身份一致性校验与基线获取，绝不提前写入 SQLite
+    const candidateAccount: DecryptedPlatformAccount = {
+      id: latest?.id ?? 'probe',
+      userId,
+      platform: 'qq',
+      status: 'connected',
+      credentials: serializedCredentials,
+      cursor: keepCursor,
+      lastVerifiedAt: verifiedAt,
+      createdAt: latest?.createdAt ?? verifiedAt,
+      updatedAt: verifiedAt
+    };
+
+    let nextCursor = keepCursor;
+    let baselineEstablished = keepCursor !== null;
+    try {
+      if (keepCursor === null) {
+        const baseline = await qqSourceAdapter.fetchLikesSince(candidateAccount, null);
+        nextCursor = baseline.nextCursor;
+        baselineEstablished = true;
+      } else {
+        // 已有游标：仍需做一次身份一致性校验（防串号），但不推进游标、不回灌历史
+        await qqSourceAdapter.fetchLikesSince(candidateAccount, keepCursor);
+      }
+    } catch (error) {
+      // 身份不一致：上游「我喜欢」属于其他 uin，绝不能写入本次绑定（防串号）
+      if (error instanceof DomainError && error.code === 'ACCOUNT_MISMATCH') {
+        return sendError(
+          reply,
+          401,
+          'ACCOUNT_MISMATCH',
+          'QQ 音乐返回的账号标识与凭据不一致，已拒绝连接'
+        );
+      }
+      // 其他基线/身份校验拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
+    }
+
+    // 写库前最后复核连接代次与账号快照，防止并发 DELETE 或其他重连被覆盖
+    const finalLatest = deps.vaultStore.getAccount(userId, 'qq');
+    const finalSameSnapshot =
+      snapshot === null
+        ? finalLatest === null
+        : finalLatest !== null &&
+          finalLatest.id === snapshot.id &&
+          finalLatest.updatedAt === snapshot.updatedAt &&
+          finalLatest.credentials === snapshot.credentials;
+
+    if (!finalSameSnapshot || !isPlatformEpochUnchanged(userId, 'qq', startEpoch)) {
+      return sendError(
+        reply,
+        409,
+        'CONFLICT',
+        'QQ 音乐连接状态已变更（已断开或重新绑定），本次连接未保存'
+      );
+    }
+
+    const saved = deps.vaultStore.saveAccount({
+      id: finalLatest?.id,
       userId,
       platform: 'qq',
       status: 'connected',
       plaintextCredentials: serializedCredentials,
-      cursor: keepCursor,
+      cursor: nextCursor,
       lastVerifiedAt: verifiedAt,
       now: verifiedAt
     });
     bumpPlatformEpoch(userId, 'qq');
-
-    let baselineEstablished = keepCursor !== null;
-    if (!keepCursor) {
-      try {
-        const decrypted = deps.vaultStore.getAccount(userId, 'qq');
-        if (decrypted) {
-          const baseline = await qqSourceAdapter.fetchLikesSince(decrypted, null);
-          const afterBaseline = deps.vaultStore.getAccount(userId, 'qq');
-          if (
-            isPlatformEpochUnchanged(userId, 'qq', startEpoch + 1) &&
-            afterBaseline &&
-            afterBaseline.id === saved.id &&
-            afterBaseline.updatedAt === saved.updatedAt &&
-            afterBaseline.credentials === serializedCredentials
-          ) {
-            saved = deps.vaultStore.saveAccount({
-              id: saved.id,
-              userId,
-              platform: 'qq',
-              status: 'connected',
-              plaintextCredentials: serializedCredentials,
-              cursor: baseline.nextCursor,
-              lastVerifiedAt: verifiedAt,
-              now: verifiedAt
-            });
-            baselineEstablished = true;
-          }
-        }
-      } catch {
-        // 基线拉取失败不影响已成功建立的加密连接，后续调度器会继续执行 baseline-only
-      }
-    }
 
     deps.syncScheduler?.resumeSource('qq');
 
@@ -3966,6 +4076,7 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         return sendError(reply, 501, 'NOT_SUPPORTED', '当前存储后端不支持断开平台连接');
       }
       clearSpotifyUserMemorySessions(userId);
+      await cancelSpotifyUserWebLogins(userId);
       return reply.send({
         ok: true,
         disconnected: false,
@@ -3975,10 +4086,58 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const disconnected = deps.vaultStore.deleteAccount(userId, 'spotify');
     clearSpotifyUserMemorySessions(userId);
+    await cancelSpotifyUserWebLogins(userId);
     return reply.send({
       ok: true,
       disconnected,
       platform: 'spotify'
+    });
+  });
+
+  // 启动 Spotify 一键网页登录（拉起本机持久化浏览器并通过 CDP 捕获官方 Web Player 会话）
+  app.post('/v1/connections/spotify/web-login/start', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    // 首次 await 之前捕获代次；启动途中若发生 DELETE，启动完成后立即取消并返回取消态（严禁复活）
+    const startEpoch = getPlatformEpoch(userId, 'spotify');
+    const state = await spotifyWebLoginManager.startSession(userId);
+    if (!isPlatformEpochUnchanged(userId, 'spotify', startEpoch)) {
+      const cancelled = await spotifyWebLoginManager.cancelSession(userId, state.sessionId);
+      return reply.send(cancelled ?? { ...state, status: 'expired' });
+    }
+    spotifyWebLoginSessions.set(state.sessionId, userId);
+    return reply.send(state);
+  });
+
+  // 查询 Spotify 一键网页登录状态（绝不回传任何 Token / Cookie 原文）
+  app.get('/v1/connections/spotify/web-login/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = spotifyWebLoginManager.getSession(userId, params.sessionId);
+    if (!state) {
+      throw new NotFoundError('Spotify 网页登录会话不存在或已失效');
+    }
+    const account =
+      state.status === 'confirmed'
+        ? deps.vaultStore.getAccount(userId, 'spotify')
+        : null;
+    return reply.send({
+      ...state,
+      account: account ? toPublicConnection(account) : null
+    });
+  });
+
+  // 取消并关闭 Spotify 一键网页登录窗口（DELETE 幂等清理浏览器进程与定时器）
+  app.delete('/v1/connections/spotify/web-login/:sessionId', async (request, reply) => {
+    const userId = resolveUserId(request, defaultUserId);
+    const params = parseOrThrow(qrSessionIdParamsSchema.safeParse(request.params));
+    const state = await spotifyWebLoginManager.cancelSession(userId, params.sessionId);
+    spotifyWebLoginSessions.delete(params.sessionId);
+    if (!state) {
+      throw new NotFoundError('Spotify 网页登录会话不存在或已失效');
+    }
+    return reply.send({
+      ok: true,
+      ...state
     });
   });
 
