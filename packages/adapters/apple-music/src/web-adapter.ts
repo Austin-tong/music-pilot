@@ -74,6 +74,12 @@ export class AppleMusicWebAdapter implements TargetAdapter {
   ): Promise<TargetCatalogTrack[]> {
     const ctx = this.resolveContext(account);
     const cachedPublicToken = this.publicTokenRefresher.getCachedToken();
+    if (!cachedPublicToken && this.publicTokenRefresher.isInCooldown()) {
+      throw new DomainError(
+        'UPSTREAM_UNAVAILABLE',
+        'Apple Music 公开目录令牌刷新冷却中，请稍后重试'
+      );
+    }
     const initialToken = cachedPublicToken ?? ctx.developerToken;
 
     try {
@@ -107,6 +113,8 @@ export class AppleMusicWebAdapter implements TargetAdapter {
         );
       } catch (retryError) {
         if (retryError instanceof CatalogTokenRejectedError) {
+          // 重试拿到新令牌仍返回 401/403：清缓存、拉黑并进入冷却期
+          this.publicTokenRefresher.markRejected(refreshedToken, true);
           throw new DomainError(
             'UPSTREAM_UNAVAILABLE',
             'Apple Music 公开目录凭据刷新后仍暂不可用，请稍后重试'

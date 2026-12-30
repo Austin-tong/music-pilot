@@ -318,6 +318,8 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
       }
     }
 
+    // 推进时钟超出 403 触发的冷却期，继续验证 429 与 400
+    clock += 61_000;
     fetchMock.mockResolvedValueOnce(
       new Response(`rate limited ${DEV_TOKEN}`, {
         status: 429,
@@ -573,6 +575,313 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
     } finally {
       vault.close();
     }
+  });
+
+  it('回归(P1 ①): 刷新拒绝跨域 302 重定向且不发出外域请求；允许最多 2 跳同源重定向', async () => {
+    let clock = 1_700_000_000_000;
+    const validToken = makeJwt(Math.floor(clock / 1_000) + 86_400);
+    const calledUrls: string[] = [];
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      calledUrls.push(url);
+      expect(init?.redirect).toBe('manual');
+
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://outside.invalid/result' }
+          })
+        );
+      }
+      if (url.includes('outside.invalid')) {
+        return Promise.reject(new Error('禁止请求外域'));
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+
+    const refresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: fetchMock,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+
+    await expect(refresher.refresh()).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(calledUrls).toEqual([DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL]);
+    expect(refresher.isInCooldown()).toBe(true);
+
+    // 验证同源重定向最多 2 跳允许，且 JS 返回跨域 302 也被拒绝
+    clock += 61_000;
+    const sameOriginCalls: string[] = [];
+    const sameOriginFetch = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      sameOriginCalls.push(url);
+      expect(init?.redirect).toBe('manual');
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 302,
+            headers: { location: '/us/browse' }
+          })
+        );
+      }
+      if (url === 'https://music.apple.com/us/browse') {
+        return Promise.resolve(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://music.apple.com/us/home' }
+          })
+        );
+      }
+      if (url === 'https://music.apple.com/us/home') {
+        return Promise.resolve(
+          new Response('<script src="/assets/index~ok.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~ok.js') {
+        return Promise.resolve(
+          new Response(`const t="${validToken}";`, { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+
+    const okRefresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: sameOriginFetch,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    await expect(okRefresher.refresh()).resolves.toBe(validToken);
+    expect(sameOriginCalls).toEqual([
+      DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL,
+      'https://music.apple.com/us/browse',
+      'https://music.apple.com/us/home',
+      'https://music.apple.com/assets/index~ok.js'
+    ]);
+
+    // JS 跨域 302 被拒且不发出外域请求
+    const jsRedirectCalls: string[] = [];
+    const jsRedirectFetch = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      jsRedirectCalls.push(url);
+      expect(init?.redirect).toBe('manual');
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        return Promise.resolve(
+          new Response('<script src="/assets/index~redir.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~redir.js') {
+        return Promise.resolve(
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://outside.invalid/evil.js' }
+          })
+        );
+      }
+      return Promise.reject(new Error('禁止请求外域'));
+    });
+
+    const jsRefresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: jsRedirectFetch,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    await expect(jsRefresher.refresh()).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(jsRedirectCalls).toEqual([
+      DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL,
+      'https://music.apple.com/assets/index~redir.js'
+    ]);
+    expect(jsRefresher.isInCooldown()).toBe(true);
+
+    // 超过 2 跳同源重定向同样被拒绝
+    const tooManyHopsFetch = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: '/h1' } }));
+      }
+      if (url === 'https://music.apple.com/h1') {
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: '/h2' } }));
+      }
+      if (url === 'https://music.apple.com/h2') {
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: '/h3' } }));
+      }
+      return Promise.resolve(new Response('unexpected', { status: 200 }));
+    });
+    const hopRefresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: tooManyHopsFetch,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    await expect(hopRefresher.refresh()).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(hopRefresher.isInCooldown()).toBe(true);
+  });
+
+  it('回归(P1 ②): bundle 仅含被拒 B 时 5 次搜索仅触发 1 次抓取后冷却；含 [B, A] 时跳过 B 选 A；重试仍 401 进入冷却', async () => {
+    let clock = 1_700_000_000_000;
+    const tokenB = makeJwt(Math.floor(clock / 1_000) + 86_400);
+    const tokenA = makeJwt(Math.floor(clock / 1_000) + 86_400 * 2);
+    const tokenC = makeJwt(Math.floor(clock / 1_000) + 86_400 * 3);
+
+    // 场景 1：bundle 仅含被拒未过期的 B，5 次串行搜索只发 1 次 HTML + 1 次 JS + 1 次 catalog
+    let htmlCount = 0;
+    let jsCount = 0;
+    let catalogCount = 0;
+    const onlyBFetch = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        htmlCount += 1;
+        return Promise.resolve(
+          new Response('<script src="/assets/index~onlyb.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~onlyb.js') {
+        jsCount += 1;
+        return Promise.resolve(new Response(`const t="${tokenB}";`, { status: 200 }));
+      }
+      if (url.includes('/v1/catalog/')) {
+        catalogCount += 1;
+        return Promise.resolve(new Response('unauthorized', { status: 401 }));
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+    const onlyBRefresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: onlyBFetch,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    const onlyBAdapter = new AppleMusicWebAdapter({
+      fetchImpl: onlyBFetch,
+      publicTokenRefresher: onlyBRefresher,
+      now: () => clock
+    });
+    const accountB = makeAccount({ developerToken: tokenB });
+
+    for (let i = 0; i < 5; i++) {
+      await expect(onlyBAdapter.searchCatalog(accountB, '晴天')).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE'
+      });
+    }
+    expect(htmlCount).toBe(1);
+    expect(jsCount).toBe(1);
+    expect(catalogCount).toBe(1);
+    expect(onlyBRefresher.getCachedToken()).toBeNull();
+    expect(onlyBRefresher.isInCooldown()).toBe(true);
+
+    // 场景 2：bundle 含 [B, A] 且 B 被拒，自动跳过 B 选中 A 重试成功
+    const baFetch = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        return Promise.resolve(
+          new Response('<script src="/assets/index~ba.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~ba.js') {
+        return Promise.resolve(
+          new Response(`const oldT="${tokenB}";const newT="${tokenA}";`, { status: 200 })
+        );
+      }
+      if (url.includes('/v1/catalog/')) {
+        const auth = (init?.headers as Record<string, string>)['Authorization'];
+        if (auth === `Bearer ${tokenB}`) {
+          return Promise.resolve(new Response('rejected B', { status: 401 }));
+        }
+        if (auth === `Bearer ${tokenA}`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                results: {
+                  songs: {
+                    data: [{ id: 'song-a', attributes: { name: '晴天', artistName: '周杰伦' } }]
+                  }
+                }
+              }),
+              { status: 200 }
+            )
+          );
+        }
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+    const baAdapter = new AppleMusicWebAdapter({
+      fetchImpl: baFetch,
+      publicTokenRefreshCooldownMs: 60_000,
+      now: () => clock
+    });
+    const baTracks = await baAdapter.searchCatalog(accountB, '晴天');
+    expect(baTracks[0]?.catalogTrackId).toBe('song-a');
+
+    // 场景 3：刷新拿到 C 但重试仍返回 401 -> 清缓存、拉黑 C 并进入 60s 冷却，后续不再发 HTML/JS/catalog
+    let cHtmlCount = 0;
+    let cJsCount = 0;
+    let cCatalogCount = 0;
+    const cFetch = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url === DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL) {
+        cHtmlCount += 1;
+        return Promise.resolve(
+          new Response('<script src="/assets/index~c.js"></script>', { status: 200 })
+        );
+      }
+      if (url === 'https://music.apple.com/assets/index~c.js') {
+        cJsCount += 1;
+        return Promise.resolve(new Response(`const t="${tokenC}";`, { status: 200 }));
+      }
+      if (url.includes('/v1/catalog/')) {
+        cCatalogCount += 1;
+        return Promise.resolve(new Response('still rejected', { status: 401 }));
+      }
+      return Promise.resolve(new Response('unexpected', { status: 500 }));
+    });
+    const cRefresher = new PublicDeveloperTokenRefresher({
+      fetchImpl: cFetch,
+      cooldownMs: 60_000,
+      now: () => clock
+    });
+    const cAdapter = new AppleMusicWebAdapter({
+      fetchImpl: cFetch,
+      publicTokenRefresher: cRefresher,
+      now: () => clock
+    });
+    await expect(cAdapter.searchCatalog(accountB, '晴天')).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(cHtmlCount).toBe(1);
+    expect(cJsCount).toBe(1);
+    expect(cCatalogCount).toBe(2);
+    expect(cRefresher.getCachedToken()).toBeNull();
+    expect(cRefresher.isInCooldown()).toBe(true);
+
+    // 冷却期内再次搜索：不再触碰 HTML/JS/catalog
+    clock += 15_000;
+    await expect(cAdapter.searchCatalog(accountB, '七里香')).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE'
+    });
+    expect(cHtmlCount).toBe(1);
+    expect(cJsCount).toBe(1);
+    expect(cCatalogCount).toBe(2);
+  });
+
+  it('回归(P2): isValidDeveloperJwt 拒绝非 ES256 算法与毫秒级/非整数 exp', () => {
+    const nowMs = 1_700_000_000_000;
+    const validExpSec = Math.floor(nowMs / 1_000) + 3_600;
+
+    expect(isValidDeveloperJwt(makeJwt(validExpSec, 'ES256'), nowMs)).toBe(true);
+    expect(isValidDeveloperJwt(makeJwt(validExpSec, 'HS256'), nowMs)).toBe(false);
+    expect(isValidDeveloperJwt(makeJwt(validExpSec, 'RS256'), nowMs)).toBe(false);
+    expect(isValidDeveloperJwt(makeJwt(validExpSec, 'none'), nowMs)).toBe(false);
+    // 毫秒级伪造 exp (>= 1e12)
+    expect(isValidDeveloperJwt(makeJwt(nowMs + 86_400_000, 'ES256'), nowMs)).toBe(false);
+    // 非整数 exp
+    expect(isValidDeveloperJwt(makeJwt(validExpSec + 0.5, 'ES256'), nowMs)).toBe(false);
+    // 已过期
+    expect(isValidDeveloperJwt(makeJwt(Math.floor(nowMs / 1_000) - 1, 'ES256'), nowMs)).toBe(false);
   });
 
   it('addToLibrary 接受 200/201/202 空体/204 并正确映射 401/403/404/429/500 与超时', async () => {
