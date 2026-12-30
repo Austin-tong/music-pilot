@@ -24,6 +24,8 @@ import {
 } from './credentials.js';
 import {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
+  SPOTIFY_ACCEPT_LANGUAGE,
+  SPOTIFY_DESKTOP_USER_AGENT,
   parseRetryAfterMs,
   type SpotifyFetch
 } from './oauth.js';
@@ -41,10 +43,12 @@ export const DEFAULT_SPOTIFY_WEB_LOGIN_TIMEOUT_MS = 3 * 60_000;
 export const DEFAULT_SPOTIFY_DATA_DIR = join(homedir(), '.music-pilot');
 /** Spotify 专用持久化浏览器目录名（与 Apple Music / QQ 完全隔离）。 */
 export const SPOTIFY_BROWSER_PROFILE_DIR_NAME = 'browser-profile-spotify';
-/** 无头续期严格超时：超时即视为登录态失效，绝不长期挂起无头进程。 */
-export const DEFAULT_SPOTIFY_HEADLESS_REFRESH_TIMEOUT_MS = 20_000;
+/** 无头续期严格超时：放宽至 30 秒，避免冷启动慢网下误判掉线。 */
+export const DEFAULT_SPOTIFY_HEADLESS_REFRESH_TIMEOUT_MS = 30_000;
 /** 无头续期失败冷却：冷却期内直接复抛上次错误，绝不连续拉起浏览器触发风控。 */
 export const DEFAULT_SPOTIFY_HEADLESS_REFRESH_COOLDOWN_MS = 60_000;
+/** 无头续期温和跳转唤醒延迟：避免 4 秒过早跳转打断冷启动 /api/token 请求。 */
+export const DEFAULT_SPOTIFY_HEADLESS_REFRESH_NUDGE_DELAY_MS = 10_000;
 
 export const SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE =
   'Spotify 网页登录态已过期，请点击重新登录';
@@ -475,19 +479,30 @@ async function launchChromium(
 export async function defaultLaunchBrowser(
   input: LaunchBrowserInput
 ): Promise<SpawnedBrowserHandle> {
-  return launchChromium(input, ['--new-window']);
+  return launchChromium(input, [
+    '--disable-blink-features=AutomationControlled',
+    '--new-window'
+  ]);
+}
+
+/** 构造无头续期浏览器启动参数（真实桌面 Chrome UA、去 AutomationControlled 特征）。 */
+export function buildSpotifyHeadlessLaunchArgs(): string[] {
+  return [
+    '--headless=new',
+    '--disable-gpu',
+    '--hide-scrollbars',
+    '--window-size=1280,900',
+    '--disable-blink-features=AutomationControlled',
+    '--lang=en-US',
+    `--user-agent=${SPOTIFY_DESKTOP_USER_AGENT}`
+  ];
 }
 
 /** 无头续期：复用持久化 profile，让 Spotify 官方网页 JS 自行产出新令牌。 */
 export async function defaultLaunchHeadlessBrowser(
   input: LaunchBrowserInput
 ): Promise<SpawnedBrowserHandle> {
-  return launchChromium(input, [
-    '--headless=new',
-    '--disable-gpu',
-    '--hide-scrollbars',
-    '--window-size=1280,900'
-  ]);
+  return launchChromium(input, buildSpotifyHeadlessLaunchArgs());
 }
 
 function defaultCreateWebSocket(url: string): CdpWebSocketLike {
@@ -1421,11 +1436,26 @@ export async function verifySpotifyWebSession(
     market: null
   };
 
+  // 若调用方已从 CDP 捕获到有效的 Pathfinder profile，直接采信跳过冗余 /v1/me 请求，避免白撞 429
+  if (input.pathfinderProfile && input.pathfinderProfile.platformUserId) {
+    clearTimeout(timer);
+    return {
+      valid: true,
+      accountLabel: input.pathfinderProfile.accountLabel,
+      platformUserId: input.pathfinderProfile.platformUserId,
+      market: input.pathfinderMarket ?? input.pathfinderProfile.market ?? null
+    };
+  }
+
   try {
     const normalizedApiBaseUrl = input.apiBaseUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {
       Authorization: `Bearer ${input.accessToken}`,
-      Accept: 'application/json'
+      Accept: 'application/json',
+      'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+      'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE,
+      Origin: 'https://open.spotify.com',
+      Referer: 'https://open.spotify.com/'
     };
     if (input.clientToken) {
       headers['client-token'] = input.clientToken;
@@ -2059,6 +2089,8 @@ export interface SpotifyWebSessionRefreshInput {
   userId: string;
   /** 现有凭据中的 sp_dc（仅作提示，续期完全依赖持久化 profile）。 */
   spDc?: string;
+  /** 现有旧 accessToken（用于过滤浏览器缓存中尚未轮换的陈旧候选）。 */
+  previousAccessToken?: string;
   market?: string;
 }
 
@@ -2084,7 +2116,7 @@ export interface SpotifyWebSessionRefresherOptions {
   dataDir?: string;
   targetUrl?: string;
   apiBaseUrl?: string;
-  /** 无头续期严格超时（毫秒），默认 20 秒。 */
+  /** 无头续期严格超时（毫秒），默认 30 秒。 */
   timeoutMs?: number;
   /** 失败冷却（毫秒）：冷却期内直接复抛上次错误，绝不重复拉起浏览器。 */
   cooldownMs?: number;
@@ -2099,7 +2131,17 @@ export interface SpotifyWebSessionRefresherOptions {
 
 interface RefreshCooldownEntry {
   failedAt: number;
-  error: AuthExpiredError;
+  error: DomainError;
+}
+
+function cloneDomainError(error: DomainError): DomainError {
+  if (error instanceof AuthExpiredError) {
+    return new AuthExpiredError('spotify', error.message);
+  }
+  if (error instanceof RateLimitedError) {
+    return new RateLimitedError(error.retryAfterMs, error.message);
+  }
+  return new DomainError(error.code, error.message);
 }
 
 /**
@@ -2146,7 +2188,8 @@ export function createSpotifyWebSessionRefresher(
     options.checkAuth ??
     ((input) => verifySpotifyWebSession(input, { fetchImpl }));
   const now = options.now ?? (() => Date.now());
-  const nudgeDelayMs = options.nudgeDelayMs ?? 4_000;
+  const nudgeDelayMs =
+    options.nudgeDelayMs ?? DEFAULT_SPOTIFY_HEADLESS_REFRESH_NUDGE_DELAY_MS;
 
   const inFlight = new Map<string, Promise<SpotifyWebSessionRefreshResult>>();
   const cooldowns = new Map<string, RefreshCooldownEntry>();
@@ -2154,6 +2197,12 @@ export function createSpotifyWebSessionRefresher(
   const expired = (): AuthExpiredError =>
     new AuthExpiredError('spotify', SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE);
 
+  const normalizeTransientError = (error: unknown): DomainError => {
+    if (error instanceof DomainError) {
+      return error;
+    }
+    return new DomainError('UPSTREAM_ERROR', 'Spotify 无头续期暂时失败，请稍后重试');
+  };
 
   return async (input) => {
     const existing = inFlight.get(input.userId);
@@ -2163,8 +2212,8 @@ export function createSpotifyWebSessionRefresher(
 
     const cooldown = cooldowns.get(input.userId);
     if (cooldown && now() - cooldown.failedAt < cooldownMs) {
-      // 冷却期内不拉起浏览器，直接复抛上次错误（避免连续 401 疯狂拉起浏览器触发风控）
-      throw new AuthExpiredError('spotify', cooldown.error.message);
+      // 冷却期内不拉起浏览器，直接复抛上次错误（保留瞬态/限流语义，避免误标 expired）
+      throw cloneDomainError(cooldown.error);
     }
 
     const task = (async (): Promise<SpotifyWebSessionRefreshResult> => {
@@ -2173,14 +2222,12 @@ export function createSpotifyWebSessionRefresher(
         cooldowns.delete(input.userId);
         return refreshed;
       } catch (error) {
+        const domainError = normalizeTransientError(error);
         cooldowns.set(input.userId, {
           failedAt: now(),
-          error:
-            error instanceof AuthExpiredError
-              ? error
-              : new AuthExpiredError('spotify', SPOTIFY_WEB_SESSION_EXPIRED_MESSAGE)
+          error: domainError
         });
-        throw error;
+        throw domainError;
       } finally {
         inFlight.delete(input.userId);
       }
@@ -2195,13 +2242,20 @@ export function createSpotifyWebSessionRefresher(
   ): Promise<SpotifyWebSessionRefreshResult> {
     const executablePath = detectBrowser();
     if (!executablePath) {
-      throw expired();
+      throw new DomainError(
+        'BROWSER_UNAVAILABLE',
+        '当前环境未检测到可用的图形浏览器，无法执行无头续期'
+      );
     }
 
     const abortController = new AbortController();
     let browserHandle: SpawnedBrowserHandle | null = null;
     let collector: SpotifyCdpCollector | null = null;
     let settled = false;
+    let verifying = false;
+    let pendingCandidate: SpotifyCapturedCandidate | null = null;
+    let sawExplicitUnauthorized = false;
+    let lastTransientError: DomainError | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = async (): Promise<void> => {
@@ -2234,23 +2288,150 @@ export function createSpotifyWebSessionRefresher(
           targetUrl,
           signal: abortController.signal
         });
-      } catch {
-        throw expired();
+      } catch (error) {
+        if (error instanceof DomainError && !(error instanceof AuthExpiredError)) {
+          throw error;
+        }
+        throw new DomainError('UPSTREAM_ERROR', 'Spotify 无头浏览器启动失败，请稍后重试');
       }
 
       const wsEndpoint = browserHandle.wsEndpoint;
 
       const outcome = await new Promise<SpotifyWebSessionRefreshResult>(
         (resolveResult, rejectResult) => {
-          const fail = (): void => {
+          const resolveFailureError = (reason?: 'ws-error' | 'ws-closed'): DomainError => {
+            if (sawExplicitUnauthorized) {
+              return expired();
+            }
+            if (lastTransientError) {
+              return cloneDomainError(lastTransientError);
+            }
+            if (reason === 'ws-error' || reason === 'ws-closed') {
+              return new DomainError('UPSTREAM_ERROR', '无头浏览器调试连接中断，请稍后重试');
+            }
+            return expired();
+          };
+
+          const fail = (reason?: 'ws-error' | 'ws-closed'): void => {
             if (settled) {
               return;
             }
             settled = true;
-            rejectResult(expired());
+            rejectResult(resolveFailureError(reason));
           };
 
-          timer = setTimeout(fail, timeoutMs);
+          const processCandidate = async (
+            candidate: SpotifyCapturedCandidate
+          ): Promise<void> => {
+            if (settled) {
+              return;
+            }
+            // 过滤与旧令牌相同或已经过期的陈旧候选，继续等待浏览器产出新令牌
+            if (
+              input.previousAccessToken &&
+              candidate.accessToken === input.previousAccessToken
+            ) {
+              collector?.markFailed(candidate.fingerprint);
+              return;
+            }
+            if (candidate.expiresAt !== null && candidate.expiresAt <= now()) {
+              collector?.markFailed(candidate.fingerprint);
+              return;
+            }
+
+            const checkInput = buildCheckInputFromCandidate(candidate, apiBaseUrl);
+            try {
+              const check = await checkAuthFn(checkInput);
+              if (settled) {
+                return;
+              }
+              if (!check.valid || !check.platformUserId) {
+                sawExplicitUnauthorized = true;
+                collector?.markFailed(candidate.fingerprint);
+                return;
+              }
+              const refreshed: SpotifyWebSessionRefreshResult = {
+                accessToken: candidate.accessToken,
+                expiresAt: candidate.expiresAt ?? now() + 3_600_000,
+                apiBaseUrl,
+                accountLabel: check.accountLabel,
+                platformUserId: check.platformUserId
+              };
+              if (candidate.clientToken) {
+                refreshed.clientToken = candidate.clientToken;
+              }
+              if (candidate.spDc) {
+                refreshed.spDc = candidate.spDc;
+              }
+              if (candidate.appPlatform) {
+                refreshed.appPlatform = candidate.appPlatform;
+              }
+              if (candidate.spotifyAppVersion) {
+                refreshed.spotifyAppVersion = candidate.spotifyAppVersion;
+              }
+              const refreshHashes: Record<string, string> = {};
+              if (candidate.profileQuery?.sha256Hash) {
+                refreshHashes['profileAttributes'] = candidate.profileQuery.sha256Hash;
+              }
+              if (candidate.accountQuery?.sha256Hash) {
+                refreshHashes['accountAttributes'] = candidate.accountQuery.sha256Hash;
+              }
+              if (Object.keys(refreshHashes).length > 0) {
+                refreshed.pathfinderHashes = refreshHashes;
+              }
+              const market = check.market ?? input.market;
+              if (market) {
+                refreshed.market = market;
+              }
+              settled = true;
+              resolveResult(refreshed);
+            } catch (error) {
+              if (settled) {
+                return;
+              }
+              if (error instanceof AuthExpiredError) {
+                sawExplicitUnauthorized = true;
+                collector?.markFailed(candidate.fingerprint);
+                return;
+              }
+              const transientError = normalizeTransientError(error);
+              lastTransientError = transientError;
+              const cooldownDelayMs =
+                error instanceof RateLimitedError
+                  ? Math.max(
+                      TRANSIENT_FINGERPRINT_COOLDOWN_MS,
+                      Math.min(error.retryAfterMs, 10_000)
+                    )
+                  : TRANSIENT_FINGERPRINT_COOLDOWN_MS;
+              collector?.markTransientFailure(
+                candidate.fingerprint,
+                cooldownDelayMs,
+                candidate.pathfinderProfile !== undefined
+              );
+            }
+          };
+
+          const pumpCandidate = (candidate: SpotifyCapturedCandidate): void => {
+            if (settled) {
+              return;
+            }
+            if (verifying) {
+              pendingCandidate = candidate;
+              return;
+            }
+            verifying = true;
+            void (async () => {
+              let current: SpotifyCapturedCandidate | null = candidate;
+              while (current && !settled) {
+                pendingCandidate = null;
+                await processCandidate(current);
+                current = pendingCandidate;
+              }
+              verifying = false;
+            })();
+          };
+
+          timer = setTimeout(() => fail(), timeoutMs);
           timer.unref?.();
 
           collector = createSpotifyCdpCollector({
@@ -2260,63 +2441,8 @@ export function createSpotifyWebSessionRefresher(
             nudgeDelayMs,
             isActive: () => !settled,
             now,
-            onCandidate: (candidate) => {
-              if (settled) {
-                return;
-              }
-              settled = true;
-              const checkInput = buildCheckInputFromCandidate(
-                candidate,
-                apiBaseUrl
-              );
-              void (async () => {
-                try {
-                  const check = await checkAuthFn(checkInput);
-                  if (!check.valid || !check.platformUserId) {
-                    throw expired();
-                  }
-                  const refreshed: SpotifyWebSessionRefreshResult = {
-                    accessToken: candidate.accessToken,
-                    expiresAt: candidate.expiresAt ?? now() + 3_600_000,
-                    apiBaseUrl,
-                    accountLabel: check.accountLabel,
-                    platformUserId: check.platformUserId
-                  };
-                  if (candidate.clientToken) {
-                    refreshed.clientToken = candidate.clientToken;
-                  }
-                  if (candidate.spDc) {
-                    refreshed.spDc = candidate.spDc;
-                  }
-                  if (candidate.appPlatform) {
-                    refreshed.appPlatform = candidate.appPlatform;
-                  }
-                  if (candidate.spotifyAppVersion) {
-                    refreshed.spotifyAppVersion = candidate.spotifyAppVersion;
-                  }
-                  const refreshHashes: Record<string, string> = {};
-                  if (candidate.profileQuery?.sha256Hash) {
-                    refreshHashes['profileAttributes'] = candidate.profileQuery.sha256Hash;
-                  }
-                  if (candidate.accountQuery?.sha256Hash) {
-                    refreshHashes['accountAttributes'] = candidate.accountQuery.sha256Hash;
-                  }
-                  if (Object.keys(refreshHashes).length > 0) {
-                    refreshed.pathfinderHashes = refreshHashes;
-                  }
-                  const market = check.market ?? input.market;
-                  if (market) {
-                    refreshed.market = market;
-                  }
-                  resolveResult(refreshed);
-                } catch (error) {
-                  rejectResult(
-                    error instanceof AuthExpiredError ? error : expired()
-                  );
-                }
-              })();
-            },
-            onFailure: fail
+            onCandidate: pumpCandidate,
+            onFailure: (reason) => fail(reason)
           });
           collector.start();
         }
@@ -2324,7 +2450,7 @@ export function createSpotifyWebSessionRefresher(
 
       return outcome;
     } catch (error) {
-      throw error instanceof AuthExpiredError ? error : expired();
+      throw normalizeTransientError(error);
     } finally {
       await cleanup();
     }

@@ -28,6 +28,18 @@ export interface SyncPipelineOptions {
   trackResolver: TrackResolver;
   entitlementGate: EntitlementGate;
   targetAdapters?: Record<string, TargetAdapter> | Map<PlatformId, TargetAdapter>;
+  /** 批内曲目间人性化节流下限（毫秒，默认 0 保持既有单测毫秒级运行）。 */
+  trackPacingMinMs?: number;
+  /** 批内曲目间人性化节流上限（毫秒，默认等于 trackPacingMinMs）。 */
+  trackPacingMaxMs?: number;
+  /** RateLimitedError 冷却时间额外正随机抖动比例（默认 0.2）。 */
+  rateLimitJitterRatio?: number;
+  /** 可注入休眠函数（便于 fake timers 单测）。 */
+  sleep?: (ms: number) => Promise<void>;
+  /** 可注入随机源 [0, 1)。 */
+  random?: () => number;
+  /** 可注入时钟函数（毫秒）。 */
+  now?: () => number;
 }
 
 export class SourceChangedError extends Error {}
@@ -276,12 +288,72 @@ export class SyncPipeline {
   private readonly entitlementGate: EntitlementGate;
   private readonly targetAdapters: Map<PlatformId, TargetAdapter>;
   private readonly mutex = new KeyedMutex();
+  /** 目标级 429 冷却截止时间戳（内存态，跨源/批量/手动同步共享熔断）。 */
+  private readonly targetCooldownUntil = new Map<PlatformId, number>();
+  private readonly trackPacingMinMs: number;
+  private readonly trackPacingMaxMs: number;
+  private readonly rateLimitJitterRatio: number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly randomFn: () => number;
+  private readonly nowFn: () => number;
 
   constructor(options: SyncPipelineOptions) {
     this.vaultStore = options.vaultStore;
     this.trackResolver = options.trackResolver;
     this.entitlementGate = options.entitlementGate;
     this.targetAdapters = toAdapterMap(options.targetAdapters);
+    this.trackPacingMinMs = Math.max(0, Math.trunc(options.trackPacingMinMs ?? 0));
+    this.trackPacingMaxMs = Math.max(
+      this.trackPacingMinMs,
+      Math.trunc(options.trackPacingMaxMs ?? this.trackPacingMinMs)
+    );
+    this.rateLimitJitterRatio = Math.max(0, Math.min(1, options.rateLimitJitterRatio ?? 0.2));
+    this.sleepFn =
+      options.sleep ??
+      ((ms) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          timer.unref?.();
+        }));
+    this.randomFn = options.random ?? Math.random;
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  getTargetCooldownUntil(platform: PlatformId): number | null {
+    const until = this.targetCooldownUntil.get(platform);
+    if (until === undefined || until <= this.nowFn()) {
+      if (until !== undefined) {
+        this.targetCooldownUntil.delete(platform);
+      }
+      return null;
+    }
+    return until;
+  }
+
+  private assertTargetNotCoolingDown(platform: PlatformId): void {
+    const until = this.getTargetCooldownUntil(platform);
+    if (until !== null) {
+      throw new RateLimitedError(
+        Math.max(1, until - this.nowFn()),
+        SAFE_RATE_LIMITED_MESSAGE
+      );
+    }
+  }
+
+  private recordTargetRateLimit(platform: PlatformId, error: RateLimitedError): void {
+    const baseMs = Math.max(1, error.retryAfterMs);
+    const jitterMs = Math.round(baseMs * this.rateLimitJitterRatio * this.randomFn());
+    const nextUntil = this.nowFn() + baseMs + jitterMs;
+    const prev = this.targetCooldownUntil.get(platform) ?? 0;
+    this.targetCooldownUntil.set(platform, Math.max(prev, nextUntil));
+  }
+
+  private computeTrackPacingDelayMs(): number {
+    if (this.trackPacingMaxMs <= 0) {
+      return 0;
+    }
+    const span = this.trackPacingMaxMs - this.trackPacingMinMs;
+    return this.trackPacingMinMs + Math.round(span * this.randomFn());
   }
 
   registerTargetAdapter(adapter: TargetAdapter): void {
@@ -338,6 +410,7 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(options.targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, options.targetPlatform);
+      this.assertTargetNotCoolingDown(options.targetPlatform);
       // 目标绑定快照：整个批次内任何写入前都必须复核，失配即零写入中止
       const targetSnapshot = targetAccount;
       const checkTarget = () => {
@@ -361,8 +434,13 @@ export class SyncPipeline {
         if (i > 0) {
           checkSource();
           checkTarget();
+          this.assertTargetNotCoolingDown(options.targetPlatform);
         }
-        let outcome: { result: TrackSyncOutcome; authExpired: boolean };
+        let outcome: {
+          result: TrackSyncOutcome;
+          authExpired: boolean;
+          didExternalTargetCall: boolean;
+        };
         try {
           outcome = await this.processSingleTrack(
             userId,
@@ -404,6 +482,13 @@ export class SyncPipeline {
           summary.abortedByAuthExpired = true;
           break;
         }
+
+        if (!dryRun && outcome.didExternalTargetCall && i < validatedItems.length - 1) {
+          const delayMs = this.computeTrackPacingDelayMs();
+          if (delayMs > 0) {
+            await this.sleepFn(delayMs);
+          }
+        }
       }
 
       return summary;
@@ -430,6 +515,7 @@ export class SyncPipeline {
       // 账户连接状态校验提前到一切幂等快捷返回与目标写入之前
       const targetAdapter = this.requireTargetAdapter(targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      this.assertTargetNotCoolingDown(targetPlatform);
       const targetSnapshot = targetAccount;
       const checkTarget = () => {
         if (
@@ -485,6 +571,7 @@ export class SyncPipeline {
 
       try {
         checkTarget();
+        this.assertTargetNotCoolingDown(targetPlatform);
         const delivery = await targetAdapter.addToLibrary(targetAccount, targetCatalogId);
         checkTarget();
         const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
@@ -550,6 +637,9 @@ export class SyncPipeline {
         // 领域冲突/不存在/权益/限流错误经脱敏后直接透传，不吞成 200 failed
         const sanitized = sanitizeDomainError(error);
         if (sanitized) {
+          if (sanitized instanceof RateLimitedError) {
+            this.recordTargetRateLimit(targetPlatform, sanitized);
+          }
           throw sanitized;
         }
 
@@ -622,6 +712,7 @@ export class SyncPipeline {
 
       const targetAdapter = this.requireTargetAdapter(targetPlatform);
       const targetAccount = this.requireConnectedTargetAccount(userId, targetPlatform);
+      this.assertTargetNotCoolingDown(targetPlatform);
       const targetSnapshot = targetAccount;
       const checkTarget = () => {
         if (
@@ -670,7 +761,7 @@ export class SyncPipeline {
       checkTarget?: () => void;
       persistSourceItem: boolean;
     }
-  ): Promise<{ result: TrackSyncOutcome; authExpired: boolean }> {
+  ): Promise<{ result: TrackSyncOutcome; authExpired: boolean; didExternalTargetCall: boolean }> {
     const startedAt = performance.now();
 
     // 若来源已入库，沿用已有权威 ID，避免无 ISRC 重跑/多次 unavailable 产生孤儿档案
@@ -679,6 +770,8 @@ export class SyncPipeline {
         ? this.vaultStore.findBySourceId(userId, sourceItem.platform, sourceItem.platformTrackId)
         : null;
     const knownCanonicalId = options.forcedCanonicalTrackId ?? existingBySource?.canonical.id;
+
+    this.assertTargetNotCoolingDown(targetAdapter.id);
 
     let resolution;
     try {
@@ -711,6 +804,7 @@ export class SyncPipeline {
         }
         return {
           authExpired: true,
+          didExternalTargetCall: true,
           result: {
             platform: sourceItem.platform,
             platformTrackId: sourceItem.platformTrackId,
@@ -741,6 +835,7 @@ export class SyncPipeline {
         }
         return {
           authExpired: true,
+          didExternalTargetCall: true,
           result: {
             platform: sourceItem.platform,
             platformTrackId: sourceItem.platformTrackId,
@@ -758,6 +853,9 @@ export class SyncPipeline {
       // 检索期间若适配器抛出领域错误（NotFound/Conflict/Entitlement/RateLimit），脱敏后直接透传
       const sanitizedDomainErr = sanitizeDomainError(error);
       if (sanitizedDomainErr) {
+        if (sanitizedDomainErr instanceof RateLimitedError) {
+          this.recordTargetRateLimit(targetAdapter.id, sanitizedDomainErr);
+        }
         throw sanitizedDomainErr;
       }
 
@@ -775,6 +873,7 @@ export class SyncPipeline {
       }
       return {
         authExpired: false,
+        didExternalTargetCall: true,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -788,6 +887,8 @@ export class SyncPipeline {
         }
       };
     }
+
+    const resolvedViaExternalCall = resolution.resolutionStage !== 'cache';
 
     // 解析可能长时间等待。成功与失败都必须在第一笔写入之前复核。
     options.checkSource?.();
@@ -845,6 +946,7 @@ export class SyncPipeline {
 
       return {
         authExpired: false,
+        didExternalTargetCall: resolvedViaExternalCall,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -863,6 +965,7 @@ export class SyncPipeline {
     if (options.dryRun) {
       return {
         authExpired: false,
+        didExternalTargetCall: false,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -931,6 +1034,7 @@ export class SyncPipeline {
         });
         return {
           authExpired: false,
+          didExternalTargetCall: resolvedViaExternalCall,
           result: {
             platform: sourceItem.platform,
             platformTrackId: sourceItem.platformTrackId,
@@ -1000,6 +1104,7 @@ export class SyncPipeline {
       });
       return {
         authExpired: false,
+        didExternalTargetCall: resolvedViaExternalCall,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -1060,6 +1165,7 @@ export class SyncPipeline {
 
       return {
         authExpired: false,
+        didExternalTargetCall: resolvedViaExternalCall,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -1085,6 +1191,7 @@ export class SyncPipeline {
 
     options.checkSource?.();
     options.checkTarget?.();
+    this.assertTargetNotCoolingDown(targetAdapter.id);
     // 写入目标库（只增不删、幂等）
     try {
       const addResult = await targetAdapter.addToLibrary(targetAccount, targetTrack.catalogTrackId);
@@ -1161,6 +1268,7 @@ export class SyncPipeline {
 
       return {
         authExpired: false,
+        didExternalTargetCall: true,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,
@@ -1212,6 +1320,7 @@ export class SyncPipeline {
         });
         return {
           authExpired: true,
+          didExternalTargetCall: true,
           result: {
             platform: sourceItem.platform,
             platformTrackId: sourceItem.platformTrackId,
@@ -1228,6 +1337,9 @@ export class SyncPipeline {
 
       const sanitized = sanitizeDomainError(error);
       if (sanitized) {
+        if (sanitized instanceof RateLimitedError) {
+          this.recordTargetRateLimit(targetAdapter.id, sanitized);
+        }
         throw sanitized;
       }
 
@@ -1263,6 +1375,7 @@ export class SyncPipeline {
       });
       return {
         authExpired: false,
+        didExternalTargetCall: true,
         result: {
           platform: sourceItem.platform,
           platformTrackId: sourceItem.platformTrackId,

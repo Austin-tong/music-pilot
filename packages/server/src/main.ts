@@ -96,7 +96,9 @@ function start(): void {
     vaultStore,
     trackResolver,
     entitlementGate,
-    targetAdapters
+    targetAdapters,
+    trackPacingMinMs: 1_500,
+    trackPacingMaxMs: 3_200
   });
 
   const qishuiQrClient = new QishuiQrLoginClient({ dataDir });
@@ -111,7 +113,10 @@ function start(): void {
   const syncScheduler = new SyncScheduler({
     vaultStore,
     syncPipeline,
-    sourceAdapters
+    sourceAdapters,
+    jitterRatio: 0.2,
+    idleBackoffMaxMs: 12 * 60_000,
+    startupStaggerMs: 15_000
   });
 
   const server = createServer({

@@ -4723,6 +4723,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       }
     }
 
+    if (!body.dryRun) {
+      deps.syncScheduler?.notifyManualSync(body.sourcePlatform);
+    }
+
     return reply.send({
       status: aborted
         ? 'aborted'

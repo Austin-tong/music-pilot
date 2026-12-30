@@ -26,6 +26,9 @@ export const DEFAULT_QQ_TIMEOUT_MS = 10_000;
 export const DEFAULT_QQ_PAGE_SIZE = 50;
 export const DEFAULT_QQ_MAX_DELTA_SCAN = 1_000;
 export const DEFAULT_QQ_RATE_LIMIT_COOLDOWN_MS = 60_000;
+export const QQ_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+export const QQ_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9';
 const QQ_FAVORITE_DIRID = 201;
 const QQ_LOGIN_USER_MODULE = 'music.UserInfo.userInfoServer';
 const QQ_LOGIN_USER_METHOD = 'GetLoginUserInfo';
@@ -614,7 +617,10 @@ export class QqMusicSourceAdapter implements SourceAdapter {
           Accept: 'application/json',
           'Content-Type': 'application/json',
           Cookie: credentials.cookie,
-          Referer: 'https://y.qq.com/'
+          Origin: 'https://y.qq.com',
+          Referer: 'https://y.qq.com/',
+          'User-Agent': QQ_DESKTOP_USER_AGENT,
+          'Accept-Language': QQ_ACCEPT_LANGUAGE
         },
         body
       },
@@ -683,7 +689,10 @@ export class QqMusicSourceAdapter implements SourceAdapter {
           Accept: 'application/json',
           'Content-Type': 'application/json',
           Cookie: credentials.cookie,
-          Referer: 'https://y.qq.com/'
+          Origin: 'https://y.qq.com',
+          Referer: 'https://y.qq.com/',
+          'User-Agent': QQ_DESKTOP_USER_AGENT,
+          'Accept-Language': QQ_ACCEPT_LANGUAGE
         },
         body
       },

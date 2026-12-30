@@ -16,6 +16,8 @@ import type {
 } from './credentials.js';
 import {
   DEFAULT_SPOTIFY_TIMEOUT_MS,
+  SPOTIFY_ACCEPT_LANGUAGE,
+  SPOTIFY_DESKTOP_USER_AGENT,
   parseRetryAfterMs,
   type SpotifyFetch
 } from './oauth.js';
@@ -69,10 +71,16 @@ function buildHeaders(
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${ctx.accessToken}`,
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+    'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE
   };
-  if (ctx.authMode === 'web_session' && ctx.clientToken) {
-    headers['client-token'] = ctx.clientToken;
+  if (ctx.authMode === 'web_session') {
+    headers['Origin'] = 'https://open.spotify.com';
+    headers['Referer'] = 'https://open.spotify.com/';
+    if (ctx.clientToken) {
+      headers['client-token'] = ctx.clientToken;
+    }
   }
   if (hasJsonBody) {
     headers['Content-Type'] = 'application/json';
@@ -396,7 +404,11 @@ function buildPathfinderHeaders(input: {
     'client-token': input.clientToken,
     'app-platform': input.appPlatform ?? 'WebPlayer',
     'Content-Type': 'application/json',
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+    'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE,
+    Origin: 'https://open.spotify.com',
+    Referer: 'https://open.spotify.com/'
   };
   if (input.spotifyAppVersion) {
     headers['spotify-app-version'] = input.spotifyAppVersion;

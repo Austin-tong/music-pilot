@@ -192,6 +192,10 @@ export interface HttpBridgeNeteaseTransportOptions {
   now?: () => number;
 }
 
+export const NETEASE_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+export const NETEASE_ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9';
+
 export class HttpBridgeNeteaseTransport implements NeteaseTransport {
   readonly kind = 'http-bridge' as const;
 
@@ -217,6 +221,8 @@ export class HttpBridgeNeteaseTransport implements NeteaseTransport {
     const headers: Record<string, string> = {
       Accept: 'application/json',
       Referer: 'https://music.163.com/',
+      'User-Agent': NETEASE_DESKTOP_USER_AGENT,
+      'Accept-Language': NETEASE_ACCEPT_LANGUAGE,
       'x-apicache-force-fetch': 'true'
     };
     if (request.cookie && request.cookie.trim().length > 0) {

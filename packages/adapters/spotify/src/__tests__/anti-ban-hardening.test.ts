@@ -1,0 +1,520 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AuthExpiredError, DomainError, RateLimitedError } from '../../../../core/src/index.js';
+import { checkAppleMusicAuth } from '../../../apple-music/src/protocol.js';
+import { HttpBridgeNeteaseTransport } from '../../../netease/src/transport.js';
+import { QishuiSourceAdapter, QISHUI_PC_USER_AGENT } from '../../../qishui/src/qishui-source-adapter.js';
+import { QqQrLoginClient } from '../../../qq/src/qr-login.js';
+import { QqMusicSourceAdapter } from '../../../qq/src/qq-source-adapter.js';
+import {
+  SPOTIFY_ACCEPT_LANGUAGE,
+  SPOTIFY_DESKTOP_USER_AGENT,
+  refreshSpotifyToken
+} from '../oauth.js';
+import {
+  checkSpotifyAuth,
+  searchSpotifyCatalog
+} from '../protocol.js';
+import {
+  DEFAULT_SPOTIFY_HEADLESS_REFRESH_NUDGE_DELAY_MS,
+  DEFAULT_SPOTIFY_HEADLESS_REFRESH_TIMEOUT_MS,
+  buildSpotifyHeadlessLaunchArgs,
+  createSpotifyWebSessionRefresher,
+  verifySpotifyWebSession,
+  type CdpWebSocketLike,
+  type SpawnedBrowserHandle
+} from '../web-login.js';
+import { SpotifyTargetAdapter } from '../spotify-target-adapter.js';
+import { SPOTIFY_AUTH_MODE_WEB_SESSION, serializeSpotifyCredentials } from '../credentials.js';
+
+class FakeCdpSocket implements CdpWebSocketLike {
+  readyState = 1;
+  private listeners = new Map<string, Array<(event: unknown) => void>>();
+
+  addEventListener(type: 'open', listener: () => void): void;
+  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
+  addEventListener(type: 'error', listener: (event: unknown) => void): void;
+  addEventListener(type: 'close', listener: () => void): void;
+  addEventListener(type: string, listener: (...args: never[]) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener as (event: unknown) => void);
+    this.listeners.set(type, list);
+  }
+
+  send(): void {}
+  close(): void {}
+
+  emit(type: string, event: unknown = {}): void {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+
+  emitCdp(payload: Record<string, unknown>): void {
+    this.emit('message', { data: JSON.stringify(payload) });
+  }
+}
+
+function makeBrowserHandle(): { handle: SpawnedBrowserHandle; closeSpy: ReturnType<typeof vi.fn> } {
+  const closeSpy = vi.fn(() => Promise.resolve());
+  return {
+    closeSpy,
+    handle: {
+      pid: 12345,
+      wsEndpoint: 'ws://127.0.0.1:9222/devtools/browser/fake',
+      isAlive: () => true,
+      close: closeSpy
+    }
+  };
+}
+
+function toHeaders(init?: RequestInit): Headers {
+  return new Headers(init?.headers);
+}
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('五平台真实桌面浏览器请求头与反自动化启动参数', () => {
+  it('Spotify OAuth / Web API / Pathfinder / verify 均携带真实桌面 Chrome UA 与 Accept-Language', async () => {
+    const captured: Array<{ url: string; headers: Headers }> = [];
+    const fetchImpl: typeof globalThis.fetch = vi.fn(
+      (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      captured.push({ url, headers: toHeaders(init) });
+      if (url.endsWith('/api/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'new-tok', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+        );
+      }
+      if (url.endsWith('/pathfinder/v2/query')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: {
+                me: { profile: { accountId: 'u1', name: 'User1', uri: 'spotify:user:u1' } },
+                searchV2: { tracksV2: { items: [] } }
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: 'u1', display_name: 'User1', country: 'US' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      );
+    });
+
+    await refreshSpotifyToken({
+      clientId: 'cid',
+      refreshToken: 'rtok',
+      accountsBaseUrl: 'https://accounts.spotify.test',
+      fetchImpl
+    });
+    await checkSpotifyAuth(
+      {
+        authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+        accessToken: 'wtok',
+        clientToken: 'ctok',
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: 'https://api.spotify.test'
+      },
+      { fetchImpl, pathfinderUrl: 'https://api-partner.spotify.test/pathfinder/v2/query' }
+    );
+    await searchSpotifyCatalog(
+      {
+        authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+        accessToken: 'wtok',
+        expiresAt: Date.now() + 3_600_000,
+        apiBaseUrl: 'https://api.spotify.test'
+      },
+      'test',
+      { fetchImpl }
+    );
+    await verifySpotifyWebSession(
+      {
+        accessToken: 'wtok',
+        apiBaseUrl: 'https://api.spotify.test'
+      },
+      { fetchImpl }
+    );
+
+    expect(captured.length).toBeGreaterThanOrEqual(4);
+    for (const entry of captured) {
+      const ua = entry.headers.get('user-agent') ?? '';
+      expect(ua).toBe(SPOTIFY_DESKTOP_USER_AGENT);
+      expect(ua).not.toContain('HeadlessChrome');
+      expect(entry.headers.get('accept-language')).toBe(SPOTIFY_ACCEPT_LANGUAGE);
+    }
+
+    const webSessionCalls = captured.filter((c) => !c.url.endsWith('/api/token'));
+    for (const entry of webSessionCalls) {
+      expect(entry.headers.get('origin')).toBe('https://open.spotify.com');
+      expect(entry.headers.get('referer')).toBe('https://open.spotify.com/');
+    }
+
+    const headlessArgs = buildSpotifyHeadlessLaunchArgs();
+    expect(headlessArgs).toContain('--disable-blink-features=AutomationControlled');
+    expect(headlessArgs).toContain('--lang=en-US');
+    expect(headlessArgs).toContain(`--user-agent=${SPOTIFY_DESKTOP_USER_AGENT}`);
+    expect(headlessArgs.join(' ')).not.toContain('HeadlessChrome');
+  });
+
+  it('Apple Music / QQ / 网易云 / 汽水音乐均补齐对应浏览器请求头', async () => {
+    const appleHeaders: Headers[] = [];
+    await checkAppleMusicAuth(
+      {
+        developerToken: 'dev',
+        mediaUserToken: 'mut',
+        storefront: 'us',
+        origin: 'https://music.apple.com',
+        apiBaseUrl: 'https://amp-api.music.apple.test'
+      },
+      {
+        fetchImpl: vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+          appleHeaders.push(toHeaders(init));
+          return Promise.resolve(
+            new Response(JSON.stringify({ data: [{ id: 'us' }] }), { status: 200 })
+          );
+        })
+      }
+    );
+    expect(appleHeaders[0]?.get('user-agent')).toContain('Chrome/');
+    expect(appleHeaders[0]?.get('accept-language')).toBe('en-US,en;q=0.9');
+
+    const qqHeaders: Headers[] = [];
+    const qqAdapter = new QqMusicSourceAdapter({
+      baseUrl: 'https://u.y.qq.test',
+      fetchImpl: vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        qqHeaders.push(toHeaders(init));
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: 0, req_0: { code: 0, data: { info: { nick: 'Q' } } } }),
+            { status: 200 }
+          )
+        );
+      })
+    });
+    await qqAdapter.checkAuth({
+      id: 'acc-qq',
+      userId: 'u1',
+      platform: 'qq',
+      status: 'connected',
+      credentials: JSON.stringify({ uin: '123456', qmKeyst: 'key', cookie: 'uin=123456; qm_keyst=key' }),
+      cursor: null,
+      lastVerifiedAt: null,
+      createdAt: 1,
+      updatedAt: 1
+    });
+    expect(qqHeaders[0]?.get('user-agent')).toContain('Chrome/');
+    expect(qqHeaders[0]?.get('accept-language')).toBe('zh-CN,zh;q=0.9');
+    expect(qqHeaders[0]?.get('origin')).toBe('https://y.qq.com');
+
+    const qqQrHeaders: Headers[] = [];
+    const qqQr = new QqQrLoginClient({
+      baseUrl: 'https://ssl.ptlogin2.qq.test',
+      fetchImpl: vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        qqQrHeaders.push(toHeaders(init));
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/ptqrshow')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ qrsig: 'sig-1', qrUrl: 'https://qr.test' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: 66, status: 'waiting' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+        );
+      })
+    });
+    const session = await qqQr.startQrLogin();
+    await qqQr.pollQrLogin(session);
+    expect(qqQrHeaders).toHaveLength(2);
+    for (const h of qqQrHeaders) {
+      expect(h.get('user-agent')).toContain('Chrome/');
+      expect(h.get('accept-language')).toBe('zh-CN,zh;q=0.9');
+      expect(h.get('referer')).toBe('https://y.qq.com/');
+    }
+
+    const neteaseHeaders: Headers[] = [];
+    const neteaseTransport = new HttpBridgeNeteaseTransport({
+      bridgeBaseUrl: 'http://127.0.0.1:3000',
+      fetchImpl: vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        neteaseHeaders.push(toHeaders(init));
+        return Promise.resolve(new Response(JSON.stringify({ code: 200 }), { status: 200 }));
+      })
+    });
+    await neteaseTransport.send({ path: '/login/status' });
+    expect(neteaseHeaders[0]?.get('user-agent')).toContain('Chrome/');
+    expect(neteaseHeaders[0]?.get('accept-language')).toBe('zh-CN,zh;q=0.9');
+
+    const qishuiHeaders: Headers[] = [];
+    const qishuiAdapter = new QishuiSourceAdapter({
+      baseUrl: 'https://api.qishui.test',
+      fetchImpl: vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        qishuiHeaders.push(toHeaders(init));
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ status_code: 0, my_info: { id: '123', nickname: 'QS' } }),
+            { status: 200 }
+          )
+        );
+      })
+    });
+    await qishuiAdapter.fetchMe({
+      cookie: 'sessionid=abc',
+      sessionId: 'abc',
+      device: { aid: '1', deviceId: 'd', installId: 'i' },
+      expiresAt: null
+    });
+    expect(qishuiHeaders[0]?.get('user-agent')).toBe(QISHUI_PC_USER_AGENT);
+    expect(qishuiHeaders[0]?.get('accept-language')).toBe('zh-CN,zh;q=0.9');
+  });
+});
+
+describe('Spotify 隔夜 expired 根因修复', () => {
+  it('默认无头续期超时与 nudge 延迟已放宽', () => {
+    expect(DEFAULT_SPOTIFY_HEADLESS_REFRESH_TIMEOUT_MS).toBe(30_000);
+    expect(DEFAULT_SPOTIFY_HEADLESS_REFRESH_NUDGE_DELAY_MS).toBe(10_000);
+  });
+
+  it('verifySpotifyWebSession 在已捕获有效 pathfinderProfile 时跳过 /v1/me', async () => {
+    const fetchImpl = vi.fn();
+    const res = await verifySpotifyWebSession(
+      {
+        accessToken: 'tok',
+        apiBaseUrl: 'https://api.spotify.test',
+        pathfinderProfile: {
+          platformUserId: 'user-pf',
+          accountLabel: 'Pf Name',
+          market: 'US'
+        }
+      },
+      { fetchImpl }
+    );
+    expect(res).toEqual({
+      valid: true,
+      accountLabel: 'Pf Name',
+      platformUserId: 'user-pf',
+      market: 'US'
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('忽略与 previousAccessToken 相同的陈旧候选，遇 429 不早退并等待新令牌成功', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-anti-ban-'));
+    tempDirs.push(dir);
+    const { handle } = makeBrowserHandle();
+    const socket = new FakeCdpSocket();
+    const seenTokens: string[] = [];
+    let attempt = 0;
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      checkAuth: (input) => {
+        seenTokens.push(input.accessToken);
+        attempt += 1;
+        if (attempt === 1) {
+          return Promise.reject(new RateLimitedError(100, 'rate limited'));
+        }
+        return Promise.resolve({
+          valid: true,
+          accountLabel: 'FreshUser',
+          platformUserId: 'fresh-uid',
+          market: 'US'
+        });
+      },
+      timeoutMs: 5_000,
+      nudgeDelayMs: 0
+    });
+
+    const promise = refresher({
+      userId: 'u1',
+      spDc: 'sp-dc-1',
+      previousAccessToken: 'old-stale-token'
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    socket.emit('open');
+
+    // 陈旧候选 1：与 previousAccessToken 一致，应直接忽略
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-stale',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer old-stale-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    // 候选 2：首次校验 429，不得早退
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-temp-429',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer token-429', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 候选 3：新令牌校验成功
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-fresh',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer token-fresh', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    const result = await promise;
+    expect(result.accessToken).toBe('token-fresh');
+    expect(seenTokens).toEqual(['token-429', 'token-fresh']);
+  });
+
+  it('超时前仅遭遇 429 时保留 RateLimitedError 而非误判 AuthExpiredError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-429-'));
+    tempDirs.push(dir);
+    let nowMs = 1_000_000;
+    const { handle } = makeBrowserHandle();
+    const launchBrowser = vi.fn(() => Promise.resolve(handle));
+    const socket = new FakeCdpSocket();
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser,
+      createWebSocket: () => socket,
+      checkAuth: () => Promise.reject(new RateLimitedError(5_000, 'Spotify 限流')),
+      now: () => nowMs,
+      cooldownMs: 60_000,
+      timeoutMs: 80,
+      nudgeDelayMs: 0
+    });
+
+    const first = refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    await new Promise((r) => setTimeout(r, 15));
+    socket.emit('open');
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r1',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer tok-1', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    await expect(first).rejects.toBeInstanceOf(RateLimitedError);
+    // 冷却期内再次调用同样复抛 RateLimitedError，且不再拉起浏览器
+    nowMs += 5_000;
+    await expect(refresher({ userId: 'u1', spDc: 'sp-dc-1' })).rejects.toBeInstanceOf(
+      RateLimitedError
+    );
+    expect(launchBrowser).toHaveBeenCalledTimes(1);
+  });
+
+  it('浏览器启动失败保留非 AuthExpiredError 的 DomainError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-launch-fail-'));
+    tempDirs.push(dir);
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.reject(new DomainError('UPSTREAM_TIMEOUT', '等待浏览器调试端口超时')),
+      cooldownMs: 60_000
+    });
+
+    let caught: unknown;
+    try {
+      await refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect(caught).not.toBeInstanceOf(AuthExpiredError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_TIMEOUT');
+  });
+
+  it('SpotifyTargetAdapter 续期时向 webSessionRefresher 透传 previousAccessToken', async () => {
+    const webSessionRefresher = vi.fn(() =>
+      Promise.resolve({
+        accessToken: 'new-web-token',
+        expiresAt: 10_000_000,
+        clientToken: 'ct',
+        spDc: 'dc',
+        apiBaseUrl: 'https://api.spotify.test',
+        accountLabel: 'U',
+        platformUserId: 'u1'
+      })
+    );
+    const adapter = new SpotifyTargetAdapter({
+      now: () => 5_000_000,
+      webSessionRefresher,
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ tracks: { items: [] } }), { status: 200 })
+        )
+      )
+    });
+
+    await adapter.searchCatalog(
+      {
+        id: 'acc-1',
+        userId: 'u1',
+        platform: 'spotify',
+        status: 'connected',
+        credentials: serializeSpotifyCredentials({
+          authMode: SPOTIFY_AUTH_MODE_WEB_SESSION,
+          accessToken: 'prev-web-token',
+          expiresAt: 4_000_000,
+          spDc: 'dc',
+          apiBaseUrl: 'https://api.spotify.test'
+        }),
+        cursor: null,
+        lastVerifiedAt: null,
+        createdAt: 1,
+        updatedAt: 1
+      },
+      'query'
+    );
+
+    expect(webSessionRefresher).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'u1',
+        previousAccessToken: 'prev-web-token'
+      })
+    );
+  });
+});
