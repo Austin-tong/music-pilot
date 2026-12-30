@@ -320,6 +320,7 @@ export async function defaultLaunchQqBrowser(input: QqLaunchBrowserInput): Promi
     '--remote-debugging-port=0',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-blink-features=AutomationControlled',
     '--new-window',
     input.targetUrl
   ];

@@ -11,10 +11,6 @@ import {
   type TargetCatalogTrack
 } from '../../../core/src/index.js';
 import type { AppleMusicRequestContext } from './credentials.js';
-import {
-  APPLE_MUSIC_ACCEPT_LANGUAGE,
-  APPLE_MUSIC_DESKTOP_USER_AGENT
-} from './public-developer-token.js';
 
 export type AppleMusicFetch = typeof globalThis.fetch;
 
@@ -26,6 +22,9 @@ export interface AppleMusicProtocolOptions {
 
 export const DEFAULT_APPLE_MUSIC_TIMEOUT_MS = 10_000;
 export const DEFAULT_APPLE_MUSIC_SEARCH_LIMIT = 10;
+export const APPLE_MUSIC_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+export const APPLE_MUSIC_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const DEFAULT_RETRY_AFTER_MS = 1_000;
 
 interface AppleMusicArtwork {
@@ -97,8 +96,8 @@ export function buildHeaders(ctx: AppleMusicRequestContext): Record<string, stri
     Origin: ctx.origin,
     Referer: `${ctx.origin}/`,
     Accept: 'application/json',
-    'Accept-Language': APPLE_MUSIC_ACCEPT_LANGUAGE,
-    'User-Agent': APPLE_MUSIC_DESKTOP_USER_AGENT
+    'User-Agent': APPLE_MUSIC_DESKTOP_USER_AGENT,
+    'Accept-Language': APPLE_MUSIC_ACCEPT_LANGUAGE
   };
 }
 

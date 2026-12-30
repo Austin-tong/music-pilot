@@ -9,6 +9,8 @@ export {
   type AppleMusicWebCredentials
 } from './credentials.js';
 export {
+  APPLE_MUSIC_ACCEPT_LANGUAGE,
+  APPLE_MUSIC_DESKTOP_USER_AGENT,
   CatalogTokenRejectedError,
   DEFAULT_APPLE_MUSIC_SEARCH_LIMIT,
   DEFAULT_APPLE_MUSIC_TIMEOUT_MS,
@@ -23,8 +25,6 @@ export {
   type AppleMusicProtocolOptions
 } from './protocol.js';
 export {
-  APPLE_MUSIC_ACCEPT_LANGUAGE,
-  APPLE_MUSIC_DESKTOP_USER_AGENT,
   DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL,
   DEFAULT_DEVELOPER_TOKEN_REFRESH_COOLDOWN_MS,
   PublicDeveloperTokenRefresher,

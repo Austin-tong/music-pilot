@@ -292,6 +292,7 @@ export async function defaultLaunchBrowser(input: LaunchBrowserInput): Promise<S
     '--remote-debugging-port=0',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-blink-features=AutomationControlled',
     '--new-window',
     input.targetUrl
   ];

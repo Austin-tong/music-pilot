@@ -13,6 +13,9 @@ import {
 export type SpotifyFetch = typeof globalThis.fetch;
 
 export const DEFAULT_SPOTIFY_TIMEOUT_MS = 10_000;
+export const SPOTIFY_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+export const SPOTIFY_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const DEFAULT_RETRY_AFTER_MS = 1_000;
 
 export interface SpotifyPkcePair {
@@ -146,7 +149,9 @@ async function requestSpotifyToken(
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/x-www-form-urlencoded',
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'User-Agent': SPOTIFY_DESKTOP_USER_AGENT,
+    'Accept-Language': SPOTIFY_ACCEPT_LANGUAGE
   };
   if (options.clientSecret) {
     const basic = Buffer.from(`${options.clientId}:${options.clientSecret}`, 'utf8').toString(

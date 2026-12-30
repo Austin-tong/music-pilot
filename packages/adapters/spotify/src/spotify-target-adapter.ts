@@ -153,7 +153,8 @@ export class SpotifyTargetAdapter implements TargetAdapter {
     }
 
     const refreshInput: Parameters<SpotifyWebSessionRefresher>[0] = {
-      userId: account.userId
+      userId: account.userId,
+      previousAccessToken: currentCtx.accessToken
     };
     if (currentCtx.spDc !== undefined) {
       refreshInput.spDc = currentCtx.spDc;

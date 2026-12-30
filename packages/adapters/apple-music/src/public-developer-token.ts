@@ -1,15 +1,15 @@
 import { DomainError } from '../../../core/src/index.js';
-import type { AppleMusicFetch } from './protocol.js';
+import {
+  APPLE_MUSIC_ACCEPT_LANGUAGE,
+  APPLE_MUSIC_DESKTOP_USER_AGENT,
+  type AppleMusicFetch
+} from './protocol.js';
 
 export const DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL = 'https://music.apple.com/us/new';
 export const DEFAULT_DEVELOPER_TOKEN_REFRESH_COOLDOWN_MS = 60_000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 10_000;
 const ALLOWED_PUBLIC_ORIGIN = 'https://music.apple.com';
 const MAX_REDIRECT_HOPS = 2;
-
-export const APPLE_MUSIC_DESKTOP_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-export const APPLE_MUSIC_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 
 const INDEX_BUNDLE_REGEX =
   /(?:src=["']|href=["']|["'])((?:https:\/\/music\.apple\.com)?\/assets\/index~[^"'?\s]+\.js)/gi;

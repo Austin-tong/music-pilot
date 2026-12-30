@@ -2,6 +2,8 @@ export {
   SyncPipeline,
   SourceChangedError,
   TargetChangedError,
+  SAFE_TARGET_UNAVAILABLE_MESSAGE,
+  isTargetTransientError,
   sameSourceVersion,
   sameTargetVersion,
   type BatchSyncResult,

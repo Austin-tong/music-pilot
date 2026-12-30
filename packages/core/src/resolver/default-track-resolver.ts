@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AuthExpiredError } from '../domain/errors.js';
+import { AuthExpiredError, RateLimitedError } from '../domain/errors.js';
 import { variantKindSchema } from '../domain/schemas.js';
 import type { ResolutionStage, UsageMetrics, VariantKind } from '../domain/types.js';
 import type { LlmGateway, LlmMessage, LlmToolDefinition } from '../seams/llm-gateway.js';
@@ -585,6 +585,9 @@ export class DefaultTrackResolver implements TrackResolver {
                 buildUsage(),
                 '目标平台授权已过期，请重新连接'
               );
+            }
+            if (error instanceof RateLimitedError) {
+              throw error;
             }
             // 严禁将适配器原始异常消息（可能包含凭据/token）回传给 LLM
             messages.push({

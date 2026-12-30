@@ -166,6 +166,7 @@ export const QISHUI_PC_USER_AGENT = 'LunaPC/3.3.0(359450208)';
 function buildQishuiPcHeaders(cookie: string): Record<string, string> {
   return {
     Accept: 'application/json, text/javascript',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
     'User-Agent': QISHUI_PC_USER_AGENT,
     'x-luna-background-type': 'foreground',
     'x-luna-is-background-req': '0',

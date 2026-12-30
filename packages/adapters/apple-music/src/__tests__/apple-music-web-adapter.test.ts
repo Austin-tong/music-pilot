@@ -550,25 +550,30 @@ describe('AppleMusicWebAdapter (L2 行为单测)', () => {
         targetAdapters: { apple_music: appleAdapter }
       });
 
-      const res = await pipeline.ingestAndSync(
-        userId,
-        [
-          {
-            platform: 'qishui',
-            platformTrackId: 'qs-101',
-            title: '晴天',
-            artist: '周杰伦',
-            album: '叶惠美',
-            isrc: null,
-            durationMs: null,
-            url: null
-          }
-        ],
-        { targetPlatform: 'apple_music', allowAgentFallback: false }
-      );
-
-      expect(res.abortedByAuthExpired).toBe(false);
-      expect(res.failed).toBe(1);
+      await expect(
+        pipeline.ingestAndSync(
+          userId,
+          [
+            {
+              platform: 'qishui',
+              platformTrackId: 'qs-101',
+              title: '晴天',
+              artist: '周杰伦',
+              album: '叶惠美',
+              isrc: null,
+              durationMs: null,
+              url: null
+            }
+          ],
+          { targetPlatform: 'apple_music', allowAgentFallback: false }
+        )
+      ).rejects.toSatisfy((error: unknown) => {
+        return (
+          !(error instanceof AuthExpiredError) &&
+          error instanceof DomainError &&
+          error.code === 'UPSTREAM_UNAVAILABLE'
+        );
+      });
 
       const persistedAccount = vault.getAccount(userId, 'apple_music');
       expect(persistedAccount?.status).toBe('connected');
