@@ -81,8 +81,7 @@ type RefreshEvent =
   | { type: 'http_429'; retryAfterSec: number }
   | { type: 'http_503' }
   | { type: 'invalid_check' }
-  | { type: 'valid_check' }
-  | { type: 'slow_valid_candidate_then_timeout' };
+  | { type: 'valid_check' };
 
 const refreshEventArb: fc.Arbitrary<RefreshEvent> = fc.oneof(
   { weight: 2, arbitrary: fc.constant({ type: 'stale_prev_token' as const }) },
@@ -91,8 +90,7 @@ const refreshEventArb: fc.Arbitrary<RefreshEvent> = fc.oneof(
   { weight: 2, arbitrary: fc.record({ type: fc.constant('http_429' as const), retryAfterSec: fc.integer({ min: 1, max: 600 }) }) },
   { weight: 1, arbitrary: fc.constant({ type: 'http_503' as const }) },
   { weight: 1, arbitrary: fc.constant({ type: 'invalid_check' as const }) },
-  { weight: 2, arbitrary: fc.constant({ type: 'valid_check' as const }) },
-  { weight: 1, arbitrary: fc.constant({ type: 'slow_valid_candidate_then_timeout' as const }) }
+  { weight: 2, arbitrary: fc.constant({ type: 'valid_check' as const }) }
 );
 
 describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
@@ -108,7 +106,18 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
           let nowMs = 1_000_000;
           const { handle, closeSpy } = makeBrowserHandle();
           const launchBrowser = vi.fn(() => Promise.resolve(handle));
+          const sockets: FakeCdpSocket[] = [];
           const socket = new FakeCdpSocket();
+          let createWsCall = 0;
+          const createWebSocket = vi.fn(() => {
+            createWsCall += 1;
+            if (createWsCall === 1) {
+              return socket;
+            }
+            const next = new FakeCdpSocket();
+            sockets.push(next);
+            return next;
+          });
 
           let verifyEndpointCalls = 0;
           let expected429Ms: number | null = null;
@@ -190,7 +199,7 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
             dataDir: dir,
             detectBrowser: () => '/usr/bin/fake-chrome',
             launchBrowser,
-            createWebSocket: () => socket,
+            createWebSocket,
             fetchImpl,
             now: () => nowMs,
             timeoutMs: 80,
@@ -237,7 +246,7 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
                     request: {
                       url: 'https://api-partner.spotify.com/pathfinder/v2/query',
                       headers: {
-                        Authorization: 'Bearer half-tok-${reqSeq}',
+                        Authorization: `Bearer half-tok-${reqSeq}`,
                         Cookie: 'sp_dc=sp-dc-pbt'
                       }
                     }
@@ -273,9 +282,6 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
                   }
                 });
                 break;
-              case 'slow_valid_candidate_then_timeout':
-                // 默认路径下无网络挂起，交由外层 timeoutMs 触发收尾
-                break;
             }
           }
 
@@ -309,20 +315,77 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
             expect(verifyEndpointCalls).toBe(0);
           }
 
-          // 不变量 2：收到 429 立即中止且冷却期严格 >= clampRetryAfterMs
+          // 不变量 2：收到 429 立即中止且冷却期严格 >= clampRetryAfterMs，完整周期验证（期限前拒绝 -> 他用户隔离 -> 恰好到期出窗恢复）
           if (caught instanceof RateLimitedError) {
             expect(sent429Ms).not.toBeNull();
             const requiredCooldown = clampRetryAfterMs(sent429Ms!);
+            const effectiveCooldown = Math.max(30_000, requiredCooldown);
             expect(caught.retryAfterMs).toBeGreaterThanOrEqual(requiredCooldown);
             rateLimitHits += 1;
 
-            // 冷却期内再次发起续期，绝不重新拉起浏览器，且复抛 RateLimitedError
-            nowMs += Math.max(0, requiredCooldown - 1);
+            // 1) 期限前 1ms 仍必须拒绝，且不重新拉起浏览器
+            nowMs += Math.max(0, effectiveCooldown - 1);
             await expect(
               refresher({ userId: 'u-pbt', spDc: 'sp-dc-pbt' })
             ).rejects.toBeInstanceOf(RateLimitedError);
             expect(launchBrowser).toHaveBeenCalledTimes(1);
             cooldownReThrowHits += 1;
+
+            // 2) 同一 refresher 实例下，第二用户不受 u-pbt 冷却影响，必须能独立拉起浏览器并成功出窗
+            const otherHandle = makeBrowserHandle();
+            launchBrowser.mockImplementationOnce(() => Promise.resolve(otherHandle.handle));
+            nextFetchMode = 'ok';
+            const otherPromise = refresher({ userId: 'u-other', spDc: 'sp-dc-other' });
+            await Promise.resolve();
+            await Promise.resolve();
+            const otherSocket = sockets[sockets.length - 1]!;
+            otherSocket.emit('open');
+            otherSocket.emitCdp({
+              method: 'Network.requestWillBeSent',
+              params: {
+                requestId: 'req-other-ok',
+                request: {
+                  url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+                  headers: {
+                    Authorization: 'Bearer other-fresh-tok',
+                    'client-token': 'ct-other',
+                    Cookie: 'sp_dc=sp-dc-other'
+                  }
+                }
+              }
+            });
+            const otherResult = await otherPromise;
+            expect(otherResult.accessToken).toBe('other-fresh-tok');
+            expect(otherHandle.closeSpy).toHaveBeenCalledTimes(1);
+            expect(launchBrowser).toHaveBeenCalledTimes(2);
+
+            // 3) 恰好到达冷却截止时间（nowMs === retryUntilMs）：同一 refresher 实例下原用户 u-pbt 必须重新拉起浏览器、成功出窗恢复并清理冷却
+            nowMs += 1;
+            const recoveryHandle = makeBrowserHandle();
+            launchBrowser.mockImplementationOnce(() => Promise.resolve(recoveryHandle.handle));
+            const recoveryPromise = refresher({ userId: 'u-pbt', spDc: 'sp-dc-pbt' });
+            await Promise.resolve();
+            await Promise.resolve();
+            const recoverySocket = sockets[sockets.length - 1]!;
+            recoverySocket.emit('open');
+            recoverySocket.emitCdp({
+              method: 'Network.requestWillBeSent',
+              params: {
+                requestId: 'req-recovery-ok',
+                request: {
+                  url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+                  headers: {
+                    Authorization: 'Bearer recovery-fresh-tok',
+                    'client-token': 'ct-recovery',
+                    Cookie: 'sp_dc=sp-dc-pbt'
+                  }
+                }
+              }
+            });
+            const recoveryRes = await recoveryPromise;
+            expect(recoveryRes.accessToken).toBe('recovery-fresh-tok');
+            expect(recoveryHandle.closeSpy).toHaveBeenCalledTimes(1);
+            expect(launchBrowser).toHaveBeenCalledTimes(3);
           }
         }
       ),
@@ -332,6 +395,116 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
     // 强制防空命中：确保 429 冷却断言在随机序列中真实执行过
     expect(rateLimitHits).toBeGreaterThan(0);
     expect(cooldownReThrowHits).toBeGreaterThan(0);
+  });
+
+  it('超 1 小时 Retry-After（7200s）被钳制在 3,600,000ms 上限，恰好到期后同一用户立即出窗恢复', async () => {
+    const dir = makeTempDir('sp-pbt-clamp-');
+    let nowMs = 5_000_000;
+    const handles: Array<{ handle: SpawnedBrowserHandle; closeSpy: ReturnType<typeof vi.fn> }> = [];
+    const launchBrowser = vi.fn(() => {
+      const h = makeBrowserHandle();
+      handles.push(h);
+      return Promise.resolve(h.handle);
+    });
+    const sockets: FakeCdpSocket[] = [];
+    let return429 = true;
+
+    const fetchImpl: typeof globalThis.fetch = vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/pathfinder/v2/query') || url.includes('/v1/me')) {
+        if (return429) {
+          return Promise.resolve(
+            new Response('rate limited', {
+              status: 429,
+              headers: { 'retry-after': '7200' }
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: { me: { profile: { accountId: 'u-clamp', name: 'Clamp', uri: 'spotify:user:u-clamp' } } }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser,
+      createWebSocket: () => {
+        const s = new FakeCdpSocket();
+        sockets.push(s);
+        return s;
+      },
+      fetchImpl,
+      now: () => nowMs,
+      timeoutMs: 80,
+      cooldownMs: 30_000,
+      nudgeDelayMs: 0
+    });
+
+    const first = refresher({ userId: 'u-clamp', spDc: 'sp-dc-c' });
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[0]!.emit('open');
+    sockets[0]!.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'req-clamp-1',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: {
+            Authorization: 'Bearer clamp-tok-1',
+            'client-token': 'ct-1',
+            Cookie: 'sp_dc=sp-dc-c'
+          }
+        }
+      }
+    });
+
+    await expect(first).rejects.toMatchObject({
+      code: 'RATE_LIMITED',
+      retryAfterMs: 3_600_000
+    });
+    expect(handles[0]!.closeSpy).toHaveBeenCalledTimes(1);
+
+    // 3,599,999ms 仍在冷却期内：绝不重开浏览器
+    nowMs += 3_599_999;
+    await expect(refresher({ userId: 'u-clamp', spDc: 'sp-dc-c' })).rejects.toBeInstanceOf(
+      RateLimitedError
+    );
+    expect(launchBrowser).toHaveBeenCalledTimes(1);
+
+    // 恰好 3,600,000ms 出窗：重新拉起浏览器并成功恢复
+    nowMs += 1;
+    return429 = false;
+    const second = refresher({ userId: 'u-clamp', spDc: 'sp-dc-c' });
+    await Promise.resolve();
+    await Promise.resolve();
+    sockets[1]!.emit('open');
+    sockets[1]!.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'req-clamp-2',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: {
+            Authorization: 'Bearer clamp-tok-2',
+            'client-token': 'ct-2',
+            Cookie: 'sp_dc=sp-dc-c'
+          }
+        }
+      }
+    });
+    const recovered = await second;
+    expect(recovered.accessToken).toBe('clamp-tok-2');
+    expect(launchBrowser).toHaveBeenCalledTimes(2);
+    expect(handles[1]!.closeSpy).toHaveBeenCalledTimes(1);
   });
 
   it('不变量 3/4：已有有效非匿名候选（含在途校验）遇总超时必返 UPSTREAM_TIMEOUT 而非 AuthExpiredError，且零泄漏', async () => {

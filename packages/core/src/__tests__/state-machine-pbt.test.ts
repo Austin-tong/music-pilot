@@ -23,13 +23,14 @@ const MASTER_KEY = Buffer.from('0123456789abcdef0123456789abcdef').toString('bas
 
 type TargetPlatform = 'apple_music' | 'spotify';
 type TargetFaultMode = 'ok' | 'rate_limit' | 'transient_503' | 'single_400';
+type FaultStage = 'search' | 'write';
 
 type SchedulerEvent =
   | { type: 'new_track'; count: number }
-  | { type: 'apple_429'; retryAfterMs: number }
-  | { type: 'spotify_429'; retryAfterMs: number }
-  | { type: 'apple_503' }
-  | { type: 'spotify_503' }
+  | { type: 'apple_429'; retryAfterMs: number; stage: FaultStage }
+  | { type: 'spotify_429'; retryAfterMs: number; stage: FaultStage }
+  | { type: 'apple_503'; stage: FaultStage }
+  | { type: 'spotify_503'; stage: FaultStage }
   | { type: 'apple_400' }
   | { type: 'spotify_400' }
   | { type: 'clear_faults' }
@@ -88,10 +89,16 @@ function createHarness(options: HarnessOptions = {}) {
   const trackResolver = new DefaultTrackResolver({ vaultStore });
   const entitlementGate = new OpenSourceEntitlementGate();
 
-  const faultModes: Record<TargetPlatform, TargetFaultMode> = {
+  const searchFaultModes: Record<TargetPlatform, TargetFaultMode> = {
     apple_music: 'ok',
     spotify: 'ok'
   };
+  const writeFaultModes: Record<TargetPlatform, TargetFaultMode> = {
+    apple_music: 'ok',
+    spotify: 'ok'
+  };
+  let searchFaultHits = 0;
+  let writeFaultHits = 0;
   const retryAfterMs: Record<TargetPlatform, number> = {
     apple_music: 60_000,
     spotify: 60_000
@@ -109,24 +116,29 @@ function createHarness(options: HarnessOptions = {}) {
     id: platform,
     checkAuth: () => Promise.resolve({ valid: true, accountLabel: platform, expiresAt: null }),
     searchCatalog: (_acc, query) => {
-      const mode = faultModes[platform];
+      const mode = searchFaultModes[platform];
       if (mode === 'rate_limit') {
-        return Promise.reject(new RateLimitedError(retryAfterMs[platform], `${platform} 429`));
+        searchFaultHits += 1;
+        return Promise.reject(new RateLimitedError(retryAfterMs[platform], `${platform} search 429`));
       }
       if (mode === 'transient_503') {
-        return Promise.reject(new DomainError('UPSTREAM_ERROR', `HTTP 503 ${platform} unavailable`));
+        searchFaultHits += 1;
+        return Promise.reject(new DomainError('UPSTREAM_ERROR', `HTTP 503 ${platform} search unavailable`));
       }
       return Promise.resolve([makeCatalogTrack(platform, query)]);
     },
     addToLibrary: (_acc, catalogTrackId) => {
-      const mode = faultModes[platform];
+      const mode = writeFaultModes[platform];
       if (mode === 'rate_limit') {
-        return Promise.reject(new RateLimitedError(retryAfterMs[platform], `${platform} 429`));
+        writeFaultHits += 1;
+        return Promise.reject(new RateLimitedError(retryAfterMs[platform], `${platform} write 429`));
       }
       if (mode === 'transient_503') {
-        return Promise.reject(new DomainError('UPSTREAM_ERROR', `HTTP 503 ${platform} unavailable`));
+        writeFaultHits += 1;
+        return Promise.reject(new DomainError('UPSTREAM_ERROR', `HTTP 503 ${platform} write unavailable`));
       }
       if (mode === 'single_400' && badTrackSeq[platform] === catalogTrackId) {
+        writeFaultHits += 1;
         return Promise.reject(new DomainError('UPSTREAM_ERROR', `HTTP 400 invalid track`));
       }
       const map = writeCounts[platform];
@@ -223,7 +235,10 @@ function createHarness(options: HarnessOptions = {}) {
     vaultStore,
     syncPipeline,
     scheduler,
-    faultModes,
+    searchFaultModes,
+    writeFaultModes,
+    getSearchFaultHits: () => searchFaultHits,
+    getWriteFaultHits: () => writeFaultHits,
     retryAfterMs,
     badTrackSeq,
     writeCounts,
@@ -242,8 +257,10 @@ function createHarness(options: HarnessOptions = {}) {
       forceEmptyNext = flag;
     },
     clearFaults: () => {
-      faultModes.apple_music = 'ok';
-      faultModes.spotify = 'ok';
+      searchFaultModes.apple_music = 'ok';
+      searchFaultModes.spotify = 'ok';
+      writeFaultModes.apple_music = 'ok';
+      writeFaultModes.spotify = 'ok';
       badTrackSeq.apple_music = null;
       badTrackSeq.spotify = null;
     },
@@ -253,12 +270,14 @@ function createHarness(options: HarnessOptions = {}) {
   };
 }
 
+const faultStageArb: fc.Arbitrary<FaultStage> = fc.constantFrom<FaultStage>('search', 'write');
+
 const schedulerEventArb: fc.Arbitrary<SchedulerEvent> = fc.oneof(
   { weight: 3, arbitrary: fc.record({ type: fc.constant('new_track' as const), count: fc.integer({ min: 1, max: 3 }) }) },
-  { weight: 2, arbitrary: fc.record({ type: fc.constant('apple_429' as const), retryAfterMs: fc.integer({ min: 5_000, max: 300_000 }) }) },
-  { weight: 2, arbitrary: fc.record({ type: fc.constant('spotify_429' as const), retryAfterMs: fc.integer({ min: 5_000, max: 300_000 }) }) },
-  { weight: 2, arbitrary: fc.constant({ type: 'apple_503' as const }) },
-  { weight: 2, arbitrary: fc.constant({ type: 'spotify_503' as const }) },
+  { weight: 2, arbitrary: fc.record({ type: fc.constant('apple_429' as const), retryAfterMs: fc.integer({ min: 5_000, max: 300_000 }), stage: faultStageArb }) },
+  { weight: 2, arbitrary: fc.record({ type: fc.constant('spotify_429' as const), retryAfterMs: fc.integer({ min: 5_000, max: 300_000 }), stage: faultStageArb }) },
+  { weight: 2, arbitrary: fc.record({ type: fc.constant('apple_503' as const), stage: faultStageArb }) },
+  { weight: 2, arbitrary: fc.record({ type: fc.constant('spotify_503' as const), stage: faultStageArb }) },
   { weight: 1, arbitrary: fc.constant({ type: 'apple_400' as const }) },
   { weight: 1, arbitrary: fc.constant({ type: 'spotify_400' as const }) },
   { weight: 2, arbitrary: fc.constant({ type: 'clear_faults' as const }) },
@@ -272,6 +291,8 @@ const schedulerEventArb: fc.Arbitrary<SchedulerEvent> = fc.oneof(
 describe('SyncPipeline + SyncScheduler 属性测试（fast-check）', () => {
   it('不变量 1/2/3/4：乱序交错事件下 429/5xx 不推进游标、不标过期、幂等无重复、manualSync 不提前退避', async () => {
     const seed = 20261231;
+    let totalSearchFaultHits = 0;
+    let totalWriteFaultHits = 0;
     await fc.assert(
       fc.asyncProperty(
         fc.array(schedulerEventArb, { minLength: 4, maxLength: 18 }),
@@ -285,23 +306,39 @@ describe('SyncPipeline + SyncScheduler 属性测试（fast-check）', () => {
                   h.pushTracks(event.count);
                   break;
                 case 'apple_429':
-                  h.faultModes.apple_music = 'rate_limit';
+                  if (event.stage === 'search') {
+                    h.searchFaultModes.apple_music = 'rate_limit';
+                  } else {
+                    h.writeFaultModes.apple_music = 'rate_limit';
+                  }
                   h.retryAfterMs.apple_music = event.retryAfterMs;
                   break;
                 case 'spotify_429':
-                  h.faultModes.spotify = 'rate_limit';
+                  if (event.stage === 'search') {
+                    h.searchFaultModes.spotify = 'rate_limit';
+                  } else {
+                    h.writeFaultModes.spotify = 'rate_limit';
+                  }
                   h.retryAfterMs.spotify = event.retryAfterMs;
                   break;
                 case 'apple_503':
-                  h.faultModes.apple_music = 'transient_503';
+                  if (event.stage === 'search') {
+                    h.searchFaultModes.apple_music = 'transient_503';
+                  } else {
+                    h.writeFaultModes.apple_music = 'transient_503';
+                  }
                   break;
                 case 'spotify_503':
-                  h.faultModes.spotify = 'transient_503';
+                  if (event.stage === 'search') {
+                    h.searchFaultModes.spotify = 'transient_503';
+                  } else {
+                    h.writeFaultModes.spotify = 'transient_503';
+                  }
                   break;
                 case 'apple_400': {
                   const feed = h.getSourceFeed();
                   if (feed.length > 0) {
-                    h.faultModes.apple_music = 'single_400';
+                    h.writeFaultModes.apple_music = 'single_400';
                     h.badTrackSeq.apple_music = `apple_music-cat-${feed.length}`;
                   }
                   break;
@@ -309,7 +346,7 @@ describe('SyncPipeline + SyncScheduler 属性测试（fast-check）', () => {
                 case 'spotify_400': {
                   const feed = h.getSourceFeed();
                   if (feed.length > 0) {
-                    h.faultModes.spotify = 'single_400';
+                    h.writeFaultModes.spotify = 'single_400';
                     h.badTrackSeq.spotify = `spotify-cat-${feed.length}`;
                   }
                   break;
@@ -409,12 +446,18 @@ describe('SyncPipeline + SyncScheduler 属性测试（fast-check）', () => {
               }
             }
           } finally {
+            totalSearchFaultHits += h.getSearchFaultHits();
+            totalWriteFaultHits += h.getWriteFaultHits();
             h.close();
           }
         }
       ),
       { seed, numRuns: 100 }
     );
+
+    // 强制防空命中：确保搜索阶段与写入阶段的 429/503/400 故障注入均真实命中
+    expect(totalSearchFaultHits).toBeGreaterThan(0);
+    expect(totalWriteFaultHits).toBeGreaterThan(0);
   });
 
   it('不变量 5：批内任意位置出现单曲 400 绝不阻塞后续健康曲目入库与同步', async () => {
@@ -429,7 +472,7 @@ describe('SyncPipeline + SyncScheduler 属性测试（fast-check）', () => {
           try {
             h.pushTracks(batchSize);
             const badSeq = badIndex + 1;
-            h.faultModes.apple_music = 'single_400';
+            h.writeFaultModes.apple_music = 'single_400';
             h.badTrackSeq.apple_music = `apple_music-cat-${badSeq}`;
 
             const result = await h.syncPipeline.ingestAndSync(USER_ID, h.getSourceFeed(), {
@@ -464,7 +507,7 @@ describe('Stryker 高危幸存变异体定向补强（sync-scheduler）', () => 
     const h = createHarness({ enableDualTargets: false });
     try {
       h.pushTracks(1);
-      h.faultModes.apple_music = 'rate_limit';
+      h.searchFaultModes.apple_music = 'rate_limit';
       h.retryAfterMs.apple_music = 300_000;
 
       const res = await h.scheduler.tickSource('qishui');
@@ -505,7 +548,7 @@ describe('Stryker 高危幸存变异体定向补强（sync-scheduler）', () => 
     const h = createHarness({ enableDualTargets: true });
     try {
       h.pushTracks(1);
-      h.faultModes.apple_music = 'transient_503';
+      h.searchFaultModes.apple_music = 'transient_503';
 
       const res = await h.scheduler.tickSource('qishui');
       expect(res.status).toBe('failed');
@@ -528,7 +571,7 @@ describe('Stryker 高危幸存变异体定向补强（sync-scheduler）', () => 
     const h = createHarness({ enableDualTargets: true });
     try {
       h.pushTracks(1);
-      h.faultModes.apple_music = 'rate_limit';
+      h.searchFaultModes.apple_music = 'rate_limit';
       h.retryAfterMs.apple_music = 120_000;
 
       const res = await h.scheduler.tickSource('qishui');

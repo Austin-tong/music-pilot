@@ -1382,6 +1382,24 @@ export class SyncPipeline {
         if (sanitized instanceof RateLimitedError) {
           this.recordTargetRateLimit(targetAdapter.id, sanitized);
         }
+        // 已创建权威曲目后若目标写入抛领域错误（429/503/超时等），先挂载来源关联，
+        // 避免产生无来源孤儿 canonical_tracks 导致后续目标或重试重复建档。
+        if (options.persistSourceItem) {
+          this.vaultStore.linkPlatformItem({
+            userId,
+            canonicalTrackId: canonical.id,
+            platform: sourceItem.platform,
+            role: 'source',
+            platformTrackId: sourceItem.platformTrackId,
+            rawTitle: sourceItem.title,
+            rawArtist: sourceItem.artist,
+            rawAlbum: sourceItem.album,
+            rawUrl: sourceItem.url,
+            variantKind: resolution.sourceVariantKind,
+            syncStatus: 'failed',
+            matchReason: sanitized.message
+          });
+        }
         throw sanitized;
       }
 
