@@ -321,7 +321,7 @@ describe('Spotify 隔夜 expired 根因修复', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('忽略与 previousAccessToken 相同的陈旧候选，遇 429 不早退并等待新令牌成功', async () => {
+  it('忽略与 previousAccessToken 相同的陈旧候选，遇瞬态 503 不早退并等待新令牌成功', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sp-anti-ban-'));
     tempDirs.push(dir);
     const { handle } = makeBrowserHandle();
@@ -338,7 +338,7 @@ describe('Spotify 隔夜 expired 根因修复', () => {
         seenTokens.push(input.accessToken);
         attempt += 1;
         if (attempt === 1) {
-          return Promise.reject(new RateLimitedError(100, 'rate limited'));
+          return Promise.reject(new DomainError('UPSTREAM_ERROR', 'upstream 503'));
         }
         return Promise.resolve({
           valid: true,
@@ -372,14 +372,14 @@ describe('Spotify 隔夜 expired 根因修复', () => {
       }
     });
 
-    // 候选 2：首次校验 429，不得早退
+    // 候选 2：瞬态 503，不得早退
     socket.emitCdp({
       method: 'Network.requestWillBeSent',
       params: {
-        requestId: 'r-temp-429',
+        requestId: 'r-temp-503',
         request: {
           url: 'https://api-partner.spotify.com/pathfinder/v2/query',
-          headers: { Authorization: 'Bearer token-429', Cookie: 'sp_dc=sp-dc-1' }
+          headers: { Authorization: 'Bearer token-503', Cookie: 'sp_dc=sp-dc-1' }
         }
       }
     });
@@ -400,7 +400,196 @@ describe('Spotify 隔夜 expired 根因修复', () => {
 
     const result = await promise;
     expect(result.accessToken).toBe('token-fresh');
-    expect(seenTokens).toEqual(['token-429', 'token-fresh']);
+    expect(seenTokens).toEqual(['token-503', 'token-fresh']);
+  });
+
+  it('P1②: 新 accessToken 到来时清零旧 expiresAt，不再被旧过期时间污染', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-stale-exp-'));
+    tempDirs.push(dir);
+    const nowMs = 1_000_000;
+    const { handle } = makeBrowserHandle();
+    const socket = new FakeCdpSocket();
+    const checkAuth = vi.fn(() =>
+      Promise.resolve({
+        valid: true,
+        accountLabel: 'FreshUser',
+        platformUserId: 'fresh-uid',
+        market: 'US'
+      })
+    );
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      checkAuth,
+      now: () => nowMs,
+      timeoutMs: 5_000,
+      nudgeDelayMs: 0
+    });
+
+    const promise = refresher({
+      userId: 'u1',
+      spDc: 'sp-dc-1',
+      previousAccessToken: 'old-token'
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    socket.emit('open');
+
+    // 先捕获带已过期 expiresAt 的旧 token 响应体
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'req-old',
+        request: {
+          url: 'https://open.spotify.com/api/token',
+          headers: { Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+    socket.emitCdp({
+      method: 'Network.loadingFinished',
+      params: { requestId: 'req-old' }
+    });
+    // 直接通过 getTokenBody 匹配（FakeCdpSocket.send 不追踪 id，故用新 token 的 Authorization 头验证清零）
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'req-old-auth',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer old-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'req-new-auth',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer brand-new-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    const refreshed = await promise;
+    expect(refreshed.accessToken).toBe('brand-new-token');
+    expect(refreshed.expiresAt).toBe(nowMs + 3_600_000);
+    expect(checkAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1②: 总超时触发时中止在途 checkAuth 并返回 UPSTREAM_TIMEOUT 而非 AuthExpiredError', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-inflight-timeout-'));
+    tempDirs.push(dir);
+    const { handle } = makeBrowserHandle();
+    const socket = new FakeCdpSocket();
+    let aborted = false;
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      checkAuth: (input) =>
+        new Promise((_resolve, reject) => {
+          input.signal?.addEventListener('abort', () => {
+            aborted = true;
+            reject(new DomainError('UPSTREAM_TIMEOUT', 'aborted'));
+          });
+        }),
+      timeoutMs: 60,
+      nudgeDelayMs: 0
+    });
+
+    const promise = refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    await new Promise((r) => setTimeout(r, 10));
+    socket.emit('open');
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-slow',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer slow-new-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(aborted).toBe(true);
+    expect(caught).toBeInstanceOf(DomainError);
+    expect(caught).not.toBeInstanceOf(AuthExpiredError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_TIMEOUT');
+  });
+
+  it('P1③: 收到 600s RateLimitedError 立刻中止续期且冷却不截断到 60s/90s', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-429-full-'));
+    tempDirs.push(dir);
+    let nowMs = 1_000_000;
+    const { handle } = makeBrowserHandle();
+    const launchBrowser = vi.fn(() => Promise.resolve(handle));
+    const socket = new FakeCdpSocket();
+    const checkAuth = vi.fn(() => Promise.reject(new RateLimitedError(600_000, 'Spotify 限流')));
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser,
+      createWebSocket: () => socket,
+      checkAuth,
+      now: () => nowMs,
+      cooldownMs: 60_000,
+      timeoutMs: 5_000,
+      nudgeDelayMs: 0
+    });
+
+    const first = refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    await new Promise((r) => setTimeout(r, 15));
+    socket.emit('open');
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r1',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer tok-1', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+    // 立即再发一个新候选：也不得追打
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r2',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer tok-2', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    await expect(first).rejects.toBeInstanceOf(RateLimitedError);
+    expect(checkAuth).toHaveBeenCalledTimes(1);
+
+    // 100s 后仍在 600s 冷却期内，绝不被 60s/90s 击穿
+    nowMs += 100_000;
+    let caught: unknown;
+    try {
+      await refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RateLimitedError);
+    expect((caught as RateLimitedError).retryAfterMs).toBe(500_000);
+    expect(launchBrowser).toHaveBeenCalledTimes(1);
   });
 
   it('超时前仅遭遇 429 时保留 RateLimitedError 而非误判 AuthExpiredError', async () => {

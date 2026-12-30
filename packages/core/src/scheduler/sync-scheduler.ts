@@ -1,6 +1,12 @@
-import { AuthExpiredError, NotFoundError, RateLimitedError } from '../domain/errors.js';
+import {
+  AuthExpiredError,
+  NotFoundError,
+  RateLimitedError,
+  clampRetryAfterMs
+} from '../domain/errors.js';
 import type { PlatformId } from '../domain/types.js';
 import {
+  isTargetTransientError,
   sameSourceVersion,
   SourceChangedError,
   TargetChangedError,
@@ -217,10 +223,21 @@ export class SyncScheduler {
       if (!state) {
         continue;
       }
+      const delayMs = this.applyJitter(this.intervalMs);
+      const nextCandidate = nowMs + delayMs;
+      // 活跃 429 退避期内绝不清空退避状态，也不缩短已排定的较晚 nextRunAt（只推迟不提前）
+      if (state.consecutiveRateLimits > 0 && state.nextRunAt > nowMs) {
+        if (nextCandidate > state.nextRunAt) {
+          state.nextRunAt = nextCandidate;
+          if (this.running && !state.paused && !state.running) {
+            this.scheduleNext(platform, nextCandidate - nowMs);
+          }
+        }
+        continue;
+      }
       state.consecutiveIdleTicks = 0;
       state.consecutiveFailures = 0;
-      const delayMs = this.applyJitter(this.intervalMs);
-      state.nextRunAt = nowMs + delayMs;
+      state.nextRunAt = nextCandidate;
       if (this.running && !state.paused && !state.running) {
         this.scheduleNext(platform, delayMs);
       }
@@ -528,6 +545,10 @@ export class SyncScheduler {
         fetchedCount += page.items.length;
 
         let anyTargetBlocked = false;
+        let hasAuthExpiredTarget = false;
+        let firstRateLimitedError: RateLimitedError | null = null;
+        let rateLimitedTargetCount = 0;
+        let transientTargetCount = 0;
         const deliveredTargetPlatforms = new Set<PlatformId>();
         const deliveryAttempted = page.items.length > 0;
         if (page.items.length > 0) {
@@ -543,6 +564,9 @@ export class SyncScheduler {
               if (batch.abortedByAuthExpired || batch.abortedByTargetChanged) {
                 // 单目标授权失效/绑定变更仅冻结源游标，仍继续向其他已连接目标投递
                 anyTargetBlocked = true;
+                if (batch.abortedByAuthExpired) {
+                  hasAuthExpiredTarget = true;
+                }
               } else {
                 deliveredTargetPlatforms.add(targetPlatform);
               }
@@ -554,6 +578,23 @@ export class SyncScheduler {
                 // 目标边界单独处理：仅标记该目标 expired，绝不影响来源账号状态
                 this.markTargetExpiredConditionally(targetPlatform);
                 anyTargetBlocked = true;
+                hasAuthExpiredTarget = true;
+                continue;
+              }
+              if (error instanceof RateLimitedError) {
+                // 单目标限流：跳过当前目标继续向其他健康目标投递，全部处理完后再冻结源游标并退避
+                anyTargetBlocked = true;
+                rateLimitedTargetCount += 1;
+                const clamped = clampRetryAfterMs(error.retryAfterMs);
+                if (!firstRateLimitedError || clamped > firstRateLimitedError.retryAfterMs) {
+                  firstRateLimitedError = new RateLimitedError(clamped, error.message);
+                }
+                continue;
+              }
+              if (isTargetTransientError(error)) {
+                // 单目标瞬态不可用：绝不标 expired，跳过并继续向其他健康目标投递，随后冻结源游标
+                anyTargetBlocked = true;
+                transientTargetCount += 1;
                 continue;
               }
               if (error instanceof TargetChangedError || error instanceof NotFoundError) {
@@ -566,8 +607,19 @@ export class SyncScheduler {
           }
         }
 
+        // 若本页所有目标均因限流失败且零健康目标成功，直接抛出 RateLimitedError 走统一限流退避
+        if (
+          deliveryAttempted &&
+          deliveredTargetPlatforms.size === 0 &&
+          targetsToDeliver.length > 0 &&
+          rateLimitedTargetCount === targetsToDeliver.length &&
+          firstRateLimitedError !== null
+        ) {
+          throw firstRateLimitedError;
+        }
+
         // 起始已有 expired 目标（拉取期间可能已重连但本轮未投递）、本页计划目标未全部投递、
-        // 仍绑定的 expired 目标、或任一目标本轮熔断时，严禁推进来源游标，避免漏歌
+        // 仍绑定的 expired 目标、或任一目标本轮熔断/限流/瞬态失败时，严禁推进来源游标，避免漏歌
         const undeliveredTargetPlatforms = deliveryAttempted
           ? plannedTargetPlatforms.filter((targetPlatform) => !deliveredTargetPlatforms.has(targetPlatform))
           : [];
@@ -577,8 +629,33 @@ export class SyncScheduler {
           undeliveredTargetPlatforms.length > 0 ||
           this.resolveBoundExpiredTargetPlatforms().length > 0
         ) {
+          if (rateLimitedTargetCount > 0 && firstRateLimitedError !== null) {
+            state.consecutiveRateLimits += 1;
+            state.lastErrorCode = 'RATE_LIMITED';
+            const expDelay = Math.min(
+              this.maxBackoffMs,
+              this.baseBackoffMs * 2 ** (state.consecutiveRateLimits - 1)
+            );
+            const boundedRetryAfter = Math.min(
+              this.maxBackoffMs,
+              clampRetryAfterMs(firstRateLimitedError.retryAfterMs)
+            );
+            const delayMs = this.applyPositiveJitter(Math.max(expDelay, boundedRetryAfter));
+            state.nextRunAt = this.now() + delayMs;
+            return this.emitTick({
+              platform,
+              status: 'rate_limited',
+              fetchedCount,
+              batches,
+              cursorUpdated,
+              nextRunAt: state.nextRunAt
+            });
+          }
           state.consecutiveFailures += 1;
-          state.lastErrorCode = 'TARGET_AUTH_EXPIRED';
+          state.lastErrorCode =
+            transientTargetCount > 0 && !hasAuthExpiredTarget
+              ? 'TARGET_TEMPORARILY_UNAVAILABLE'
+              : 'TARGET_AUTH_EXPIRED';
           state.nextRunAt = this.now() + this.computeFailureBackoffMs(state);
           return this.emitTick({
             platform,
@@ -645,7 +722,10 @@ export class SyncScheduler {
           this.maxBackoffMs,
           this.baseBackoffMs * 2 ** (state.consecutiveRateLimits - 1)
         );
-        const boundedRetryAfter = Math.min(this.maxBackoffMs, Math.max(0, error.retryAfterMs));
+        const boundedRetryAfter = Math.min(
+          this.maxBackoffMs,
+          clampRetryAfterMs(error.retryAfterMs)
+        );
         const delayMs = this.applyPositiveJitter(Math.max(expDelay, boundedRetryAfter));
         state.nextRunAt = this.now() + delayMs;
         return this.emitTick({

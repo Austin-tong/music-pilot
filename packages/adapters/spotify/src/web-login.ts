@@ -15,7 +15,8 @@ import { join } from 'node:path';
 import {
   AuthExpiredError,
   DomainError,
-  RateLimitedError
+  RateLimitedError,
+  clampRetryAfterMs
 } from '../../../core/src/index.js';
 import {
   DEFAULT_SPOTIFY_API_BASE_URL,
@@ -167,6 +168,8 @@ export interface SpotifyWebLoginCheckInput {
   profileQuery?: SpotifyPathfinderQueryMeta;
   /** 从 Web Player 请求体捕获的 accountAttributes persistedQuery 元数据。 */
   accountQuery?: SpotifyPathfinderQueryMeta;
+  /** 可选外部中止信号（无头续期总超时/清理时立即中止在途校验）。 */
+  signal?: AbortSignal;
 }
 
 export type SpotifyWebLoginAuthChecker = (
@@ -1084,6 +1087,8 @@ function createSpotifyCdpCollector(
           if (payload.accessToken) {
             if (payload.accessToken !== capturedAccessToken) {
               capturedIsAnonymous = payload.isAnonymous;
+              // 新 accessToken 到来时清零旧 expiresAt，绝不把上一个 token 的过期时间污染给新 token
+              capturedExpiresAt = null;
             } else if (payload.isAnonymous !== null) {
               capturedIsAnonymous = payload.isAnonymous;
             }
@@ -1284,8 +1289,9 @@ function createSpotifyCdpCollector(
       );
       if (bearer) {
         if (bearer !== capturedAccessToken) {
-          // 新的 Bearer 到来时重置匿名标记，等对应 /api/token 响应体或校验接口判定
+          // 新的 Bearer 到来时重置匿名标记与旧过期时间，等对应 /api/token 响应体或校验接口判定
           capturedIsAnonymous = null;
+          capturedExpiresAt = null;
         }
         capturedAccessToken = bearer;
       }
@@ -1426,6 +1432,16 @@ export async function verifySpotifyWebSession(
     Math.trunc(options.timeoutMs ?? DEFAULT_SPOTIFY_TIMEOUT_MS)
   );
   const controller = new AbortController();
+  const onExternalAbort = (): void => {
+    controller.abort(input.signal?.reason);
+  };
+  if (input.signal) {
+    if (input.signal.aborted) {
+      onExternalAbort();
+    } else {
+      input.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
@@ -1564,6 +1580,9 @@ export async function verifySpotifyWebSession(
     );
   } finally {
     clearTimeout(timer);
+    if (input.signal) {
+      input.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -2130,16 +2149,19 @@ export interface SpotifyWebSessionRefresherOptions {
 }
 
 interface RefreshCooldownEntry {
-  failedAt: number;
+  retryUntilMs: number;
   error: DomainError;
 }
 
-function cloneDomainError(error: DomainError): DomainError {
+function cloneDomainError(error: DomainError, overrideRetryAfterMs?: number): DomainError {
   if (error instanceof AuthExpiredError) {
     return new AuthExpiredError('spotify', error.message);
   }
   if (error instanceof RateLimitedError) {
-    return new RateLimitedError(error.retryAfterMs, error.message);
+    return new RateLimitedError(
+      clampRetryAfterMs(overrideRetryAfterMs ?? error.retryAfterMs),
+      error.message
+    );
   }
   return new DomainError(error.code, error.message);
 }
@@ -2211,9 +2233,9 @@ export function createSpotifyWebSessionRefresher(
     }
 
     const cooldown = cooldowns.get(input.userId);
-    if (cooldown && now() - cooldown.failedAt < cooldownMs) {
-      // 冷却期内不拉起浏览器，直接复抛上次错误（保留瞬态/限流语义，避免误标 expired）
-      throw cloneDomainError(cooldown.error);
+    if (cooldown && now() < cooldown.retryUntilMs) {
+      // 冷却期内不拉起浏览器，直接复抛上次错误（保留剩余限流时间与瞬态语义，避免击穿 429 冷却或误标 expired）
+      throw cloneDomainError(cooldown.error, cooldown.retryUntilMs - now());
     }
 
     const task = (async (): Promise<SpotifyWebSessionRefreshResult> => {
@@ -2223,9 +2245,16 @@ export function createSpotifyWebSessionRefresher(
         return refreshed;
       } catch (error) {
         const domainError = normalizeTransientError(error);
+        const effectiveCooldownMs =
+          domainError instanceof RateLimitedError
+            ? Math.max(cooldownMs, clampRetryAfterMs(domainError.retryAfterMs))
+            : cooldownMs;
         cooldowns.set(input.userId, {
-          failedAt: now(),
-          error: domainError
+          retryUntilMs: now() + effectiveCooldownMs,
+          error:
+            domainError instanceof RateLimitedError
+              ? new RateLimitedError(clampRetryAfterMs(domainError.retryAfterMs), domainError.message)
+              : domainError
         });
         throw domainError;
       } finally {
@@ -2249,12 +2278,14 @@ export function createSpotifyWebSessionRefresher(
     }
 
     const abortController = new AbortController();
+    const checkAbortController = new AbortController();
     let browserHandle: SpawnedBrowserHandle | null = null;
     let collector: SpotifyCdpCollector | null = null;
     let settled = false;
     let verifying = false;
     let pendingCandidate: SpotifyCapturedCandidate | null = null;
     let sawExplicitUnauthorized = false;
+    let sawValidNonAnonCandidate = false;
     let lastTransientError: DomainError | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -2264,6 +2295,7 @@ export function createSpotifyWebSessionRefresher(
         timer = null;
       }
       abortController.abort();
+      checkAbortController.abort();
       if (collector) {
         collector.dispose();
         collector = null;
@@ -2306,6 +2338,10 @@ export function createSpotifyWebSessionRefresher(
             if (lastTransientError) {
               return cloneDomainError(lastTransientError);
             }
+            // 已捕获到有效 sp_dc 与新非匿名候选（含在途慢校验）却触发总超时：归类为瞬态超时，绝不误标 expired
+            if (sawValidNonAnonCandidate) {
+              return new DomainError('UPSTREAM_TIMEOUT', 'Spotify 无头续期校验超时，请稍后重试');
+            }
             if (reason === 'ws-error' || reason === 'ws-closed') {
               return new DomainError('UPSTREAM_ERROR', '无头浏览器调试连接中断，请稍后重试');
             }
@@ -2317,6 +2353,7 @@ export function createSpotifyWebSessionRefresher(
               return;
             }
             settled = true;
+            checkAbortController.abort();
             rejectResult(resolveFailureError(reason));
           };
 
@@ -2339,7 +2376,9 @@ export function createSpotifyWebSessionRefresher(
               return;
             }
 
+            sawValidNonAnonCandidate = true;
             const checkInput = buildCheckInputFromCandidate(candidate, apiBaseUrl);
+            checkInput.signal = checkAbortController.signal;
             try {
               const check = await checkAuthFn(checkInput);
               if (settled) {
@@ -2394,18 +2433,23 @@ export function createSpotifyWebSessionRefresher(
                 collector?.markFailed(candidate.fingerprint);
                 return;
               }
+              // 一旦收到 RateLimitedError，立刻中止本次续期剩余等待/校验并向上抛出，严禁换候选 100ms 追打
+              if (error instanceof RateLimitedError) {
+                settled = true;
+                checkAbortController.abort();
+                rejectResult(
+                  new RateLimitedError(
+                    clampRetryAfterMs(error.retryAfterMs),
+                    error.message
+                  )
+                );
+                return;
+              }
               const transientError = normalizeTransientError(error);
               lastTransientError = transientError;
-              const cooldownDelayMs =
-                error instanceof RateLimitedError
-                  ? Math.max(
-                      TRANSIENT_FINGERPRINT_COOLDOWN_MS,
-                      Math.min(error.retryAfterMs, 10_000)
-                    )
-                  : TRANSIENT_FINGERPRINT_COOLDOWN_MS;
               collector?.markTransientFailure(
                 candidate.fingerprint,
-                cooldownDelayMs,
+                TRANSIENT_FINGERPRINT_COOLDOWN_MS,
                 candidate.pathfinderProfile !== undefined
               );
             }

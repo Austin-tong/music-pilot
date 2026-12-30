@@ -6,7 +6,8 @@ import {
   EntitlementDeniedError,
   NotFoundError,
   RateLimitedError,
-  ValidationError
+  ValidationError,
+  clampRetryAfterMs
 } from '../domain/errors.js';
 import { platformIdSchema, variantKindSchema } from '../domain/schemas.js';
 import type {
@@ -156,6 +157,25 @@ const SAFE_NOT_FOUND_MESSAGE = '目标平台未找到对应资源';
 const SAFE_CONFLICT_MESSAGE = '目标平台资源冲突，请检查后重试';
 const SAFE_RATE_LIMITED_MESSAGE = '平台请求触发限流，请稍后重试';
 const SAFE_ENTITLEMENT_DENIED_MESSAGE = '当前账户权益不允许执行此同步操作';
+export const SAFE_TARGET_UNAVAILABLE_MESSAGE = '目标平台暂时不可用，请稍后重试';
+
+const TARGET_TRANSIENT_ERROR_CODES = new Set([
+  'UPSTREAM_TIMEOUT',
+  'UPSTREAM_UNAVAILABLE',
+  'BROWSER_UNAVAILABLE',
+  'UPSTREAM_ERROR'
+]);
+
+/**
+ * 判定是否为目标平台级瞬态不可用错误（非单曲业务失败、非授权过期、非限流）。
+ * 发生时绝不能标为 expired，也不能吞成普通 failed 后推进源游标导致丢歌。
+ */
+export function isTargetTransientError(error: unknown): error is DomainError {
+  if (error instanceof AuthExpiredError || error instanceof RateLimitedError) {
+    return false;
+  }
+  return error instanceof DomainError && TARGET_TRANSIENT_ERROR_CODES.has(error.code);
+}
 
 /**
  * 保留适配器抛出的领域错误类型与状态码，但强制替换为安全固定文案，
@@ -166,7 +186,13 @@ function sanitizeDomainError(error: unknown): DomainError | null {
     return new AuthExpiredError(error.platform, SAFE_AUTH_EXPIRED_MESSAGE);
   }
   if (error instanceof RateLimitedError) {
-    return new RateLimitedError(error.retryAfterMs, SAFE_RATE_LIMITED_MESSAGE);
+    return new RateLimitedError(
+      clampRetryAfterMs(error.retryAfterMs),
+      SAFE_RATE_LIMITED_MESSAGE
+    );
+  }
+  if (isTargetTransientError(error)) {
+    return new DomainError(error.code, SAFE_TARGET_UNAVAILABLE_MESSAGE);
   }
   if (error instanceof ConflictError) {
     return new ConflictError(SAFE_CONFLICT_MESSAGE);
@@ -330,20 +356,21 @@ export class SyncPipeline {
     return until;
   }
 
-  private assertTargetNotCoolingDown(platform: PlatformId): void {
+  assertTargetNotCoolingDown(platform: PlatformId): void {
     const until = this.getTargetCooldownUntil(platform);
     if (until !== null) {
       throw new RateLimitedError(
-        Math.max(1, until - this.nowFn()),
+        clampRetryAfterMs(until - this.nowFn()),
         SAFE_RATE_LIMITED_MESSAGE
       );
     }
   }
 
-  private recordTargetRateLimit(platform: PlatformId, error: RateLimitedError): void {
-    const baseMs = Math.max(1, error.retryAfterMs);
+  recordTargetRateLimit(platform: PlatformId, error: RateLimitedError): void {
+    const baseMs = clampRetryAfterMs(error.retryAfterMs);
     const jitterMs = Math.round(baseMs * this.rateLimitJitterRatio * this.randomFn());
-    const nextUntil = this.nowFn() + baseMs + jitterMs;
+    const nextDurationMs = clampRetryAfterMs(baseMs + jitterMs);
+    const nextUntil = this.nowFn() + nextDurationMs;
     const prev = this.targetCooldownUntil.get(platform) ?? 0;
     this.targetCooldownUntil.set(platform, Math.max(prev, nextUntil));
   }

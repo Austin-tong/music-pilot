@@ -5,11 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AesGcmSecretCipher,
   DefaultTrackResolver,
+  DomainError,
+  MAX_RETRY_AFTER_MS,
   OpenSourceEntitlementGate,
   RateLimitedError,
   SqliteVaultStore,
   SyncPipeline,
   SyncScheduler,
+  clampRetryAfterMs,
   type LlmGateway,
   type SourceAdapter,
   type SourceTrackCandidate,
@@ -388,6 +391,263 @@ describe('SyncScheduler 自适应抖动、空闲渐进退避与手动同步协�
     const r3 = await scheduler.tickSource('qq');
     expect(r3.status).toBe('failed');
     expect(r3.nextRunAt).toBe(nowMs + 240_000);
+    vaultStore.close();
+  });
+
+  it('P1①: 目标瞬态错误 UPSTREAM_TIMEOUT 不标 expired、冻结源游标，恢复后同一首歌重新投递成功', async () => {
+    const vaultStore = createTestStore();
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: '{}',
+      cursor: 'cursor-before'
+    });
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+
+    let failTransient = true;
+    const added: string[] = [];
+    const sourceAdapter: SourceAdapter = {
+      id: 'qishui',
+      checkAuth: vi.fn(),
+      fetchLikesSince: vi.fn(() =>
+        Promise.resolve({ items: [makeTrack('t-trans')], nextCursor: 'cursor-after', hasMore: false })
+      ),
+      fetchAllLikesPaged: vi.fn(() =>
+        Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+      )
+    };
+    const spotifyAdapter: TargetAdapter = {
+      id: 'spotify',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn(() => {
+        if (failTransient) {
+          return Promise.reject(new DomainError('UPSTREAM_TIMEOUT', 'headless timeout'));
+        }
+        return Promise.resolve([
+          {
+            platform: 'spotify' as const,
+            catalogTrackId: 'sp-t-trans',
+            title: 'Song t-trans',
+            artist: 'Artist A',
+            album: 'Album A',
+            releaseYear: 2024,
+            isrc: null,
+            url: null,
+            variantKind: 'original' as const
+          }
+        ]);
+      }),
+      addToLibrary: vi.fn((_acc, id: string) => {
+        added.push(id);
+        return Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id });
+      })
+    };
+
+    let nowMs = 2_000_000;
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline: new SyncPipeline({
+        vaultStore,
+        trackResolver: new DefaultTrackResolver({ vaultStore }),
+        entitlementGate: new OpenSourceEntitlementGate(),
+        targetAdapters: { spotify: spotifyAdapter }
+      }),
+      sourceAdapters: { qishui: sourceAdapter },
+      userId: 'u1',
+      intervalMs: 120_000,
+      now: () => nowMs
+    });
+
+    const first = await scheduler.tickSource('qishui');
+    expect(first.status).toBe('failed');
+    expect(first.cursorUpdated).toBe(false);
+    expect(vaultStore.getAccount('u1', 'spotify')?.status).toBe('connected');
+    expect(vaultStore.getAccount('u1', 'qishui')?.cursor).toBe('cursor-before');
+    expect(added).toEqual([]);
+
+    // 恢复后下一轮同一首歌成功投递并推进游标
+    failTransient = false;
+    nowMs = (first.nextRunAt ?? nowMs) + 1;
+    const second = await scheduler.tickSource('qishui');
+    expect(second.status).toBe('completed');
+    expect(second.cursorUpdated).toBe(true);
+    expect(vaultStore.getAccount('u1', 'qishui')?.cursor).toBe('cursor-after');
+    expect(added).toEqual(['sp-t-trans']);
+    vaultStore.close();
+  });
+
+  it('P1③: notifyManualSync 不得缩短未到期的活跃 429 退避 nextRunAt', async () => {
+    const vaultStore = createTestStore();
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+
+    let nowMs = 3_000_000;
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline: new SyncPipeline({
+        vaultStore,
+        trackResolver: new DefaultTrackResolver({ vaultStore }),
+        entitlementGate: new OpenSourceEntitlementGate(),
+        targetAdapters: {
+          apple_music: {
+            id: 'apple_music',
+            checkAuth: vi.fn(),
+            searchCatalog: vi.fn(),
+            addToLibrary: vi.fn()
+          }
+        }
+      }),
+      sourceAdapters: {
+        qishui: {
+          id: 'qishui',
+          checkAuth: vi.fn(),
+          fetchLikesSince: vi.fn().mockRejectedValueOnce(new RateLimitedError(660_000, '429')),
+          fetchAllLikesPaged: vi.fn(() =>
+            Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+          )
+        }
+      },
+      userId: 'u1',
+      intervalMs: 120_000,
+      jitterRatio: 0,
+      now: () => nowMs
+    });
+
+    const tick = await scheduler.tickSource('qishui');
+    expect(tick.status).toBe('rate_limited');
+    const backedOffUntil = nowMs + 660_000;
+    expect(tick.nextRunAt).toBe(backedOffUntil);
+
+    nowMs += 1_000;
+    scheduler.notifyManualSync('qishui');
+    const state = scheduler.getState('qishui');
+    expect(state?.nextRunAt).toBe(backedOffUntil);
+    expect(state?.consecutiveRateLimits).toBe(1);
+    vaultStore.close();
+  });
+
+  it('P1④: [apple_music, spotify] 顺序下 Apple 先 429 时健康 Spotify 仍完成入库且源游标冻结', async () => {
+    const vaultStore = createTestStore();
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: '{}',
+      cursor: 'before'
+    });
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+
+    const spotifyAdded: string[] = [];
+    const appleAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn().mockRejectedValue(new RateLimitedError(180_000, 'apple 429')),
+      addToLibrary: vi.fn()
+    };
+    const spotifyAdapter: TargetAdapter = {
+      id: 'spotify',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn(() =>
+        Promise.resolve([
+          {
+            platform: 'spotify' as const,
+            catalogTrackId: 'sp-healthy-1',
+            title: 'Song m1',
+            artist: 'Artist A',
+            album: 'Album A',
+            releaseYear: 2024,
+            isrc: null,
+            url: null,
+            variantKind: 'original' as const
+          }
+        ])
+      ),
+      addToLibrary: vi.fn((_acc, id: string) => {
+        spotifyAdded.push(id);
+        return Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id });
+      })
+    };
+
+    const scheduler = new SyncScheduler({
+      vaultStore,
+      syncPipeline: new SyncPipeline({
+        vaultStore,
+        trackResolver: new DefaultTrackResolver({ vaultStore }),
+        entitlementGate: new OpenSourceEntitlementGate(),
+        targetAdapters: { apple_music: appleAdapter, spotify: spotifyAdapter }
+      }),
+      sourceAdapters: {
+        qishui: {
+          id: 'qishui',
+          checkAuth: vi.fn(),
+          fetchLikesSince: vi.fn(() =>
+            Promise.resolve({ items: [makeTrack('m1')], nextCursor: 'after', hasMore: false })
+          ),
+          fetchAllLikesPaged: vi.fn(() =>
+            Promise.resolve({ items: [], nextCursor: null, hasMore: false })
+          )
+        }
+      },
+      targetPlatforms: ['apple_music', 'spotify'],
+      userId: 'u1',
+      intervalMs: 120_000
+    });
+
+    const tick = await scheduler.tickSource('qishui');
+    expect(tick.status).toBe('rate_limited');
+    expect(tick.cursorUpdated).toBe(false);
+    expect(spotifyAdded).toEqual(['sp-healthy-1']);
+    expect(vaultStore.getAccount('u1', 'qishui')?.cursor).toBe('before');
+    vaultStore.close();
+  });
+
+  it('P2: 畸形超大 Retry-After / Infinity / NaN 均被钳制到安全上限，绝不永久熔断', () => {
+    expect(clampRetryAfterMs(Number.POSITIVE_INFINITY)).toBe(60_000);
+    expect(clampRetryAfterMs(Number.NaN)).toBe(60_000);
+    expect(clampRetryAfterMs(999_999_999)).toBe(MAX_RETRY_AFTER_MS);
+
+    const vaultStore = createTestStore();
+    const nowMs = 1_000_000;
+    const pipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver: new DefaultTrackResolver({ vaultStore }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: {},
+      now: () => nowMs,
+      random: () => 0
+    });
+    pipeline.recordTargetRateLimit('spotify', new RateLimitedError(Number.POSITIVE_INFINITY, '429'));
+    expect(pipeline.getTargetCooldownUntil('spotify')).toBe(nowMs + 60_000);
+    pipeline.recordTargetRateLimit('spotify', new RateLimitedError(999_999_999, '429'));
+    expect(pipeline.getTargetCooldownUntil('spotify')).toBe(nowMs + MAX_RETRY_AFTER_MS);
+    expect(Number.isFinite(pipeline.getTargetCooldownUntil('spotify'))).toBe(true);
     vaultStore.close();
   });
 });

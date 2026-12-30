@@ -15,6 +15,8 @@ import {
   NotFoundError,
   RateLimitedError,
   ValidationError,
+  clampRetryAfterMs,
+  isTargetTransientError,
   type DecryptedPlatformAccount,
   type PlatformAccount,
   type PlatformId,
@@ -1569,7 +1571,21 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       return sendError(reply, 409, 'ACCOUNT_NOT_CONNECTED', '目标平台当前未处于已连接状态');
     }
 
-    const rawResults = await adapter.searchCatalog(account, query.q);
+    deps.syncPipeline.assertTargetNotCoolingDown(platform);
+    let rawResults;
+    try {
+      rawResults = await adapter.searchCatalog(account, query.q);
+    } catch (error) {
+      if (error instanceof RateLimitedError) {
+        const clamped = new RateLimitedError(
+          clampRetryAfterMs(error.retryAfterMs),
+          '平台请求触发限流，请稍后重试'
+        );
+        deps.syncPipeline.recordTargetRateLimit(platform, clamped);
+        throw clamped;
+      }
+      throw error;
+    }
     const items = rawResults.slice(0, query.limit).map((track) => ({
       platformTrackId: track.catalogTrackId,
       title: track.title,
@@ -2427,6 +2443,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const syncBatches = [];
+    const rateLimitedTargets: PlatformId[] = [];
+    let firstRateLimitedError: RateLimitedError | null = null;
     if (selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -2448,12 +2466,29 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             markTargetExpiredConditionally(userId, targetPlatform);
             continue;
           }
+          if (error instanceof RateLimitedError) {
+            rateLimitedTargets.push(targetPlatform);
+            if (!firstRateLimitedError) {
+              firstRateLimitedError = error;
+            }
+            continue;
+          }
+          if (isTargetTransientError(error)) {
+            continue;
+          }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
             // 目标在投递期间被断开或换绑：零写入丢弃
             continue;
           }
           throw error;
         }
+      }
+      if (
+        syncBatches.length === 0 &&
+        rateLimitedTargets.length === targetPlatforms.length &&
+        firstRateLimitedError !== null
+      ) {
+        throw firstRateLimitedError;
       }
     }
 
@@ -2914,6 +2949,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
 
     const syncBatches = [];
+    const rateLimitedTargets: PlatformId[] = [];
+    let firstRateLimitedError: RateLimitedError | null = null;
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -2935,12 +2972,29 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             markTargetExpiredConditionally(userId, targetPlatform);
             continue;
           }
+          if (error instanceof RateLimitedError) {
+            rateLimitedTargets.push(targetPlatform);
+            if (!firstRateLimitedError) {
+              firstRateLimitedError = error;
+            }
+            continue;
+          }
+          if (isTargetTransientError(error)) {
+            continue;
+          }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
             // 目标在投递期间被断开或换绑：零写入丢弃
             continue;
           }
           throw error;
         }
+      }
+      if (
+        syncBatches.length === 0 &&
+        rateLimitedTargets.length === targetPlatforms.length &&
+        firstRateLimitedError !== null
+      ) {
+        throw firstRateLimitedError;
       }
     }
 
@@ -3752,6 +3806,8 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     });
 
     const syncBatches = [];
+    const rateLimitedTargets: PlatformId[] = [];
+    let firstRateLimitedError: RateLimitedError | null = null;
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -3773,12 +3829,29 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             markTargetExpiredConditionally(userId, targetPlatform);
             continue;
           }
+          if (error instanceof RateLimitedError) {
+            rateLimitedTargets.push(targetPlatform);
+            if (!firstRateLimitedError) {
+              firstRateLimitedError = error;
+            }
+            continue;
+          }
+          if (isTargetTransientError(error)) {
+            continue;
+          }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
             // 目标在投递期间被断开或换绑：零写入丢弃
             continue;
           }
           throw error;
         }
+      }
+      if (
+        syncBatches.length === 0 &&
+        rateLimitedTargets.length === targetPlatforms.length &&
+        firstRateLimitedError !== null
+      ) {
+        throw firstRateLimitedError;
       }
     }
 
@@ -4594,6 +4667,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
     }
 
     const batches = [];
+    const rateLimitedTargets: PlatformId[] = [];
+    const transientFailedTargets: PlatformId[] = [];
+    let firstRateLimitedError: RateLimitedError | null = null;
     let anyHasMore = false;
     let aborted = false;
     let lastNextCursor: string | null = null;
@@ -4647,6 +4723,21 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
               anyTargetBlocked = true;
               continue;
             }
+            if (error instanceof RateLimitedError) {
+              // 单目标限流：跳过并继续投递其余健康目标，随后冻结源游标
+              rateLimitedTargets.push(targetPlatform);
+              if (!firstRateLimitedError) {
+                firstRateLimitedError = error;
+              }
+              anyTargetBlocked = true;
+              continue;
+            }
+            if (isTargetTransientError(error)) {
+              // 单目标瞬态不可用：绝不标 expired，跳过并继续投递其余健康目标，随后冻结源游标
+              transientFailedTargets.push(targetPlatform);
+              anyTargetBlocked = true;
+              continue;
+            }
             if (error instanceof TargetChangedError || error instanceof NotFoundError) {
               // 目标在投递期间被断开或换绑：零写入丢弃，冻结源游标
               anyTargetBlocked = true;
@@ -4666,6 +4757,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
         if (sourceChangedMidPage) {
           aborted = true;
           break;
+        }
+
+        if (
+          deliveryAttempted &&
+          deliveredTargetPlatforms.size === 0 &&
+          targetPlatforms.length > 0 &&
+          rateLimitedTargets.length >= targetPlatforms.length &&
+          firstRateLimitedError !== null
+        ) {
+          throw firstRateLimitedError;
         }
 
         // 起始已有 expired 目标（拉取期间可能已重连但本轮未投递）、本页计划目标未全部投递、
@@ -4736,6 +4837,12 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       aborted,
       hasMore: anyHasMore,
       nextCursor: lastNextCursor,
+      ...(rateLimitedTargets.length > 0
+        ? { rateLimitedTargets: Array.from(new Set(rateLimitedTargets)) }
+        : {}),
+      ...(transientFailedTargets.length > 0
+        ? { transientFailedTargets: Array.from(new Set(transientFailedTargets)) }
+        : {}),
       batches
     });
   });
