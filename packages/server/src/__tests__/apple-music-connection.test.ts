@@ -80,19 +80,19 @@ describe('Apple Music 凭证接入与 L3 离线回环活测 + Perf', () => {
       }
 
       const auth = req.headers['authorization'];
-      const userToken = req.headers['music-user-token'];
-      const authorized =
-        mockTokenValid &&
-        ((auth === `Bearer ${VALID_DEV_TOKEN}` && userToken === VALID_USER_TOKEN) ||
-          (auth === 'Bearer NEW-DEV-TOKEN' && userToken === 'NEW-USER-TOKEN'));
-
-      if (!authorized) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ errors: [{ title: 'Unauthorized' }] }));
-        return;
-      }
+      const devAuthorized =
+        mockTokenValid && (auth === `Bearer ${VALID_DEV_TOKEN}` || auth === 'Bearer NEW-DEV-TOKEN');
 
       if (req.method === 'GET' && url.pathname === '/v1/catalog/cn/search') {
+        if (!devAuthorized) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ errors: [{ title: 'Unauthorized' }] }));
+          return;
+        }
+        // 公开目录搜索严格不得携带用户个人 token
+        expect(req.headers['media-user-token']).toBeUndefined();
+        expect(req.headers['music-user-token']).toBeUndefined();
+
         searchCallCount += 1;
         const term = url.searchParams.get('term') ?? '';
         const songs = term.includes('晴天')
@@ -112,6 +112,18 @@ describe('Apple Music 凭证接入与 L3 离线回环活测 + Perf', () => {
           : [];
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ results: { songs: { data: songs } } }));
+        return;
+      }
+
+      const userToken = req.headers['music-user-token'];
+      const authorized =
+        mockTokenValid &&
+        ((auth === `Bearer ${VALID_DEV_TOKEN}` && userToken === VALID_USER_TOKEN) ||
+          (auth === 'Bearer NEW-DEV-TOKEN' && userToken === 'NEW-USER-TOKEN'));
+
+      if (!authorized) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errors: [{ title: 'Unauthorized' }] }));
         return;
       }
 

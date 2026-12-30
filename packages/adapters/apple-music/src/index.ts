@@ -9,15 +9,28 @@ export {
   type AppleMusicWebCredentials
 } from './credentials.js';
 export {
+  APPLE_MUSIC_ACCEPT_LANGUAGE,
+  APPLE_MUSIC_DESKTOP_USER_AGENT,
+  CatalogTokenRejectedError,
   DEFAULT_APPLE_MUSIC_SEARCH_LIMIT,
   DEFAULT_APPLE_MUSIC_TIMEOUT_MS,
   addAppleMusicTrackToLibrary,
+  buildCatalogHeaders,
+  buildHeaders,
   checkAppleMusicAuth,
   mapAppleMusicSongToCatalogTrack,
   searchAppleMusicCatalog,
+  type AppleMusicCatalogRequestContext,
   type AppleMusicFetch,
   type AppleMusicProtocolOptions
 } from './protocol.js';
+export {
+  DEFAULT_APPLE_MUSIC_PUBLIC_ENTRY_URL,
+  DEFAULT_DEVELOPER_TOKEN_REFRESH_COOLDOWN_MS,
+  PublicDeveloperTokenRefresher,
+  isValidDeveloperJwt,
+  type PublicDeveloperTokenRefresherOptions
+} from './public-developer-token.js';
 export {
   AppleMusicWebAdapter,
   type AppleMusicWebAdapterOptions
