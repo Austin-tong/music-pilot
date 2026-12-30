@@ -594,4 +594,156 @@ describe('Fastify HTTP API (L2 契约 + L3 Live 真实 HTTP + 临时 SQLite)', (
     expect(vault.getAccount('local-user', 'qishui')?.cursor).toBe('qs-c0');
     await s.close();
   });
+
+  it('Bug B/C/D/E 回归：多目标音乐库稳定按 createdAt 倒序、需留意不漏 Spotify 异常、动态返回真实歌名', async () => {
+    const cipher = new AesGcmSecretCipher(Buffer.alloc(32, 7));
+    const vault = new SqliteVaultStore({ dbPath: ':memory:', cipher });
+    const p = new SyncPipeline({
+      vaultStore: vault,
+      trackResolver: new DefaultTrackResolver({ vaultStore: vault }),
+      entitlementGate: new OpenSourceEntitlementGate()
+    });
+    const s = createServer({ vaultStore: vault, syncPipeline: p });
+
+    try {
+      const older = vault.upsertCanonicalTrack({
+        userId: 'local-user',
+        title: '旧歌 A',
+        artist: '艺人 A',
+        now: 1_000
+      });
+      const newer = vault.upsertCanonicalTrack({
+        userId: 'local-user',
+        title: '新歌 B',
+        artist: '艺人 B',
+        now: 2_000
+      });
+
+      // 模拟旧歌在 Apple Music 已 synced，Spotify 仍是 unavailable 事件；且 updatedAt 被刷到最新
+      vault.linkPlatformItem({
+        userId: 'local-user',
+        canonicalTrackId: older.id,
+        platform: 'qishui',
+        role: 'source',
+        platformTrackId: 'qs-a',
+        rawTitle: '旧歌 A',
+        rawArtist: '艺人 A',
+        syncStatus: 'unavailable',
+        now: 1_000
+      });
+      vault.linkPlatformItem({
+        userId: 'local-user',
+        canonicalTrackId: older.id,
+        platform: 'apple_music',
+        role: 'target',
+        platformTrackId: 'am-a',
+        rawTitle: '旧歌 A',
+        rawArtist: '艺人 A',
+        syncStatus: 'synced',
+        now: 50_000
+      });
+      vault.rebindTargetItem({
+        userId: 'local-user',
+        canonicalTrackId: older.id,
+        platform: 'apple_music',
+        newPlatformTrackId: 'am-a',
+        rawTitle: '旧歌 A',
+        rawArtist: '艺人 A',
+        syncStatus: 'synced',
+        now: 60_000
+      });
+      vault.recordSyncEvent({
+        userId: 'local-user',
+        canonicalTrackId: older.id,
+        sourcePlatform: 'qishui',
+        targetPlatform: 'spotify',
+        resolutionStage: 'agent',
+        status: 'unavailable',
+        reason: 'Spotify 暂无正版',
+        createdAt: 61_000
+      });
+
+      vault.linkPlatformItem({
+        userId: 'local-user',
+        canonicalTrackId: newer.id,
+        platform: 'apple_music',
+        role: 'target',
+        platformTrackId: 'am-b',
+        rawTitle: '新歌 B',
+        rawArtist: '艺人 B',
+        syncStatus: 'synced',
+        now: 2_000
+      });
+      vault.linkPlatformItem({
+        userId: 'local-user',
+        canonicalTrackId: newer.id,
+        platform: 'spotify',
+        role: 'target',
+        platformTrackId: 'sp-b',
+        rawTitle: '新歌 B',
+        rawArtist: '艺人 B',
+        syncStatus: 'synced',
+        now: 2_500
+      });
+      vault.recordSyncEvent({
+        userId: 'local-user',
+        canonicalTrackId: newer.id,
+        sourcePlatform: 'qishui',
+        targetPlatform: 'spotify',
+        resolutionStage: 'cache',
+        status: 'synced',
+        reason: '命中已有来源映射缓存',
+        createdAt: 62_000
+      });
+
+      // Bug B & C：全部列表非空、无重复行、严格按 createdAt DESC 排序
+      const allRes = await s.inject({ method: 'GET', url: '/v1/vault/tracks?limit=50&offset=0' });
+      expect(allRes.statusCode).toBe(200);
+      const allBody = allRes.json<{
+        total: number;
+        items: Array<{ canonical: { id: string; title: string } }>;
+      }>();
+      expect(allBody.total).toBe(2);
+      expect(allBody.items.map((item) => item.canonical.id)).toEqual([newer.id, older.id]);
+
+      // Bug D：Apple Music 已 synced 但 Spotify unavailable 的曲目仍出现在 status=unavailable
+      const unavailRes = await s.inject({
+        method: 'GET',
+        url: '/v1/vault/tracks?status=unavailable&limit=50&offset=0'
+      });
+      expect(unavailRes.statusCode).toBe(200);
+      const unavailBody = unavailRes.json<{
+        total: number;
+        items: Array<{ canonical: { id: string; title: string } }>;
+      }>();
+      expect(unavailBody.total).toBe(1);
+      expect(unavailBody.items[0]?.canonical.id).toBe(older.id);
+
+      // Bug E：GET /v1/activity 返回真实的 trackTitle 与 trackArtist
+      const activityRes = await s.inject({ method: 'GET', url: '/v1/activity?limit=10&offset=0' });
+      expect(activityRes.statusCode).toBe(200);
+      const activityBody = activityRes.json<{
+        total: number;
+        items: Array<{
+          resolutionStage: string;
+          trackTitle: string | null;
+          trackArtist: string | null;
+        }>;
+      }>();
+      expect(activityBody.total).toBe(2);
+      expect(activityBody.items[0]).toMatchObject({
+        resolutionStage: 'cache',
+        trackTitle: '新歌 B',
+        trackArtist: '艺人 B'
+      });
+      expect(activityBody.items[1]).toMatchObject({
+        resolutionStage: 'agent',
+        trackTitle: '旧歌 A',
+        trackArtist: '艺人 A'
+      });
+    } finally {
+      await s.close();
+      vault.close();
+    }
+  });
 });
