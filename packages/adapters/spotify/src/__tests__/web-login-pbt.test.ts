@@ -98,6 +98,8 @@ const refreshEventArb: fc.Arbitrary<RefreshEvent> = fc.oneof(
 describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
   it('不变量 1/2/4：半成品与旧令牌不触发 /v1/me，429 立即中止且冷却 >= clampRetryAfterMs，句柄零泄漏', async () => {
     const seed = 20261241;
+    let rateLimitHits = 0;
+    let cooldownReThrowHits = 0;
     await fc.assert(
       fc.asyncProperty(
         fc.array(refreshEventArb, { minLength: 1, maxLength: 6 }),
@@ -108,46 +110,81 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
           const launchBrowser = vi.fn(() => Promise.resolve(handle));
           const socket = new FakeCdpSocket();
 
-          let v1MeCalls = 0;
+          let verifyEndpointCalls = 0;
           let expected429Ms: number | null = null;
+          let sent429Ms: number | null = null;
           let nextFetchMode: 'ok' | '429' | '503' | '401' = 'ok';
 
           const fetchImpl: typeof globalThis.fetch = vi.fn(
             (input: string | URL | Request, init?: RequestInit) => {
-            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-            if (url.includes('/v1/me')) {
-              v1MeCalls += 1;
-              const headers = new Headers(init?.headers);
-              const auth = headers.get('Authorization') ?? '';
-              // 不变量 1：旧令牌绝不能打到 /v1/me
-              expect(auth).not.toBe('Bearer stale-prev-token');
-              // 不变量 1：无 client-token 的半成品候选绝不能打到 /v1/me
-              expect(headers.get('client-token')).toBeTruthy();
+              const url =
+                typeof input === 'string'
+                  ? input
+                  : input instanceof URL
+                    ? input.toString()
+                    : input.url;
+              const isV1Me = url.includes('/v1/me');
+              const isPathfinder = url.includes('/pathfinder/v2/query');
+              if (isV1Me || isPathfinder) {
+                verifyEndpointCalls += 1;
+                const headers = new Headers(init?.headers);
+                const auth = headers.get('Authorization') ?? '';
+                // 不变量 1：旧令牌绝不能打到 /v1/me 或 Pathfinder 校验端点
+                expect(auth).not.toBe('Bearer stale-prev-token');
+                // 不变量 1：无 client-token 的半成品候选绝不能打到 /v1/me 或 Pathfinder 校验端点
+                expect(headers.get('client-token')).toBeTruthy();
 
-              if (nextFetchMode === '429') {
-                const retrySec = expected429Ms !== null ? Math.round(expected429Ms / 1000) : 60;
+                if (nextFetchMode === '429') {
+                  const retrySec =
+                    expected429Ms !== null ? Math.max(1, Math.round(expected429Ms / 1000)) : 60;
+                  sent429Ms = retrySec * 1000;
+                  return Promise.resolve(
+                    new Response('rate limited', {
+                      status: 429,
+                      headers: { 'retry-after': String(retrySec) }
+                    })
+                  );
+                }
+                if (nextFetchMode === '503') {
+                  return Promise.resolve(new Response('unavailable', { status: 503 }));
+                }
+                if (nextFetchMode === '401') {
+                  return Promise.resolve(new Response('unauthorized', { status: 401 }));
+                }
+                if (isPathfinder) {
+                  return Promise.resolve(
+                    new Response(
+                      JSON.stringify({
+                        data: {
+                          me: {
+                            profile: {
+                              accountId: 'real-user-1',
+                              name: 'Real',
+                              uri: 'spotify:user:real-user-1'
+                            }
+                          }
+                        }
+                      }),
+                      {
+                        status: 200,
+                        headers: { 'content-type': 'application/json' }
+                      }
+                    )
+                  );
+                }
                 return Promise.resolve(
-                  new Response('rate limited', {
-                    status: 429,
-                    headers: { 'retry-after': String(retrySec) }
-                  })
+                  new Response(
+                    JSON.stringify({ id: 'real-user-1', display_name: 'Real', country: 'US' }),
+                    {
+                      status: 200,
+                      headers: { 'content-type': 'application/json' }
+                    }
+                  )
                 );
               }
-              if (nextFetchMode === '503') {
-                return Promise.resolve(new Response('unavailable', { status: 503 }));
-              }
-              if (nextFetchMode === '401') {
-                return Promise.resolve(new Response('unauthorized', { status: 401 }));
-              }
-              return Promise.resolve(
-                new Response(JSON.stringify({ id: 'real-user-1', display_name: 'Real', country: 'US' }), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json' }
-                })
-              );
+              return Promise.resolve(new Response('{}', { status: 200 }));
             }
-            return Promise.resolve(new Response('{}', { status: 200 }));
-          });
+          );
 
           const refresher = createSpotifyWebSessionRefresher({
             dataDir: dir,
@@ -200,7 +237,7 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
                     request: {
                       url: 'https://api-partner.spotify.com/pathfinder/v2/query',
                       headers: {
-                        Authorization: `Bearer half-tok-${reqSeq}`,
+                        Authorization: 'Bearer half-tok-${reqSeq}',
                         Cookie: 'sp_dc=sp-dc-pbt'
                       }
                     }
@@ -253,16 +290,31 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
           expect(closeSpy).toHaveBeenCalledTimes(1);
           expect(socket.closed).toBe(true);
 
-          // 若本次仅注入了旧/半成品候选，绝不能触发任何 /v1/me 调用
-          const hasCompleteCandidate = events.some((e) => e.type === 'valid_complete_token');
-          if (!hasCompleteCandidate) {
-            expect(v1MeCalls).toBe(0);
+          // 若本次仅注入了旧令牌，或未曾出现过任何 client-token 时的半成品候选，
+          // 绝不能触发任何 /v1/me 或 Pathfinder 校验调用（若先前的旧请求已携带 session 级 client-token，
+          // CDP 采集器会合法合并该 client-token 到后续新 token 候选上）
+          let sessionHasClientToken = false;
+          let hasCheckableCandidate = false;
+          for (const event of events) {
+            if (event.type === 'stale_prev_token') {
+              sessionHasClientToken = true;
+            } else if (event.type === 'valid_complete_token') {
+              sessionHasClientToken = true;
+              hasCheckableCandidate = true;
+            } else if (event.type === 'half_baked_no_client_token' && sessionHasClientToken) {
+              hasCheckableCandidate = true;
+            }
+          }
+          if (!hasCheckableCandidate) {
+            expect(verifyEndpointCalls).toBe(0);
           }
 
           // 不变量 2：收到 429 立即中止且冷却期严格 >= clampRetryAfterMs
-          if (caught instanceof RateLimitedError && expected429Ms !== null) {
-            const requiredCooldown = clampRetryAfterMs(expected429Ms);
+          if (caught instanceof RateLimitedError) {
+            expect(sent429Ms).not.toBeNull();
+            const requiredCooldown = clampRetryAfterMs(sent429Ms!);
             expect(caught.retryAfterMs).toBeGreaterThanOrEqual(requiredCooldown);
+            rateLimitHits += 1;
 
             // 冷却期内再次发起续期，绝不重新拉起浏览器，且复抛 RateLimitedError
             nowMs += Math.max(0, requiredCooldown - 1);
@@ -270,11 +322,16 @@ describe('Spotify 无头续期状态机属性测试（fast-check）', () => {
               refresher({ userId: 'u-pbt', spDc: 'sp-dc-pbt' })
             ).rejects.toBeInstanceOf(RateLimitedError);
             expect(launchBrowser).toHaveBeenCalledTimes(1);
+            cooldownReThrowHits += 1;
           }
         }
       ),
       { seed, numRuns: 35 }
     );
+
+    // 强制防空命中：确保 429 冷却断言在随机序列中真实执行过
+    expect(rateLimitHits).toBeGreaterThan(0);
+    expect(cooldownReThrowHits).toBeGreaterThan(0);
   });
 
   it('不变量 3/4：已有有效非匿名候选（含在途校验）遇总超时必返 UPSTREAM_TIMEOUT 而非 AuthExpiredError，且零泄漏', async () => {
