@@ -2332,18 +2332,21 @@ export function createSpotifyWebSessionRefresher(
       const outcome = await new Promise<SpotifyWebSessionRefreshResult>(
         (resolveResult, rejectResult) => {
           const resolveFailureError = (reason?: 'ws-error' | 'ws-closed'): DomainError => {
+            // 若新非匿名候选正在校验中（即使此前旧候选曾被拒绝），外层总超时必须归类为瞬态超时，绝不误标 expired
+            if (verifying) {
+              return new DomainError('UPSTREAM_TIMEOUT', 'Spotify 无头续期校验超时，请稍后重试');
+            }
             if (sawExplicitUnauthorized) {
               return expired();
             }
             if (lastTransientError) {
               return cloneDomainError(lastTransientError);
             }
-            // 已捕获到有效 sp_dc 与新非匿名候选（含在途慢校验）却触发总超时：归类为瞬态超时，绝不误标 expired
             if (sawValidNonAnonCandidate) {
               return new DomainError('UPSTREAM_TIMEOUT', 'Spotify 无头续期校验超时，请稍后重试');
             }
             if (reason === 'ws-error' || reason === 'ws-closed') {
-              return new DomainError('UPSTREAM_ERROR', '无头浏览器调试连接中断，请稍后重试');
+              return new DomainError('UPSTREAM_UNAVAILABLE', '无头浏览器调试连接中断，请稍后重试');
             }
             return expired();
           };
@@ -2377,6 +2380,8 @@ export function createSpotifyWebSessionRefresher(
             }
 
             sawValidNonAnonCandidate = true;
+            // 一旦新非匿名候选进入校验，清除先前旧/坏候选的 rejected 标记
+            sawExplicitUnauthorized = false;
             const checkInput = buildCheckInputFromCandidate(candidate, apiBaseUrl);
             checkInput.signal = checkAbortController.signal;
             try {

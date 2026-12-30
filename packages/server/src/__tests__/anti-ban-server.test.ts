@@ -224,4 +224,141 @@ describe('Server 防封号回归', () => {
     await server.close();
     vaultStore.close();
   });
+
+  it('回归2: 汽水历史导入全目标 503 返回 HTTP 503；双目标 Apple 429 显式上报 rateLimitedTargets 且 importedCount 如实反映', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mp-anti-ban-hist-'));
+    tempDirs.push(dir);
+    const cipher = AesGcmSecretCipher.fromBase64Key(Buffer.alloc(32, 11).toString('base64'));
+    const vaultStore = new SqliteVaultStore({ dbPath: join(dir, 'vault.db'), cipher });
+    const items = [
+      {
+        platform: 'qishui' as const,
+        platformTrackId: 'h-1',
+        title: 'Hist One',
+        artist: 'Artist H',
+        album: 'Album H',
+        isrc: null,
+        durationMs: 180_000,
+        url: 'https://qishui.test/h-1'
+      },
+      {
+        platform: 'qishui' as const,
+        platformTrackId: 'h-2',
+        title: 'Hist Two',
+        artist: 'Artist H',
+        album: 'Album H',
+        isrc: null,
+        durationMs: 180_000,
+        url: 'https://qishui.test/h-2'
+      }
+    ];
+    const qishuiSourceAdapter = {
+      id: 'qishui' as const,
+      checkAuth: vi.fn(),
+      fetchLikesSince: vi.fn(),
+      fetchAllLikesPaged: vi.fn(() =>
+        Promise.resolve({ items, nextCursor: null, hasMore: false })
+      ),
+      fetchHistoryBatch: vi.fn(() =>
+        Promise.resolve({ items, nextCursor: null, hasMore: false, total: items.length })
+      )
+    };
+    const appleAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn().mockRejectedValue(
+        new DomainError('UPSTREAM_ERROR', 'Apple Music 上游请求失败 (HTTP 503)')
+      ),
+      addToLibrary: vi.fn()
+    };
+    const spotifyAdapter: TargetAdapter = {
+      id: 'spotify',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn((_acc, query: string) =>
+        Promise.resolve([
+          {
+            platform: 'spotify' as const,
+            catalogTrackId: `sp-${query}`,
+            title: query.replace(' Artist H', ''),
+            artist: 'Artist H',
+            album: 'Album H',
+            releaseYear: 2024,
+            isrc: null,
+            url: null,
+            variantKind: 'original' as const
+          }
+        ])
+      ),
+      addToLibrary: vi.fn((_acc, id: string) =>
+        Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id })
+      )
+    };
+
+    const targetAdapters = { apple_music: appleAdapter, spotify: spotifyAdapter };
+    const syncPipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver: new DefaultTrackResolver({ vaultStore }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters
+    });
+    const server = createServer({
+      vaultStore,
+      syncPipeline,
+      sourceAdapters: { qishui: qishuiSourceAdapter },
+      qishuiSourceAdapter: qishuiSourceAdapter as unknown as Parameters<typeof createServer>[0]['qishuiSourceAdapter'],
+      targetAdapters,
+      logger: false
+    });
+
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'qishui',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+
+    // 仅 Apple 连接且 503：绝不能返回 HTTP 200 + importedCount=2
+    const res503 = await server.inject({
+      method: 'POST',
+      url: '/v1/connections/qishui/import-history',
+      payload: { range: 'all', page: 1, pageSize: 10 }
+    });
+    expect(res503.statusCode).toBe(503);
+    expect(res503.json<{ error: { code: string } }>().error.code).toBe('UPSTREAM_UNAVAILABLE');
+
+    // 双目标连接且 Apple 429、Spotify 正常：显式上报 rateLimitedTargets，importedCount 如实为 2
+    vaultStore.saveAccount({
+      userId: 'local-user',
+      platform: 'spotify',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+    (appleAdapter.searchCatalog as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new RateLimitedError(120_000, 'apple 429')
+    );
+
+    const resPartial = await server.inject({
+      method: 'POST',
+      url: '/v1/connections/qishui/import-history',
+      payload: { range: 'all', page: 1, pageSize: 10 }
+    });
+    expect(resPartial.statusCode).toBe(200);
+    const body = resPartial.json<{
+      importedCount: number;
+      rateLimitedTargets?: string[];
+      batches: Array<{ targetPlatform: string; synced: number }>;
+    }>();
+    expect(body.rateLimitedTargets).toEqual(['apple_music']);
+    expect(body.importedCount).toBe(2);
+    expect(body.batches.map((b) => b.targetPlatform)).toEqual(['spotify']);
+
+    await server.close();
+    vaultStore.close();
+  });
 });

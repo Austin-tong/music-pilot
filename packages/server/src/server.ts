@@ -1002,7 +1002,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       const status =
         error.code === 'ENTITLEMENT_DENIED'
           ? 403
-          : error.code === 'TARGET_ADAPTER_UNAVAILABLE' || error.code === 'BROWSER_UNAVAILABLE'
+          : error.code === 'TARGET_ADAPTER_UNAVAILABLE' ||
+              error.code === 'BROWSER_UNAVAILABLE' ||
+              error.code === 'UPSTREAM_UNAVAILABLE'
             ? 503
             : error.code === 'UPSTREAM_TIMEOUT'
               ? 504
@@ -2444,7 +2446,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const syncBatches = [];
     const rateLimitedTargets: PlatformId[] = [];
+    const transientFailedTargets: PlatformId[] = [];
     let firstRateLimitedError: RateLimitedError | null = null;
+    let firstTransientError: DomainError | null = null;
     if (selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -2474,6 +2478,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             continue;
           }
           if (isTargetTransientError(error)) {
+            transientFailedTargets.push(targetPlatform);
+            if (!firstTransientError) {
+              firstTransientError = error;
+            }
             continue;
           }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
@@ -2483,12 +2491,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           throw error;
         }
       }
-      if (
-        syncBatches.length === 0 &&
-        rateLimitedTargets.length === targetPlatforms.length &&
-        firstRateLimitedError !== null
-      ) {
-        throw firstRateLimitedError;
+      if (syncBatches.length === 0) {
+        if (rateLimitedTargets.length === targetPlatforms.length && firstRateLimitedError !== null) {
+          throw firstRateLimitedError;
+        }
+        if (
+          rateLimitedTargets.length + transientFailedTargets.length === targetPlatforms.length &&
+          (firstTransientError !== null || firstRateLimitedError !== null)
+        ) {
+          throw new DomainError('UPSTREAM_UNAVAILABLE', '目标平台暂时不可用，请稍后重试');
+        }
       }
     }
 
@@ -2496,15 +2508,25 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       qishuiImportSessions.delete(activeImportSessionId);
     }
 
+    const hasPartialTargetFailure =
+      rateLimitedTargets.length > 0 || transientFailedTargets.length > 0;
     return reply.send({
       page: body.page,
       pageSize: body.pageSize,
-      importedCount: selectedItems.length,
+      importedCount: hasPartialTargetFailure
+        ? syncBatches.reduce((max, b) => Math.max(max, b.synced), 0)
+        : selectedItems.length,
       filterMode,
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,
       importSessionId: batch.hasMore ? activeImportSessionId : null,
+      ...(rateLimitedTargets.length > 0
+        ? { rateLimitedTargets: Array.from(new Set(rateLimitedTargets)) }
+        : {}),
+      ...(transientFailedTargets.length > 0
+        ? { transientFailedTargets: Array.from(new Set(transientFailedTargets)) }
+        : {}),
       batch: syncBatches[0] ?? null,
       batches: syncBatches
     });
@@ -2950,7 +2972,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const syncBatches = [];
     const rateLimitedTargets: PlatformId[] = [];
+    const transientFailedTargets: PlatformId[] = [];
     let firstRateLimitedError: RateLimitedError | null = null;
+    let firstTransientError: DomainError | null = null;
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -2980,6 +3004,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             continue;
           }
           if (isTargetTransientError(error)) {
+            transientFailedTargets.push(targetPlatform);
+            if (!firstTransientError) {
+              firstTransientError = error;
+            }
             continue;
           }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
@@ -2989,12 +3017,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           throw error;
         }
       }
-      if (
-        syncBatches.length === 0 &&
-        rateLimitedTargets.length === targetPlatforms.length &&
-        firstRateLimitedError !== null
-      ) {
-        throw firstRateLimitedError;
+      if (syncBatches.length === 0) {
+        if (rateLimitedTargets.length === targetPlatforms.length && firstRateLimitedError !== null) {
+          throw firstRateLimitedError;
+        }
+        if (
+          rateLimitedTargets.length + transientFailedTargets.length === targetPlatforms.length &&
+          (firstTransientError !== null || firstRateLimitedError !== null)
+        ) {
+          throw new DomainError('UPSTREAM_UNAVAILABLE', '目标平台暂时不可用，请稍后重试');
+        }
       }
     }
 
@@ -3002,16 +3034,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       qishuiImportSessions.delete(activeImportSessionId);
     }
 
+    const hasPartialTargetFailure =
+      rateLimitedTargets.length > 0 || transientFailedTargets.length > 0;
     return reply.send({
       offset: batch.offset,
       limit: batch.limit,
-      importedCount: filtered.selectedItems.length,
+      importedCount: hasPartialTargetFailure
+        ? syncBatches.reduce((max, b) => Math.max(max, b.synced), 0)
+        : filtered.selectedItems.length,
       filterMode: filtered.filterMode,
       usedFallback: filtered.usedFallback,
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,
       importSessionId: batch.hasMore ? activeImportSessionId : null,
+      ...(rateLimitedTargets.length > 0
+        ? { rateLimitedTargets: Array.from(new Set(rateLimitedTargets)) }
+        : {}),
+      ...(transientFailedTargets.length > 0
+        ? { transientFailedTargets: Array.from(new Set(transientFailedTargets)) }
+        : {}),
       batch: syncBatches[0] ?? null,
       batches: syncBatches
     });
@@ -3807,7 +3849,9 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
 
     const syncBatches = [];
     const rateLimitedTargets: PlatformId[] = [];
+    const transientFailedTargets: PlatformId[] = [];
     let firstRateLimitedError: RateLimitedError | null = null;
+    let firstTransientError: DomainError | null = null;
     if (filtered.selectedItems.length > 0) {
       for (const targetPlatform of targetPlatforms) {
         try {
@@ -3837,6 +3881,10 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
             continue;
           }
           if (isTargetTransientError(error)) {
+            transientFailedTargets.push(targetPlatform);
+            if (!firstTransientError) {
+              firstTransientError = error;
+            }
             continue;
           }
           if (error instanceof TargetChangedError || error instanceof NotFoundError) {
@@ -3846,12 +3894,16 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
           throw error;
         }
       }
-      if (
-        syncBatches.length === 0 &&
-        rateLimitedTargets.length === targetPlatforms.length &&
-        firstRateLimitedError !== null
-      ) {
-        throw firstRateLimitedError;
+      if (syncBatches.length === 0) {
+        if (rateLimitedTargets.length === targetPlatforms.length && firstRateLimitedError !== null) {
+          throw firstRateLimitedError;
+        }
+        if (
+          rateLimitedTargets.length + transientFailedTargets.length === targetPlatforms.length &&
+          (firstTransientError !== null || firstRateLimitedError !== null)
+        ) {
+          throw new DomainError('UPSTREAM_UNAVAILABLE', '目标平台暂时不可用，请稍后重试');
+        }
       }
     }
 
@@ -3859,16 +3911,26 @@ export function createServer(deps: ServerDependencies): FastifyInstance {
       qishuiImportSessions.delete(activeImportSessionId);
     }
 
+    const hasPartialTargetFailure =
+      rateLimitedTargets.length > 0 || transientFailedTargets.length > 0;
     return reply.send({
       page: effectivePage,
       pageSize: body.pageSize,
-      importedCount: filtered.selectedItems.length,
+      importedCount: hasPartialTargetFailure
+        ? syncBatches.reduce((max, b) => Math.max(max, b.synced), 0)
+        : filtered.selectedItems.length,
       filterMode: filtered.filterMode,
       usedFallback: filtered.usedFallback,
       nextCursor: batch.nextCursor,
       hasMore: batch.hasMore,
       total: batch.total,
       importSessionId: batch.hasMore ? activeImportSessionId : null,
+      ...(rateLimitedTargets.length > 0
+        ? { rateLimitedTargets: Array.from(new Set(rateLimitedTargets)) }
+        : {}),
+      ...(transientFailedTargets.length > 0
+        ? { transientFailedTargets: Array.from(new Set(transientFailedTargets)) }
+        : {}),
       batch: syncBatches[0] ?? null,
       batches: syncBatches
     });

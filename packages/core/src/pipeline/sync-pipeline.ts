@@ -162,19 +162,34 @@ export const SAFE_TARGET_UNAVAILABLE_MESSAGE = '目标平台暂时不可用，�
 const TARGET_TRANSIENT_ERROR_CODES = new Set([
   'UPSTREAM_TIMEOUT',
   'UPSTREAM_UNAVAILABLE',
-  'BROWSER_UNAVAILABLE',
-  'UPSTREAM_ERROR'
+  'BROWSER_UNAVAILABLE'
 ]);
+
+const SERVER_5XX_OR_NETWORK_UPSTREAM_RE = /\bHTTP\s*5\d\d\b|网络|连接中断|无头浏览器启动失败|暂时不可用|暂时失败/i;
+const CLIENT_4XX_UPSTREAM_RE = /\bHTTP\s*4\d\d\b/i;
 
 /**
  * 判定是否为目标平台级瞬态不可用错误（非单曲业务失败、非授权过期、非限流）。
  * 发生时绝不能标为 expired，也不能吞成普通 failed 后推进源游标导致丢歌。
+ * 对 UPSTREAM_ERROR 仅匹配 5xx 或网络级瞬态，明确排除 HTTP 400/404 等单曲 4xx 错误。
  */
 export function isTargetTransientError(error: unknown): error is DomainError {
   if (error instanceof AuthExpiredError || error instanceof RateLimitedError) {
     return false;
   }
-  return error instanceof DomainError && TARGET_TRANSIENT_ERROR_CODES.has(error.code);
+  if (!(error instanceof DomainError)) {
+    return false;
+  }
+  if (TARGET_TRANSIENT_ERROR_CODES.has(error.code)) {
+    return true;
+  }
+  if (error.code === 'UPSTREAM_ERROR') {
+    if (CLIENT_4XX_UPSTREAM_RE.test(error.message)) {
+      return false;
+    }
+    return SERVER_5XX_OR_NETWORK_UPSTREAM_RE.test(error.message);
+  }
+  return false;
 }
 
 /**

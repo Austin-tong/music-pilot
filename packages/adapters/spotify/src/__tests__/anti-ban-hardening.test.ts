@@ -530,6 +530,80 @@ describe('Spotify 隔夜 expired 根因修复', () => {
     expect((caught as DomainError).code).toBe('UPSTREAM_TIMEOUT');
   });
 
+  it('回归3: 先候选被拒(valid=false)、再新候选慢校验遇总超时仍返回 UPSTREAM_TIMEOUT 而非 AUTH_EXPIRED', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sp-reject-then-slow-'));
+    tempDirs.push(dir);
+    const { handle } = makeBrowserHandle();
+    const socket = new FakeCdpSocket();
+    let callCount = 0;
+    let secondAborted = false;
+
+    const refresher = createSpotifyWebSessionRefresher({
+      dataDir: dir,
+      detectBrowser: () => '/usr/bin/fake-chrome',
+      launchBrowser: () => Promise.resolve(handle),
+      createWebSocket: () => socket,
+      checkAuth: (input) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve({
+            valid: false,
+            accountLabel: null,
+            platformUserId: null,
+            market: null
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          input.signal?.addEventListener('abort', () => {
+            secondAborted = true;
+            reject(new DomainError('UPSTREAM_TIMEOUT', 'aborted'));
+          });
+        });
+      },
+      timeoutMs: 80,
+      nudgeDelayMs: 0
+    });
+
+    const promise = refresher({ userId: 'u1', spDc: 'sp-dc-1' });
+    await new Promise((r) => setTimeout(r, 10));
+    socket.emit('open');
+    // 第一个坏/旧候选 -> valid=false
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-bad',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer bad-old-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // 第二个新候选 -> 慢校验中被总超时中止
+    socket.emitCdp({
+      method: 'Network.requestWillBeSent',
+      params: {
+        requestId: 'r-good-slow',
+        request: {
+          url: 'https://api-partner.spotify.com/pathfinder/v2/query',
+          headers: { Authorization: 'Bearer good-slow-token', Cookie: 'sp_dc=sp-dc-1' }
+        }
+      }
+    });
+
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(callCount).toBe(2);
+    expect(secondAborted).toBe(true);
+    expect(caught).toBeInstanceOf(DomainError);
+    expect(caught).not.toBeInstanceOf(AuthExpiredError);
+    expect((caught as DomainError).code).toBe('UPSTREAM_TIMEOUT');
+  });
+
   it('P1③: 收到 600s RateLimitedError 立刻中止续期且冷却不截断到 60s/90s', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sp-429-full-'));
     tempDirs.push(dir);

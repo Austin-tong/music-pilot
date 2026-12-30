@@ -13,6 +13,7 @@ import {
   SyncPipeline,
   SyncScheduler,
   clampRetryAfterMs,
+  isTargetTransientError,
   type LlmGateway,
   type SourceAdapter,
   type SourceTrackCandidate,
@@ -648,6 +649,65 @@ describe('SyncScheduler 自适应抖动、空闲渐进退避与手动同步协�
     pipeline.recordTargetRateLimit('spotify', new RateLimitedError(999_999_999, '429'));
     expect(pipeline.getTargetCooldownUntil('spotify')).toBe(nowMs + MAX_RETRY_AFTER_MS);
     expect(Number.isFinite(pipeline.getTargetCooldownUntil('spotify'))).toBe(true);
+    vaultStore.close();
+  });
+
+  it('回归1: 单曲 HTTP 400 (UPSTREAM_ERROR) 不被误判为全目标瞬态错误，第 2 首健康曲目正常入库', async () => {
+    expect(isTargetTransientError(new DomainError('UPSTREAM_ERROR', 'Apple Music 上游请求失败 (HTTP 400)'))).toBe(false);
+    expect(isTargetTransientError(new DomainError('UPSTREAM_ERROR', 'Apple Music 上游请求失败 (HTTP 503)'))).toBe(true);
+    expect(isTargetTransientError(new DomainError('UPSTREAM_TIMEOUT', 'timeout'))).toBe(true);
+
+    const vaultStore = createTestStore();
+    vaultStore.saveAccount({
+      userId: 'u1',
+      platform: 'apple_music',
+      status: 'connected',
+      plaintextCredentials: '{}'
+    });
+
+    const added: string[] = [];
+    const appleAdapter: TargetAdapter = {
+      id: 'apple_music',
+      checkAuth: vi.fn(),
+      searchCatalog: vi.fn((_acc, query: string) => {
+        if (query.includes('Bad 400')) {
+          return Promise.reject(new DomainError('UPSTREAM_ERROR', 'Apple Music 上游请求失败 (HTTP 400)'));
+        }
+        return Promise.resolve([
+          {
+            platform: 'apple_music' as const,
+            catalogTrackId: 'am-ok-2',
+            title: 'Good Two',
+            artist: 'Artist A',
+            album: 'Album A',
+            releaseYear: 2024,
+            isrc: null,
+            url: null,
+            variantKind: 'original' as const
+          }
+        ]);
+      }),
+      addToLibrary: vi.fn((_acc, id: string) => {
+        added.push(id);
+        return Promise.resolve({ added: true, alreadyPresent: false, catalogTrackId: id });
+      })
+    };
+
+    const pipeline = new SyncPipeline({
+      vaultStore,
+      trackResolver: new DefaultTrackResolver({ vaultStore }),
+      entitlementGate: new OpenSourceEntitlementGate(),
+      targetAdapters: { apple_music: appleAdapter }
+    });
+
+    const res = await pipeline.ingestAndSync(
+      'u1',
+      [makeTrack('bad', 'Bad 400'), makeTrack('good', 'Good Two')],
+      { targetPlatform: 'apple_music' }
+    );
+    expect(res.failed).toBe(1);
+    expect(res.synced).toBe(1);
+    expect(added).toEqual(['am-ok-2']);
     vaultStore.close();
   });
 });
